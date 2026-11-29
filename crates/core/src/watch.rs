@@ -487,10 +487,10 @@ impl Core {
                 .pending
                 .get_or_insert_with(|| self.pending_signatures())
                 .clone();
-            let completed = progress
-                .completed
-                .get_or_insert_with(|| self.completed_signatures())
-                .clone();
+            if progress.completed.is_none() {
+                progress.completed = Some(self.completed_signatures().await);
+            }
+            let completed = progress.completed.clone().unwrap_or_default();
             for l in &online {
                 let sig = self.link_signature(l, &settings);
                 // the copy on its way that stands in for this link (a
@@ -573,10 +573,12 @@ impl Core {
         // A duplicate is held as long as the copy that stands in for it is
         // there (queued, running, or finished with its file), whatever that
         // copy is called by now.
-        let (standing, keep): (Vec<SkippedRow>, Vec<SkippedRow>) = keep
+        let ids: Vec<i64> = keep.iter().filter_map(|r| r.stand_in).collect();
+        let standing = self.standing_items(ids, settings.clone()).await;
+        let keep: Vec<SkippedRow> = keep
             .into_iter()
-            .partition(|r| r.stand_in.is_some_and(|id| self.stand_in_holds(id)));
-        drop(standing);
+            .filter(|r| !r.stand_in.is_some_and(|id| standing.contains(&id)))
+            .collect();
         if keep.is_empty() {
             return Ok(());
         }
@@ -603,10 +605,10 @@ impl Core {
             .pending
             .get_or_insert_with(|| self.pending_signatures())
             .clone();
-        let completed = progress
-            .completed
-            .get_or_insert_with(|| self.completed_signatures())
-            .clone();
+        if progress.completed.is_none() {
+            progress.completed = Some(self.completed_signatures().await);
+        }
+        let completed = progress.completed.clone().unwrap_or_default();
         let mut released: Vec<&CheckedLink> = vec![];
         // links that stay held, with the copy that stands in for each
         let mut reheld: Vec<(SkippedRow, Option<Stand>)> = vec![];
@@ -706,25 +708,31 @@ impl Core {
     }
 
     /// Signatures of the finished downloads whose file is still there, with
-    /// the item.
-    fn completed_signatures(&self) -> crate::titlekey::DupIndex<i64> {
-        let mut out = crate::titlekey::DupIndex::default();
-        for i in self.inner.db.all_items().unwrap_or_default() {
-            if i.state != ItemState::Completed
-                || !i
-                    .final_path
-                    .as_deref()
-                    .is_some_and(|p| std::path::Path::new(p).exists())
-            {
-                continue;
+    /// the item. The existence checks run off the async threads (the files may
+    /// be on a share that does not answer), all in one blocking call.
+    async fn completed_signatures(&self) -> crate::titlekey::DupIndex<i64> {
+        let db = self.inner.db.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut out = crate::titlekey::DupIndex::default();
+            for i in db.all_items().unwrap_or_default() {
+                if i.state != ItemState::Completed
+                    || !i
+                        .final_path
+                        .as_deref()
+                        .is_some_and(|p| std::path::Path::new(p).exists())
+                {
+                    continue;
+                }
+                if let Some(sig) = crate::titlekey::title_key(&i.name)
+                    .and_then(|k| crate::titlekey::duplicate_signature(&k))
+                {
+                    out.insert(sig, i.id);
+                }
             }
-            if let Some(sig) = crate::titlekey::title_key(&i.name)
-                .and_then(|k| crate::titlekey::duplicate_signature(&k))
-            {
-                out.insert(sig, i.id);
-            }
-        }
-        out
+            out
+        })
+        .await
+        .unwrap_or_default()
     }
 
     /// The item behind a stand-in, once the links of the batch are queued.
@@ -735,23 +743,30 @@ impl Core {
         }
     }
 
-    /// Does the item that stands in for a held duplicate still stand: it is
-    /// queued or running, or finished with its file there?
-    fn stand_in_holds(&self, id: i64) -> bool {
-        let Ok(Some(it)) = self.inner.db.get_item(id) else {
-            return false;
-        };
-        match it.state {
-            ItemState::Queued
-            | ItemState::Resolving
-            | ItemState::Downloading
-            | ItemState::Verifying => true,
-            ItemState::Completed => it
-                .final_path
-                .as_deref()
-                .is_some_and(|p| std::path::Path::new(p).exists()),
-            ItemState::Paused | ItemState::Failed => false,
+    /// Which of these items still stand in for a held link (see
+    /// [`stand_holds`]); one blocking call for all of them.
+    async fn standing_items(&self, ids: Vec<i64>, settings: Settings) -> HashSet<i64> {
+        if ids.is_empty() {
+            return HashSet::new();
         }
+        let db = self.inner.db.clone();
+        tokio::task::spawn_blocking(move || {
+            ids.into_iter()
+                .filter(|id| {
+                    let Ok(Some(it)) = db.get_item(*id) else {
+                        return false;
+                    };
+                    let there = it.state == ItemState::Completed
+                        && it
+                            .final_path
+                            .as_deref()
+                            .is_some_and(|p| std::path::Path::new(p).exists());
+                    stand_holds(it.state, there, &settings)
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
     }
 
     /// Adds links to this check's package (created on first use).
@@ -820,6 +835,22 @@ struct Progress {
     completed: Option<crate::titlekey::DupIndex<i64>>,
 }
 
+/// Does an item still stand in for a link held behind it? One that is queued
+/// or running does while duplicates are skipped; a finished one with its file
+/// there does while both existing files and duplicates are skipped. With the
+/// setting that justifies the hold off, the link is judged by name as if it
+/// had no stand-in (which, with the settings off, queues it).
+fn stand_holds(state: ItemState, file_there: bool, s: &Settings) -> bool {
+    match state {
+        ItemState::Queued
+        | ItemState::Resolving
+        | ItemState::Downloading
+        | ItemState::Verifying => s.skip_duplicate_volumes,
+        ItemState::Completed => file_there && s.skip_duplicate_volumes && s.skip_existing,
+        ItemState::Paused | ItemState::Failed => false,
+    }
+}
+
 /// The copy of a volume that is on its way: queued in this check, or in the
 /// list (queued or running).
 fn stand_on_its_way(
@@ -848,5 +879,35 @@ fn new_link(l: &CheckedLink, source: &str) -> NewLink {
         size: l.size,
         relative_dir: String::new(),
         source_url: Some(source.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stand_in_holds_only_while_its_setting_is_on() {
+        let mut s = Settings::with_defaults("/d".into());
+        let all = [
+            (ItemState::Queued, false),
+            (ItemState::Downloading, false),
+            (ItemState::Completed, true),
+            (ItemState::Completed, false),
+            (ItemState::Paused, true),
+            (ItemState::Failed, true),
+        ];
+        let held = |s: &Settings| -> Vec<bool> {
+            all.iter()
+                .map(|(st, there)| stand_holds(*st, *there, s))
+                .collect()
+        };
+        assert_eq!(held(&s), vec![true, true, true, false, false, false]);
+        s.skip_duplicate_volumes = false;
+        assert_eq!(held(&s), vec![false; 6]);
+        s.skip_duplicate_volumes = true;
+        s.skip_existing = false;
+        // a queued or running keeper is a duplicate matter alone
+        assert_eq!(held(&s), vec![true, true, false, false, false, false]);
     }
 }

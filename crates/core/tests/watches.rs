@@ -1399,3 +1399,45 @@ async fn a_link_held_because_a_finished_item_has_the_volume_stays_held_after_a_r
     let w = env.core.check_watch_now(w.id).await.unwrap();
     assert_eq!((w.added_links, w.skipped_links), (1, 0), "{w:?}");
 }
+
+/// A hold behind a stand-in lasts only while the setting that justifies it is
+/// on; with it off the link is judged by name, which (with the settings off)
+/// queues it. Switching the settings back on does not re-hold it.
+#[tokio::test]
+async fn a_held_link_is_released_when_the_setting_that_holds_it_is_switched_off() {
+    for (dup, existing) in [(false, true), (true, false), (false, false)] {
+        let (env, pages) = env_with_pages().await;
+        add_file(&env, "7801", "[ServiceA] Sample Saga 第02巻.zip");
+        add_file(&env, "7802", "[ServiceB] Sample Saga 第02巻.zip");
+        pages.set("w", PageSpec::html(&page("Sample Saga", &["7801", "7802"])));
+        let w = env
+            .core
+            .add_watch(&pages.url("w"), &env.dest_str(), 15, true)
+            .await
+            .unwrap();
+        assert_eq!((w.added_links, w.skipped_links), (1, 1), "{w:?}");
+        env.wait_state("7801", ItemState::Completed).await;
+        // still held by the next check, settings on
+        let w = env.core.check_watch_now(w.id).await.unwrap();
+        assert_eq!((w.added_links, w.skipped_links), (1, 1), "{w:?}");
+        let mut s = env.core.get_settings();
+        s.skip_duplicate_volumes = dup;
+        s.skip_existing = existing;
+        env.core.set_settings(s).unwrap();
+        let w = env.core.check_watch_now(w.id).await.unwrap();
+        assert_eq!(
+            (w.added_links, w.skipped_links),
+            (2, 0),
+            "dup {dup}, existing {existing}: {w:?}"
+        );
+        assert_eq!(env.items().len(), 2);
+        // back on: the link was queued, it is not held again
+        let mut s = env.core.get_settings();
+        s.skip_duplicate_volumes = true;
+        s.skip_existing = true;
+        env.core.set_settings(s).unwrap();
+        let w = env.core.check_watch_now(w.id).await.unwrap();
+        assert_eq!((w.added_links, w.skipped_links), (2, 0), "{w:?}");
+        assert_eq!(env.items().len(), 2);
+    }
+}

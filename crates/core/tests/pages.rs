@@ -862,3 +862,56 @@ async fn another_services_name_of_a_volume_that_is_there_exists_locally() {
         vec![false, false]
     );
 }
+
+/// The existing-file check keeps a strong category on one side apart (as the
+/// duplicate rule does) while duplicates are skipped; with the setting off it
+/// is as it was.
+#[tokio::test]
+async fn a_category_on_one_side_keeps_a_link_from_existing_while_duplicates_are_skipped() {
+    let env = setup(Opts::default()).await;
+    env.mock
+        .state
+        .add_file("6301", "Dawn Surveyor 第03巻.zip", payload(2000, 1));
+    env.mock.state.add_file(
+        "6302",
+        "[ServiceB] Dawn Surveyor 第04巻.zip",
+        payload(2000, 2),
+    );
+    let dest = env.dest();
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(
+        dest.join("[小説] Dawn Surveyor 第03巻.zip"),
+        payload(2000, 9),
+    )
+    .unwrap();
+    std::fs::write(
+        dest.join("[ServiceA] Dawn Surveyor 第04巻.zip"),
+        payload(2000, 9),
+    )
+    .unwrap();
+    let text = format!("{} {}", rg("6301", "x.zip"), rg("6302", "x.zip"));
+    let got = |res: &LinkCheckResult| {
+        res.links
+            .iter()
+            .map(|l| l.exists_locally)
+            .collect::<Vec<_>>()
+    };
+    let res = env
+        .core
+        .check_links(&text, Some(&env.dest_str()), true)
+        .await
+        .unwrap();
+    // the novel is not the plain book; the other service's volume is
+    assert_eq!(got(&res), vec![false, true]);
+    let mut s = env.core.get_settings();
+    s.skip_duplicate_volumes = false;
+    env.core.set_settings(s).unwrap();
+    let res = env
+        .core
+        .check_links(&text, Some(&env.dest_str()), true)
+        .await
+        .unwrap();
+    // as in 0.2.0: a bracket on one side only is noise, different brackets are
+    // different names
+    assert_eq!(got(&res), vec![true, false]);
+}

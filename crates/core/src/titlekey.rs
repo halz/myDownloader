@@ -231,6 +231,9 @@ const CATEGORY_ENDINGS: &[&str] = &["版", "version", "edition", "ver"];
 /// Medium labels services add to anything: on one side only they do not
 /// keep two names apart (`(コミック) [A]` and `[B]`). Every other category
 /// does (a language, a colour, a novelisation ...).
+// `DupSig::matches` is transitive only because there is exactly one weak
+// category; a second one needs the grouping in `mark_duplicates` and in the
+// watch to be re-thought.
 const WEAK_CATEGORIES: &[&str] = &["漫画"];
 
 /// Titles that name a collection rather than one work: a different author in
@@ -1073,13 +1076,12 @@ pub fn insert_key(set: &mut std::collections::HashSet<KeyId>, k: &TitleKey, size
         }
     };
     let mut pslots = slots(p);
-    if !p.is_empty() {
-        // "some bracket of this kind" for the loose rule
-        let cats = split_variant3(&k.variant).2;
-        pslots.push(format!("~{cats}"));
-        if !cats.is_empty() && only_weak(cats) {
-            pslots.push("~weak".to_string());
-        }
+    // "some bracket" for the loose rule, by the categories it names: every
+    // file has one, bracket or not
+    let cats = split_variant3(&k.variant).2;
+    pslots.push(format!("~{cats}"));
+    if !cats.is_empty() && only_weak(cats) {
+        pslots.push("~weak".to_string());
     }
     for ps in pslots {
         for cs in slots(c) {
@@ -1207,23 +1209,26 @@ pub fn contains_key_with(
         if v.is_empty() {
             vec![(String::new(), false), ("*".to_string(), needs)]
         } else {
-            let mut out = vec![(v.to_string(), false), (String::new(), needs)];
-            if loose && is_clear_volume(k) {
-                // a file with some other bracket in front whose categories
-                // allow it (a language, colour or kind of book is part of
-                // what it is; a bare medium label is not)
-                let lc = split_variant3(&k.variant).2;
-                out.push((format!("~{lc}"), false));
-                if lc.is_empty() {
-                    out.push(("~weak".to_string(), false));
-                } else if only_weak(lc) {
-                    out.push(("~".to_string(), false));
-                }
-            }
-            out
+            vec![(v.to_string(), false), (String::new(), needs)]
         }
     };
-    for (ps, pn) in cands(p, needs_for_prefix) {
+    // With the loose rule the bracket in front is judged by the categories
+    // it names only (a language, colour or kind of book is part of what a
+    // book is; a bare medium label or a service is not): the same relation as
+    // `DupSig::matches`, whether one side has a bracket or both.
+    let prefix_cands: Vec<(String, bool)> = if loose && is_clear_volume(k) {
+        let lc = split_variant3(&k.variant).2;
+        let mut out = vec![(format!("~{lc}"), false)];
+        if lc.is_empty() {
+            out.push(("~weak".to_string(), false));
+        } else if only_weak(lc) {
+            out.push(("~".to_string(), false));
+        }
+        out
+    } else {
+        cands(p, needs_for_prefix)
+    };
+    for (ps, pn) in prefix_cands {
         for (cs, cn) in cands(c, true) {
             let sized = weak || pn || cn;
             let want = if sized {
@@ -1960,6 +1965,67 @@ mod tests {
             &format!("[ServiceA] {e}"),
             &format!("[ノベライズ] [ServiceB] {e}")
         ));
+    }
+
+    /// With the loose rule in force a bracket on one side only no longer lets a
+    /// strong category through (the existing-file check agrees with the
+    /// duplicate rule); with the setting off nothing changes.
+    #[test]
+    fn the_existing_check_agrees_with_the_duplicate_rule_on_categories() {
+        let has = |disk: &str, link: &str, loose: bool| {
+            let mut set = std::collections::HashSet::new();
+            insert_key(&mut set, &title_key(disk).unwrap(), Some(1));
+            contains_key_with(&set, &title_key(link).unwrap(), Some(9), loose)
+        };
+        let e = "Dawn Surveyor 3.zip";
+        // a strong category on one side only: apart
+        for (disk, link) in [
+            (format!("[小説] {e}"), e.to_string()),
+            (e.to_string(), format!("[小説] {e}")),
+            (e.to_string(), format!("[英語版] {e}")),
+            (format!("[英語版] {e}"), e.to_string()),
+            (format!("[ServiceA] {e}"), format!("[ノベライズ] {e}")),
+            (format!("[フルカラー] {e}"), format!("[ServiceB] {e}")),
+            (format!("[小説] {e}"), format!("[漫画] {e}")),
+        ] {
+            assert!(
+                !has(&disk, &link, true),
+                "{disk:?} / {link:?} must be apart"
+            );
+        }
+        // a bare medium label, or none, or a service: the same book
+        for (disk, link) in [
+            (format!("[漫画] {e}"), e.to_string()),
+            (e.to_string(), format!("(コミック) {e}")),
+            (format!("[ServiceA] {e}"), format!("[ServiceB] {e}")),
+            (format!("[ServiceA] {e}"), e.to_string()),
+            (e.to_string(), format!("[ServiceB] {e}")),
+            (
+                format!("[小説] [ServiceA] {e}"),
+                format!("[小説] [ServiceB] {e}"),
+            ),
+            (
+                format!("(一般コミック) [ServiceA] {e}"),
+                format!("[ServiceB] {e}"),
+            ),
+        ] {
+            assert!(has(&disk, &link, true), "{disk:?} / {link:?} must match");
+        }
+        // with the setting off: as in 0.2.0, a bracket on one side only is
+        // noise whatever it says
+        assert!(has(&format!("[小説] {e}"), e, false));
+        assert!(has(e, &format!("[英語版] {e}"), false));
+        assert!(!has(&format!("[小説] {e}"), &format!("[漫画] {e}"), false));
+        assert!(!has(
+            &format!("[ServiceA] {e}"),
+            &format!("[ServiceB] {e}"),
+            false
+        ));
+        // names the loose rule does not cover keep today's rules
+        assert!(
+            has("[小説] 短編集.zip", "短編集.zip", true)
+                == has("[小説] 短編集.zip", "短編集.zip", false)
+        );
     }
 
     #[test]
