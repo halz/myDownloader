@@ -323,6 +323,7 @@ impl Core {
             cfg.tuning.ai_retry_base,
             cfg.tuning.ai_max_retry_wait,
             cfg.tuning.ai_force_copy,
+            cfg.tuning.ai_fault.clone(),
         );
         let engine = Engine::new(
             db.clone(),
@@ -335,7 +336,7 @@ impl Core {
             ai,
         );
         engine.start();
-        engine.ai_resume();
+        engine.ai_resume().await;
         let guard = Guard(engine.root.clone());
         let inner = Arc::new(Inner {
             engine,
@@ -1122,6 +1123,8 @@ impl Core {
         }
         let keys = self.eng().ai.keys();
         keys.set(provider, if k.is_empty() { None } else { Some(k) })?;
+        // A key is tied to the service address it was saved for.
+        self.eng().ai_bind_key(provider, !k.is_empty());
         Ok(keys.status())
     }
 
@@ -1155,6 +1158,8 @@ impl Core {
         self.persist_settings(&s)?;
         self.inner.api_log.set_enabled(s.api_log);
         self.eng().apply_settings(s.clone());
+        // With AI renaming off, files that waited for it are let go.
+        self.eng().ai_release_pending();
         Ok(s)
     }
 
@@ -1194,6 +1199,7 @@ fn validate_settings(s: &mut Settings) -> R<()> {
         if !ok {
             return Err("AI: the service address must start with http:// or https://".into());
         }
+        crate::ai::providers::check_transport(&base)?;
         ai.openai_base_url = base;
     }
     if ai.staging_dir.trim().is_empty() {

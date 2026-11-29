@@ -23,6 +23,7 @@ pub mod types;
 pub mod util;
 mod watch;
 
+pub use crate::ai::mover::Fault;
 pub use crate::ai::{AiEndpoints, KeyStore, MemoryKeyStore};
 pub use crate::core::{Core, CoreConfig, RevealTarget, Tuning};
 pub use crate::extract::{Extractor, RealExtractor};

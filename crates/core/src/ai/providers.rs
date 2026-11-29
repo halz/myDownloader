@@ -12,7 +12,8 @@ pub const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 pub const PROMPT: &str = "This is the front cover of a Japanese book or manga volume. \
 Return the title, the volume, the author and the publisher exactly as printed on the cover. \
 Do not translate and do not guess: use an empty string for anything the cover does not show. \
-Also return your honest confidence (0 to 1) that the title and volume are right.";
+Also return your honest confidence (0 to 1) that the title and volume are right. \
+Reply with one JSON object and nothing else, with the keys \"title\", \"volume\", \"author\", \"publisher\" (strings) and \"confidence\" (a number).";
 
 /// Two clients: system proxy settings for real hosts, none for loopback
 /// (local servers such as Ollama).
@@ -100,6 +101,41 @@ pub fn supports_effort(model: &str) -> bool {
         || exact_or_dated("claude-sonnet-4-6")
 }
 
+/// Models documented to accept `output_config.format` (structured outputs):
+/// Claude Fable / Mythos 5.x, Opus 5.5, Opus 5, Opus 4.8, Sonnet 5.5,
+/// Sonnet 5, Haiku 5.5, Haiku 4.5 and the older Opus 4.5 / 4.1. For every
+/// other model the instruction in the prompt and a tolerant reader of the
+/// reply do the work.
+pub fn supports_structured_output(model: &str) -> bool {
+    let exact_or_dated = |id: &str| {
+        model == id
+            || model
+                .strip_prefix(id)
+                .is_some_and(|r| r.starts_with('-') && r[1..].chars().all(|c| c.is_ascii_digit()))
+    };
+    let family = |p: &str| {
+        model == p
+            || model
+                .strip_prefix(p)
+                .is_some_and(|r| r.starts_with('-') && !r[1..].is_empty())
+    };
+    family("claude-fable-5")
+        || family("claude-mythos-5")
+        || [
+            "claude-opus-5-5",
+            "claude-opus-5",
+            "claude-opus-4-8",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5",
+            "claude-haiku-5-5",
+            "claude-haiku-4-5",
+            "claude-opus-4-5",
+            "claude-opus-4-1",
+        ]
+        .iter()
+        .any(|id| exact_or_dated(id))
+}
+
 /// Models for which server-side fallback is requested.
 pub fn uses_fallbacks(model: &str) -> bool {
     matches!(
@@ -129,10 +165,12 @@ pub fn anthropic_body(model: &str, image: Option<(&str, &str)>) -> Value {
     let mut output_config = serde_json::Map::new();
     let content = match image {
         Some((mime, data)) => {
-            output_config.insert(
-                "format".into(),
-                json!({"type": "json_schema", "schema": book_schema()}),
-            );
+            if supports_structured_output(model) {
+                output_config.insert(
+                    "format".into(),
+                    json!({"type": "json_schema", "schema": book_schema()}),
+                );
+            }
             json!([
                 {"type": "image", "source": {"type": "base64", "media_type": mime, "data": data}},
                 {"type": "text", "text": PROMPT}
@@ -185,6 +223,28 @@ fn error_message(body: &str) -> Option<String> {
     match v.get("error")? {
         Value::String(s) => Some(s.clone()),
         e => e.get("message")?.as_str().map(str::to_string),
+    }
+}
+
+/// `text` with every key in `keys` removed, and anything that looks like an
+/// API key or a bearer token, capped in length. Used on everything that is
+/// stored or shown from a provider's answer.
+pub fn redact(text: &str, keys: &[String]) -> String {
+    static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let shaped = R.get_or_init(|| {
+        regex::Regex::new(r"(?i)(bearer\s+[A-Za-z0-9._\-]{6,}|\bsk-[A-Za-z0-9_\-]{6,}|\b(?:api[_-]?key|x-api-key)\W{1,4}[A-Za-z0-9._\-]{6,})")
+            .expect("regex")
+    });
+    let mut out = text.to_string();
+    for k in keys.iter().filter(|k| k.len() >= 4) {
+        out = out.replace(k.as_str(), "[key removed]");
+    }
+    let out = shaped.replace_all(&out, "[key removed]").into_owned();
+    if out.chars().count() > 600 {
+        let cut: String = out.chars().take(600).collect();
+        format!("{cut}…")
+    } else {
+        out
     }
 }
 
@@ -402,15 +462,38 @@ async fn anthropic_book(
 
 // ------------------------------------------------------ OpenAI-compatible
 
-fn openai_url(ep: &Endpoints, s: &AiSettings) -> String {
-    let base = ep
-        .openai_override
+fn openai_base(ep: &Endpoints, s: &AiSettings) -> String {
+    ep.openai_override
         .as_deref()
         .unwrap_or(&s.openai_base_url)
         .trim()
         .trim_end_matches('/')
-        .to_string();
-    format!("{base}/chat/completions")
+        .to_string()
+}
+
+fn openai_url(ep: &Endpoints, s: &AiSettings) -> String {
+    format!("{}/chat/completions", openai_base(ep, s))
+}
+
+/// The host the OpenAI-compatible requests go to.
+pub fn openai_host(ep: &Endpoints, s: &AiSettings) -> String {
+    url::Url::parse(&openai_base(ep, s))
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .unwrap_or_default()
+}
+
+/// Plain `http://` only for this computer and the user's own network: a key
+/// and a cover image must not cross the internet in clear text.
+pub fn check_transport(base: &str) -> Result<(), String> {
+    let u = url::Url::parse(base)
+        .map_err(|_| "AI: the service address must start with http:// or https://".to_string())?;
+    match u.scheme() {
+        "https" => Ok(()),
+        "http" if u.host_str().is_some_and(crate::util::is_private_host) => Ok(()),
+        "http" => Err("AI: a plain http:// address is only allowed for this computer or a device on your own network (for example http://localhost:11434 or http://192.168.1.20). Use https:// for any other service, otherwise the API key and the cover would travel unencrypted.".into()),
+        _ => Err("AI: the service address must start with http:// or https://".into()),
+    }
 }
 
 fn openai_request(
@@ -481,6 +564,7 @@ async fn openai_call(
     if s.openai_model.trim().is_empty() {
         return Err("Set a model name for the OpenAI-compatible service in Settings.".into());
     }
+    check_transport(&openai_base(ep, s))?;
     let url = openai_url(ep, s);
     let model = s.openai_model.trim();
     let first = openai_body(model, content.clone(), true);
@@ -568,6 +652,7 @@ pub async fn test_request(
         }
         AiProvider::OpenaiCompatible => {
             let content = json!("Reply with the single word OK.");
+            check_transport(&openai_base(ep, s))?;
             let url = openai_url(ep, s);
             if s.openai_model.trim().is_empty() {
                 return Err(

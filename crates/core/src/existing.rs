@@ -6,7 +6,6 @@
 //! not a grouping folder that holds the volumes of that work.
 
 use crate::titlekey::{fold, is_meaningful, key_id, loose_parts, title_key, KeyId};
-use crate::types::TitleKey;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -109,16 +108,10 @@ pub fn collect_keys(dir: &Path) -> HashSet<KeyId> {
     keys
 }
 
-/// Does the set hold this key? Keys that are not meaningful never match.
-pub fn contains(keys: &HashSet<KeyId>, k: &TitleKey) -> bool {
-    is_meaningful(k) && keys.contains(&key_id(k))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::TitleKey;
-
+    
     fn find_existing(dir: &Path, keys: &[TitleKey]) -> Vec<bool> {
         let have = collect_keys(dir);
         keys.iter().map(|k| have.contains(&key_id(k))).collect()

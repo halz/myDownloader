@@ -69,9 +69,14 @@ pub async fn check_links(
     core: State<'_, Core>,
     text: String,
     dest_dir: Option<String>,
+    read_pages: bool,
 ) -> R<LinkCheckResult> {
     let core = core.inner().clone();
-    guarded(async move { core.check_links(&text, dest_dir.as_deref()).await }).await
+    guarded(async move {
+        core.check_links(&text, dest_dir.as_deref(), read_pages)
+            .await
+    })
+    .await
 }
 
 #[tauri::command]

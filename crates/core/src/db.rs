@@ -667,23 +667,6 @@ impl Db {
         })
     }
 
-    /// After a rename/move: new name, folder and file path.
-    pub fn set_location(
-        &self,
-        id: i64,
-        name: &str,
-        dest_dir: &str,
-        final_path: &str,
-    ) -> Result<()> {
-        self.with(|c| {
-            c.execute(
-                "UPDATE items SET name=?2, dest_dir=?3, final_path=?4, relative_dir='' WHERE id=?1",
-                params![id, name, dest_dir, final_path],
-            )
-            .map(|_| ())
-        })
-    }
-
     /// The AI's answer (or `none`) for every volume of a set.
     pub fn ai_set_info(&self, ids: &[i64], info: &str) -> Result<()> {
         self.with(|c| {

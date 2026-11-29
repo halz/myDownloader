@@ -820,10 +820,39 @@ impl Engine {
             }));
         if self.settings().auto_extract {
             let e = self.clone();
-            tokio::spawn(async move {
-                let _ = e.start_extraction_inner(pid, true).await;
-            });
+            let fut: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> =
+                Box::pin(async move {
+                    let _ = e.start_extraction_inner(pid, true, None).await;
+                });
+            self.rt.spawn(fut);
         }
+    }
+
+    /// Starts an automatic extraction of `files` on the runtime (a function
+    /// of its own so the futures do not contain each other).
+    fn extract_later(self: &Arc<Self>, pid: i64, files: Vec<PathBuf>) {
+        let e = self.clone();
+        let fut: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+            let _ = e.start_extraction_inner(pid, true, Some(files)).await;
+        });
+        self.rt.spawn(fut);
+    }
+
+    /// Files that left the AI step as ordinary files (not a book of images,
+    /// or the AI was switched off) are extracted like any other download of
+    /// their package, once the package is complete.
+    pub(crate) fn auto_extract_released(self: &Arc<Self>, pid: i64, files: Vec<PathBuf>) {
+        if !self.settings().auto_extract {
+            return;
+        }
+        let Ok((total, done)) = self.db.package_item_count(pid) else {
+            return;
+        };
+        if total == 0 || total != done {
+            // `after_completed` will take them with the rest.
+            return;
+        }
+        self.extract_later(pid, files);
     }
 
     // --------------------------------------------------------- worker
@@ -1673,10 +1702,13 @@ impl Engine {
         Ok(())
     }
 
+    /// Removes the finished packages. One that still has a file in the AI
+    /// step (waiting, running or failed) stays: its file is in the AI folder
+    /// and the list entry is the only way to retry or resolve it.
     pub fn clear_completed(&self) -> Result<()> {
         for p in self.db.list_packages()? {
             let (total, done) = self.db.package_item_count(p.id)?;
-            if total > 0 && total == done {
+            if total > 0 && total == done && !self.db.package_ai_open(p.id)? {
                 self.db.delete_package(p.id)?;
             }
         }
@@ -1724,33 +1756,57 @@ impl Engine {
     /// Detects archives among the package's downloaded files and extracts
     /// them in the background. Returns an error when nothing can be done.
     pub async fn start_extraction(self: &Arc<Self>, pid: i64) -> Result<()> {
-        self.start_extraction_inner(pid, false).await
+        self.start_extraction_inner(pid, false, None).await
     }
 
-    /// `auto`: files held for AI renaming are left alone.
-    async fn start_extraction_inner(self: &Arc<Self>, pid: i64, auto: bool) -> Result<()> {
+    /// `auto`: files held for AI renaming are left alone, and an archive
+    /// that automatic extraction already took on is not extracted again.
+    /// `only` limits the files looked at.
+    async fn start_extraction_inner(
+        self: &Arc<Self>,
+        pid: i64,
+        auto: bool,
+        only: Option<Vec<PathBuf>>,
+    ) -> Result<()> {
         let Some(pkg) = self.db.get_package(pid)? else {
             return Err("Package not found".into());
         };
-        let files: Vec<PathBuf> = self
-            .db
-            .items_of_package(pid)?
-            .into_iter()
-            .filter(|i| i.state == ItemState::Completed)
-            .filter(|i| !auto || i.ai_state == AiState::None)
-            .filter_map(|i| i.final_path.map(PathBuf::from))
-            .filter(|p| p.exists())
-            .collect();
+        let files: Vec<PathBuf> = match only {
+            Some(f) => f.into_iter().filter(|p| p.exists()).collect(),
+            None => self
+                .db
+                .items_of_package(pid)?
+                .into_iter()
+                .filter(|i| i.state == ItemState::Completed)
+                .filter(|i| !auto || i.ai_state == AiState::None)
+                .filter_map(|i| i.final_path.map(PathBuf::from))
+                .filter(|p| p.exists())
+                .collect(),
+        };
         if files.is_empty() {
             return Err("This package has no downloaded files".into());
         }
         if !self.extracting.lock().unwrap().insert(pid) {
+            if auto {
+                // Taken up when the running extraction is over.
+                self.extract_queue
+                    .lock()
+                    .unwrap()
+                    .entry(pid)
+                    .or_default()
+                    .extend(files);
+                return Ok(());
+            }
             return Err("Extraction is already running for this package".into());
         }
         let ex = self.extractor.clone();
-        let sets = tokio::task::spawn_blocking(move || ex.find_sets(&files))
+        let mut sets = tokio::task::spawn_blocking(move || ex.find_sets(&files))
             .await
             .map_err(|e| CoreError(format!("Internal error: {e}")))?;
+        if auto {
+            let mut started = self.auto_started.lock().unwrap();
+            sets.retain(|s| started.insert(s.volumes[0].clone()));
+        }
         if sets.is_empty() {
             self.extracting.lock().unwrap().remove(&pid);
             return Err("No archives found in this package".into());
@@ -1774,7 +1830,7 @@ impl Engine {
             delete_archives: settings.delete_archives_after_extract,
         };
         let eng = self.clone();
-        tokio::spawn(async move {
+        self.rt.spawn(async move {
             let ex = eng.extractor.clone();
             let cancel = eng.extract_cancel.clone();
             let e2 = eng.clone();
@@ -1826,6 +1882,10 @@ impl Engine {
             }
             eng.extracting.lock().unwrap().remove(&pid);
             eng.changed();
+            let queued = eng.extract_queue.lock().unwrap().remove(&pid);
+            if let Some(files) = queued {
+                eng.extract_later(pid, files);
+            }
         });
         Ok(())
     }

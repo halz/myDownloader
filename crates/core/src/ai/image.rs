@@ -9,11 +9,23 @@ use std::io::Cursor;
 pub const MAX_EDGE: u32 = 1568;
 /// A cover that cannot be decoded is sent as it is only up to this size.
 const MAX_ORIGINAL: usize = 5 * 1024 * 1024;
+/// Largest image (pixels) that is decoded. A scan at 600 dpi is about 25
+/// million; this leaves room for bigger ones but not for decompression bombs.
+const MAX_PIXELS: u64 = 50_000_000;
+/// Longest side of an image that is decoded.
+const MAX_SIDE: u32 = 20_000;
+/// Memory the decoder may allocate for one image.
+const MAX_ALLOC: u64 = 224 * 1024 * 1024;
+
+/// One decode at a time: with two covers read in parallel the worst case
+/// would otherwise be twice the limit.
+static DECODE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// `(mime type, bytes)` for the request. Normally a JPEG scaled to at most
 /// 1568 px on the long edge; when the image cannot be decoded but is already
 /// a format the providers accept and small enough, the original bytes.
 pub fn prepare_cover(bytes: &[u8]) -> Result<(String, Vec<u8>), String> {
+    let _one_at_a_time = DECODE.lock().unwrap_or_else(|e| e.into_inner());
     match decode(bytes) {
         Ok(img) => {
             let img = if img.width().max(img.height()) > MAX_EDGE {
@@ -27,6 +39,9 @@ pub fn prepare_cover(bytes: &[u8]) -> Result<(String, Vec<u8>), String> {
                 .encode_image(&rgb)
                 .map_err(|e| format!("The cover image could not be re-encoded: {e}"))?;
             Ok(("image/jpeg".into(), out))
+        }
+        Err(e) if e.starts_with("the image is too large") => {
+            Err(format!("The cover image cannot be used: {e}"))
         }
         Err(e) => match sniff(bytes) {
             Some(mime) if bytes.len() <= MAX_ORIGINAL => Ok((mime.into(), bytes.to_vec())),
@@ -44,10 +59,22 @@ fn decode(bytes: &[u8]) -> Result<DynamicImage, String> {
     let mut r = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| e.to_string())?;
+    // The size is known from the header: refuse before anything is allocated.
+    if let Ok((w, h)) = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?
+        .into_dimensions()
+    {
+        if w.max(h) > MAX_SIDE || (w as u64) * (h as u64) > MAX_PIXELS {
+            return Err(format!(
+                "the image is too large to read ({w} x {h} pixels)"
+            ));
+        }
+    }
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(30_000);
-    limits.max_image_height = Some(30_000);
-    limits.max_alloc = Some(1024 * 1024 * 1024);
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(MAX_ALLOC);
     r.limits(limits);
     r.decode().map_err(|e| e.to_string())
 }
