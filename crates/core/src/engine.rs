@@ -223,6 +223,14 @@ pub struct Engine {
     extracting: Mutex<HashSet<i64>>,
     pub(crate) path_lock: Mutex<()>,
     gate: Mutex<Gate>,
+    /// The runtime everything runs on. Commands that are plain functions
+    /// (the shell calls some of them from a thread with no runtime) spawn
+    /// through this, never through `tokio::spawn`.
+    pub(crate) rt: tokio::runtime::Handle,
+    /// Archives auto-extraction has taken on, so none is extracted twice.
+    auto_started: Mutex<HashSet<PathBuf>>,
+    /// Files whose auto-extraction waits for the one running now.
+    extract_queue: Mutex<HashMap<i64, Vec<PathBuf>>>,
 }
 
 async fn or_cancel<T>(token: &CancellationToken, fut: impl Future<Output = T>) -> Option<T> {
@@ -378,6 +386,9 @@ impl Engine {
             dirty: Mutex::new(HashSet::new()),
             extracting: Mutex::new(HashSet::new()),
             path_lock: Mutex::new(()),
+            rt: tokio::runtime::Handle::current(),
+            auto_started: Mutex::new(HashSet::new()),
+            extract_queue: Mutex::new(HashMap::new()),
             gate: Mutex::new(Gate {
                 verified: false,
                 held: false,
@@ -396,9 +407,9 @@ impl Engine {
 
     pub fn start(self: &Arc<Self>) {
         let a = self.clone();
-        tokio::spawn(async move { a.scheduler_loop().await });
+        self.rt.spawn(async move { a.scheduler_loop().await });
         let b = self.clone();
-        tokio::spawn(async move { b.ticker().await });
+        self.rt.spawn(async move { b.ticker().await });
         self.schedule();
     }
 
@@ -515,7 +526,7 @@ impl Engine {
         };
         self.emit_status();
         let eng = self.clone();
-        tokio::spawn(async move {
+        self.rt.spawn(async move {
             tokio::select! {
                 _ = eng.root.cancelled() => {}
                 _ = tokio::time::sleep(delay) => {
@@ -689,7 +700,7 @@ impl Engine {
                 running.insert(id, run.clone());
                 let eng = self.clone();
                 let r2 = run.clone();
-                let h = tokio::spawn(async move {
+                let h = self.rt.spawn(async move {
                     let exit = eng.process(id, &r2).await;
                     eng.finish(id, &r2, exit);
                 });

@@ -77,6 +77,7 @@ pub struct AiHub {
     sem: Semaphore,
     active: Mutex<HashSet<i64>>,
     force_copy: bool,
+    fault: Option<mover::Fault>,
 }
 
 /// Covers read at the same time.
@@ -93,6 +94,7 @@ impl AiHub {
         retry_base: std::time::Duration,
         max_wait: std::time::Duration,
         force_copy: bool,
+        fault: Option<mover::Fault>,
     ) -> AiHub {
         let mut ep = Endpoints::default();
         if let Some(b) = eps.anthropic_base.as_ref().filter(|b| !b.trim().is_empty()) {
@@ -108,6 +110,7 @@ impl AiHub {
             sem: Semaphore::new(MAX_PARALLEL),
             active: Mutex::new(HashSet::new()),
             force_copy,
+            fault,
         }
     }
 
@@ -195,17 +198,111 @@ enum Run {
     Skipped,
 }
 
+/// What the AI step decided for a set.
+#[derive(Clone)]
+enum Decision {
+    /// A book of images: renamed from the cover.
+    Book(BookInfo),
+    /// Not one (or the AI is off): moved on under its own name.
+    Plain,
+}
+
+impl Decision {
+    fn final_state(&self) -> AiState {
+        match self {
+            Decision::Book(_) => AiState::Done,
+            Decision::Plain => AiState::None,
+        }
+    }
+    fn to_db(&self) -> String {
+        match self {
+            Decision::Book(i) => serde_json::to_string(i).unwrap_or_else(|_| "none".into()),
+            Decision::Plain => "none".into(),
+        }
+    }
+    fn from_db(s: &str) -> Option<Decision> {
+        if s == "none" {
+            return Some(Decision::Plain);
+        }
+        serde_json::from_str::<BookInfo>(s).ok().map(Decision::Book)
+    }
+}
+
+/// Why a step stopped.
+enum Fail {
+    /// The process "died" here (tests only): nothing is cleaned up.
+    Crash,
+    Msg(String),
+}
+
+impl From<String> for Fail {
+    fn from(s: String) -> Fail {
+        Fail::Msg(s)
+    }
+}
+
+impl From<&str> for Fail {
+    fn from(s: &str) -> Fail {
+        Fail::Msg(s.to_string())
+    }
+}
+
+/// A volume of a split archive that is not the first one.
+fn is_later_volume(name: &str) -> bool {
+    static R: std::sync::OnceLock<(regex::Regex, regex::Regex, regex::Regex)> =
+        std::sync::OnceLock::new();
+    let (part, legacy, numbered) = R.get_or_init(|| {
+        (
+            regex::Regex::new(r"(?i)\.part0*(\d+)\.rar$").expect("regex"),
+            regex::Regex::new(r"(?i)\.r\d{2,}$").expect("regex"),
+            regex::Regex::new(r"(?i)\.(?:7z|zip|rar)\.0*(\d+)$").expect("regex"),
+        )
+    });
+    let not_one = |c: Option<regex::Captures<'_>>| c.is_some_and(|c| &c[1] != "1");
+    not_one(part.captures(name)) || legacy.is_match(name) || not_one(numbered.captures(name))
+}
+
+/// What the file system says about one volume's move.
+enum Where {
+    /// Only the staged file exists.
+    Staged,
+    /// Only the target exists: the move happened, the record did not follow.
+    Moved,
+    /// Both exist; whether they hold the same bytes.
+    Both(bool),
+    Neither,
+}
+
+fn classify(src: &Path, dst: &Path) -> std::io::Result<Where> {
+    let (s, d) = (src.is_file(), dst.exists());
+    Ok(match (s, d) {
+        (true, false) => Where::Staged,
+        (false, true) => Where::Moved,
+        (true, true) => Where::Both(mover::same_content(src, dst)?),
+        (false, false) => Where::Neither,
+    })
+}
+
 impl Engine {
+    /// Runs the AI step of an item in the background. Safe to call from any
+    /// thread (it uses the engine's own runtime handle, not the caller's).
     pub(crate) fn ai_kick(self: &Arc<Self>, id: i64) {
         let e = self.clone();
-        tokio::spawn(async move {
+        self.rt.spawn(async move {
             let _ = e.ai_run(id, None).await;
         });
     }
 
-    /// After a restart: an unfinished AI step starts again.
-    pub(crate) fn ai_resume(self: &Arc<Self>) {
+    /// After a restart: unfinished moves are reconciled with the file system,
+    /// then every unfinished AI step starts again.
+    pub(crate) async fn ai_resume(self: &Arc<Self>) {
         let _ = self.db.reset_stale_ai();
+        let e = self.clone();
+        let _ = tokio::task::spawn_blocking(move || e.ai_reconcile()).await;
+        self.ai_kick_pending();
+    }
+
+    fn ai_kick_pending(self: &Arc<Self>) {
         if let Ok(items) = self.db.all_items() {
             for i in items {
                 if i.ai_state == AiState::Pending && i.state == ItemState::Completed {
@@ -213,6 +310,64 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// AI renaming was switched off: files waiting for it are released to
+    /// their normal destination (failed ones stay for manual handling).
+    pub(crate) fn ai_release_pending(self: &Arc<Self>) {
+        if !self.settings().ai.enabled {
+            self.ai_kick_pending();
+        }
+    }
+
+    /// Makes the records agree with the file system after an interrupted
+    /// move: temporary copies are removed, and a volume that is at its target
+    /// but still recorded in the AI folder is recorded where it is.
+    fn ai_reconcile(&self) {
+        for t in self.db.ai_tmp_all().unwrap_or_default() {
+            let _ = std::fs::remove_file(&t);
+            let _ = self.db.ai_tmp_remove(&t);
+        }
+        let pkgs = self.package_dests();
+        for i in self.db.all_items().unwrap_or_default() {
+            if i.ai_target.is_empty()
+                || i.state != ItemState::Completed
+                || !matches!(
+                    i.ai_state,
+                    AiState::Pending | AiState::Processing | AiState::Failed
+                )
+            {
+                continue;
+            }
+            let dst = PathBuf::from(&i.ai_target);
+            let _ = std::fs::remove_file(mover::tmp_path(&dst));
+            let src = path_of(&i, pkgs.get(&i.package_id).map(String::as_str).unwrap_or(""));
+            if dst.is_file() && !src.exists() {
+                let state = i
+                    .ai_info
+                    .as_deref()
+                    .and_then(Decision::from_db)
+                    .map(|d| d.final_state())
+                    .unwrap_or(AiState::None);
+                let _ = self.db.ai_finish_member(
+                    i.id,
+                    &file_name_of(&dst),
+                    &dst.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+                    &dst.to_string_lossy(),
+                    state,
+                );
+            }
+        }
+        self.changed();
+    }
+
+    fn package_dests(&self) -> std::collections::HashMap<i64, String> {
+        self.db
+            .list_packages()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| (p.id, p.dest_dir))
+            .collect()
     }
 
     pub(crate) fn ai_retry(self: &Arc<Self>, ids: &[i64]) -> Result<(), String> {
@@ -266,17 +421,67 @@ impl Engine {
         }
     }
 
+    /// The key to send for the configured provider. A key saved for one
+    /// service address is never sent to another.
+    fn ai_key(&self, s: &AiSettings) -> Result<Option<String>, String> {
+        let key = self.ai.keys.get(s.provider);
+        if s.provider != AiProvider::OpenaiCompatible || key.is_none() {
+            return Ok(key);
+        }
+        let host = providers::openai_host(&self.ai.endpoints, s);
+        if crate::util::is_loopback_host(&host) {
+            return Ok(key);
+        }
+        let bound = self.db.kv_get(KEY_HOST_KV).ok().flatten();
+        if bound.as_deref() == Some(host.as_str()) {
+            return Ok(key);
+        }
+        Err(match bound {
+            Some(b) => format!(
+                "The saved API key belongs to {b}, but the AI service address is now {host}. The key is not sent there. Please save the API key again in Settings."
+            ),
+            None => format!(
+                "The saved API key is not tied to the AI service address {host}. The key is not sent. Please save the API key again in Settings."
+            ),
+        })
+    }
+
+    /// Remembers which service address a key was saved for.
+    pub(crate) fn ai_bind_key(&self, provider: AiProvider, saved: bool) {
+        if provider != AiProvider::OpenaiCompatible {
+            return;
+        }
+        if saved {
+            let host = providers::openai_host(&self.ai.endpoints, &self.settings().ai);
+            let _ = self.db.kv_set(KEY_HOST_KV, &host);
+        } else {
+            let _ = self.db.kv_set(KEY_HOST_KV, "");
+        }
+    }
+
+    /// Error text with every saved key and anything shaped like one removed.
+    fn ai_redact(&self, msg: &str) -> String {
+        let keys: Vec<String> = [AiProvider::Anthropic, AiProvider::OpenaiCompatible]
+            .iter()
+            .filter_map(|p| self.ai.keys.get(*p))
+            .collect();
+        providers::redact(msg, &keys)
+    }
+
     pub(crate) async fn ai_test(&self) -> Result<(), String> {
         let s = self.settings();
-        let key = self.ai.keys.get(s.ai.provider);
-        providers::test_request(&self.ai.http, &self.ai.endpoints, &s.ai, key.as_deref()).await
+        let key = self.ai_key(&s.ai)?;
+        providers::test_request(&self.ai.http, &self.ai.endpoints, &s.ai, key.as_deref())
+            .await
+            .map_err(|e| self.ai_redact(&e))
+    }
+
+    fn fault_at(&self, point: &str) -> bool {
+        self.ai.fault.as_ref().is_some_and(|f| f.crash_at(point))
     }
 
     async fn ai_run(self: &Arc<Self>, id: i64, manual: Option<BookInfo>) -> Result<Run, String> {
         let settings = self.settings();
-        if manual.is_none() && !settings.ai.enabled {
-            return Ok(Run::Skipped);
-        }
         let Some(item) = self.db.get_item(id).map_err(|e| e.to_string())? else {
             return Ok(Run::Skipped);
         };
@@ -288,17 +493,21 @@ impl Engine {
         {
             return Ok(Run::Skipped);
         }
-        let Some(pkg) = self
-            .db
-            .get_package(item.package_id)
-            .map_err(|e| e.to_string())?
-        else {
+        // With the AI off only files that were still waiting are released.
+        let release = !settings.ai.enabled;
+        if manual.is_none() && release && item.ai_state != AiState::Pending {
             return Ok(Run::Skipped);
+        }
+        let dests = self.package_dests();
+        let path = |i: &ItemRow| {
+            path_of(
+                i,
+                dests.get(&i.package_id).map(String::as_str).unwrap_or(""),
+            )
         };
-        // The book: all staged files of the package that belong to my archive set.
         let staged: Vec<ItemRow> = self
             .db
-            .items_of_package(pkg.id)
+            .all_items()
             .map_err(|e| e.to_string())?
             .into_iter()
             .filter(|i| {
@@ -308,35 +517,57 @@ impl Engine {
                 )
             })
             .collect();
-        let paths: Vec<PathBuf> = staged.iter().map(|i| path_of(i, &pkg.dest_dir)).collect();
-        let mine = path_of(&item, &pkg.dest_dir);
-        let ex = self.extractor.clone();
-        let sets = {
-            let paths = paths.clone();
-            tokio::task::spawn_blocking(move || ex.find_sets(&paths))
+        // The book: a job that was planned before, or the archive set the
+        // staged files of every package form.
+        let mut set: Option<ArchiveSet> = None;
+        let members: Vec<ItemRow> = if item.ai_job != 0 {
+            let mut m: Vec<ItemRow> = staged
+                .iter()
+                .filter(|i| i.ai_job == item.ai_job && !i.ai_target.is_empty())
+                .cloned()
+                .collect();
+            m.sort_by(|a, b| a.ai_target.cmp(&b.ai_target));
+            m
+        } else {
+            let fresh: Vec<&ItemRow> = staged.iter().filter(|i| i.ai_job == 0).collect();
+            let paths: Vec<PathBuf> = fresh.iter().map(|i| path(i)).collect();
+            let mine = path(&item);
+            let ex = self.extractor.clone();
+            let sets = tokio::task::spawn_blocking(move || ex.find_sets(&paths))
                 .await
-                .map_err(|e| format!("Internal error: {e}"))?
-        };
-        let my_set: Option<ArchiveSet> = sets.into_iter().find(|s| s.volumes.contains(&mine));
-        let members: Vec<ItemRow> = match &my_set {
-            Some(set) => {
-                let mut m: Vec<ItemRow> = set
-                    .volumes
-                    .iter()
-                    .filter_map(|v| {
-                        staged
-                            .iter()
-                            .find(|i| &path_of(i, &pkg.dest_dir) == v)
-                            .cloned()
-                    })
-                    .collect();
-                if !m.iter().any(|i| i.id == id) {
-                    m.push(item.clone());
+                .map_err(|e| format!("Internal error: {e}"))?;
+            match sets.into_iter().find(|s| s.volumes.contains(&mine)) {
+                Some(s) => {
+                    let mut m: Vec<ItemRow> = s
+                        .volumes
+                        .iter()
+                        .filter_map(|v| fresh.iter().find(|i| &path(i) == v).map(|i| (*i).clone()))
+                        .collect();
+                    if !m.iter().any(|i| i.id == id) {
+                        m.push(item.clone());
+                    }
+                    set = Some(s);
+                    m
                 }
-                m
+                None => {
+                    // A later volume without its first one is waiting for it,
+                    // never "not an archive".
+                    if manual.is_none() && is_later_volume(&file_name_of(&mine)) {
+                        let _ = self.db.set_ai(
+                            id,
+                            AiState::Pending,
+                            Some("Waiting for the first part of this split archive"),
+                        );
+                        self.changed();
+                        return Ok(Run::Skipped);
+                    }
+                    vec![item.clone()]
+                }
             }
-            None => vec![item.clone()],
         };
+        if members.is_empty() {
+            return Ok(Run::Skipped);
+        }
         // A split book is processed once all its parts are here.
         if members.iter().any(|i| i.state != ItemState::Completed) {
             return Ok(Run::Skipped);
@@ -361,21 +592,26 @@ impl Engine {
             return Ok(Run::Skipped);
         }
         for i in &ids {
-            let _ = self.db.set_ai(*i, AiState::Processing, None);
+            let _ = self.db.ai_begin(*i);
         }
         self.changed();
+        // Fresh rows: the plan may have been written while waiting.
+        let members: Vec<ItemRow> = ids
+            .iter()
+            .filter_map(|i| self.db.get_item(*i).ok().flatten())
+            .collect();
         match self
-            .ai_process(&settings, &pkg, &members, my_set, manual)
+            .ai_process(&settings, &members, set, manual, release)
             .await
         {
             Ok(()) => {
                 self.changed();
                 Ok(Run::Done)
             }
-            Err(msg) => {
-                for i in &ids {
-                    let _ = self.db.set_ai(*i, AiState::Failed, Some(&msg));
-                }
+            Err(Fail::Crash) => Ok(Run::Skipped),
+            Err(Fail::Msg(msg)) => {
+                let msg = self.ai_redact(&msg);
+                let _ = self.db.ai_fail_unfinished(&ids, &msg);
                 self.changed();
                 if matches!(self.db.get_item(id), Ok(Some(_))) {
                     Err(msg)
@@ -389,31 +625,120 @@ impl Engine {
     async fn ai_process(
         self: &Arc<Self>,
         settings: &Settings,
-        pkg: &crate::db::PackageRow,
         members: &[ItemRow],
         set: Option<ArchiveSet>,
         manual: Option<BookInfo>,
-    ) -> Result<(), String> {
-        let info: Option<BookInfo> = match manual {
-            Some(i) => Some(i),
-            None => match set {
-                // Not an archive: not held back.
-                None => None,
-                Some(set) => self.ai_read(settings, pkg, &set).await?,
-            },
+        release: bool,
+    ) -> Result<(), Fail> {
+        let ids: Vec<i64> = members.iter().map(|m| m.id).collect();
+        let planned = members.iter().any(|m| !m.ai_target.is_empty());
+        let job = members[0].ai_job;
+        // 1. the decision: the user's, the one made before, or a new one
+        let stored = members
+            .iter()
+            .find_map(|m| m.ai_info.as_deref())
+            .and_then(Decision::from_db);
+        let decision = match (manual, stored) {
+            (Some(info), _) => {
+                if job != 0 {
+                    let started = self
+                        .db
+                        .all_items()
+                        .map_err(|e| e.to_string())?
+                        .iter()
+                        .any(|i| i.ai_job == job && i.ai_target.is_empty());
+                    if started {
+                        return Err(Fail::Msg(
+                            "Part of this archive was already moved under its new name. Use Retry to move the rest."
+                                .into(),
+                        ));
+                    }
+                }
+                if planned {
+                    self.db.ai_clear_plan(&ids).map_err(|e| e.to_string())?;
+                }
+                Decision::Book(info)
+            }
+            (None, Some(d)) => d,
+            (None, None) => {
+                if release {
+                    Decision::Plain
+                } else {
+                    match &set {
+                        // Not an archive: not held back.
+                        None => Decision::Plain,
+                        Some(set) => {
+                            let pkgs: Vec<crate::db::PackageRow> = members
+                                .iter()
+                                .filter_map(|m| self.db.get_package(m.package_id).ok().flatten())
+                                .collect();
+                            match self.ai_read(settings, &pkgs, set).await? {
+                                Some(info) => Decision::Book(info),
+                                None => Decision::Plain,
+                            }
+                        }
+                    }
+                }
+            }
         };
-        self.ai_place(settings, pkg, members, info.as_ref()).await
+        // The answer is kept before anything moves: a retry never asks again.
+        let json = decision.to_db();
+        if members.iter().any(|m| m.ai_info.as_deref() != Some(json.as_str())) {
+            self.db.ai_set_info(&ids, &json).map_err(|e| e.to_string())?;
+        }
+        if self.fault_at("decided") {
+            return Err(Fail::Crash);
+        }
+        // 2. the name: chosen once, with its collision counter, and kept
+        let members: Vec<ItemRow> = ids
+            .iter()
+            .filter_map(|i| self.db.get_item(*i).ok().flatten())
+            .collect();
+        let members = if members.iter().all(|m| m.ai_target.is_empty()) {
+            self.ai_plan(settings, &members, &decision)?;
+            ids.iter()
+                .filter_map(|i| self.db.get_item(*i).ok().flatten())
+                .collect()
+        } else {
+            members
+        };
+        if self.fault_at("planned") {
+            return Err(Fail::Crash);
+        }
+        // 3. the moves
+        let mut released: Vec<(i64, PathBuf)> = vec![];
+        for m in members.iter().filter(|m| !m.ai_target.is_empty()) {
+            let dst = PathBuf::from(&m.ai_target);
+            self.ai_move_one(m, &dst, decision.final_state()).await?;
+            if decision.final_state() == AiState::None {
+                released.push((m.package_id, dst));
+            }
+        }
+        // Files that left the AI step as ordinary files are extracted like
+        // any others.
+        let mut by_pkg: std::collections::BTreeMap<i64, Vec<PathBuf>> = Default::default();
+        for (pid, p) in released {
+            by_pkg.entry(pid).or_default().push(p);
+        }
+        for (pid, files) in by_pkg {
+            self.auto_extract_released(pid, files);
+        }
+        Ok(())
     }
 
     /// Reads the cover and asks the model. `Ok(None)`: not an archive of images.
     async fn ai_read(
         self: &Arc<Self>,
         settings: &Settings,
-        pkg: &crate::db::PackageRow,
+        pkgs: &[crate::db::PackageRow],
         set: &ArchiveSet,
-    ) -> Result<Option<BookInfo>, String> {
+    ) -> Result<Option<BookInfo>, Fail> {
         let mut passwords: Vec<String> = vec![];
-        for p in pkg.password.iter().chain(settings.extract_passwords.iter()) {
+        for p in pkgs
+            .iter()
+            .filter_map(|p| p.password.as_ref())
+            .chain(settings.extract_passwords.iter())
+        {
             if !p.is_empty() && !passwords.contains(p) {
                 passwords.push(p.clone());
             }
@@ -428,14 +753,14 @@ impl Engine {
             Ok(Some(c)) => c,
             Ok(None) => return Ok(None),
             Err(crate::extract::ExtractError::WrongPassword) => {
-                return Err("The archive is password protected and none of the saved passwords fits. Add the password in Settings, then retry.".into())
+                return Err(Fail::Msg("The archive is password protected and none of the saved passwords fits. Add the password in Settings, then retry.".into()))
             }
-            Err(e) => return Err(format!("Cannot read the cover: {e}")),
+            Err(e) => return Err(Fail::Msg(format!("Cannot read the cover: {e}"))),
         };
         let (mime, data) = tokio::task::spawn_blocking(move || image::prepare_cover(&cover.bytes))
             .await
             .map_err(|e| format!("Internal error: {e}"))??;
-        let key = self.ai.keys.get(settings.ai.provider);
+        let key = self.ai_key(&settings.ai)?;
         let info = providers::read_cover_info(
             &self.ai.http,
             &self.ai.endpoints,
@@ -446,51 +771,63 @@ impl Engine {
         )
         .await?;
         if info.title.trim().is_empty() {
-            return Err(
+            return Err(Fail::Msg(
                 "The AI could not read a title from the cover. Enter the details by hand.".into(),
-            );
+            ));
         }
         if info.confidence < MIN_CONFIDENCE {
-            return Err(format!(
+            return Err(Fail::Msg(format!(
                 "The AI was not sure enough about this cover (it read \"{}\", confidence {:.2}). Check the details and enter them by hand.",
                 info.title.trim(),
                 info.confidence
-            ));
+            )));
         }
         Ok(Some(info))
     }
 
-    /// Renames (with `info`) or just moves (without) every volume of the
-    /// book, never replacing a file.
-    async fn ai_place(
-        self: &Arc<Self>,
+    /// Chooses the final name of every volume of the book (one collision
+    /// counter for the whole set) and records it, all before anything moves.
+    fn ai_plan(
+        &self,
         settings: &Settings,
-        pkg: &crate::db::PackageRow,
         members: &[ItemRow],
-        info: Option<&BookInfo>,
-    ) -> Result<(), String> {
-        let cur: Vec<PathBuf> = members.iter().map(|i| path_of(i, &pkg.dest_dir)).collect();
+        decision: &Decision,
+    ) -> Result<(), Fail> {
+        let dests = self.package_dests();
+        let cur: Vec<PathBuf> = members
+            .iter()
+            .map(|i| {
+                path_of(
+                    i,
+                    dests.get(&i.package_id).map(String::as_str).unwrap_or(""),
+                )
+            })
+            .collect();
         for p in &cur {
             if !p.is_file() {
-                return Err(format!(
+                return Err(Fail::Msg(format!(
                     "The file {} is missing from the AI folder",
                     file_name_of(p)
-                ));
+                )));
             }
         }
+        let pkg = self
+            .db
+            .get_package(members[0].package_id)
+            .map_err(|e| e.to_string())?
+            .ok_or("This package no longer exists")?;
         let split: Vec<(String, String)> =
             cur.iter().map(|p| split_name(&file_name_of(p))).collect();
         let leader = &members[0];
-        let (new_base, title, volume, author, publisher, final_state) = match info {
-            Some(i) => (
+        let (new_base, title, volume, author, publisher) = match decision {
+            Decision::Book(i) => (
                 rename_base(&settings.ai, i),
                 i.title.trim().to_string(),
                 normalize_volume(&i.volume),
                 i.author.trim().to_string(),
                 i.publisher.trim().to_string(),
-                AiState::Done,
             ),
-            None => {
+            Decision::Plain => {
                 let (b, _) = &split[0];
                 let k = title_key(b);
                 (
@@ -499,7 +836,6 @@ impl Engine {
                     k.map(|k| k.volume).unwrap_or_default(),
                     String::new(),
                     String::new(),
-                    AiState::None,
                 )
             }
         };
@@ -526,50 +862,123 @@ impl Engine {
                 dir.join(format!("{new_base} ({n}){suffix}"))
             }
         };
-        let n = {
-            let _g = self.path_lock.lock().unwrap();
-            (0..10_000u32)
-                .find(|n| {
-                    split.iter().all(|(_, suf)| {
-                        let p = cand(*n, suf);
-                        !p.exists()
-                            && !self
-                                .db
-                                .final_path_in_use(&p.to_string_lossy(), -1)
-                                .unwrap_or(false)
-                    })
+        let _g = self.path_lock.lock().unwrap();
+        let n = (0..10_000u32)
+            .find(|n| {
+                split.iter().all(|(_, suf)| {
+                    let p = cand(*n, suf);
+                    !p.exists()
+                        && !mover::tmp_path(&p).exists()
+                        && !self
+                            .db
+                            .final_path_in_use(&p.to_string_lossy(), -1)
+                            .unwrap_or(false)
                 })
-                .ok_or("No free file name was found in the destination folder")?
-        };
-        let force_copy = self.ai.force_copy;
-        for (idx, m) in members.iter().enumerate() {
-            let target = cand(n, &split[idx].1);
-            let (src, dst) = (cur[idx].clone(), target.clone());
-            tokio::task::spawn_blocking(move || mover::move_no_replace(&src, &dst, force_copy))
+            })
+            .ok_or("No free file name was found in the destination folder")?;
+        let targets: Vec<(i64, String)> = members
+            .iter()
+            .zip(&split)
+            .map(|(m, (_, suf))| (m.id, cand(n, suf).to_string_lossy().into_owned()))
+            .collect();
+        self.db
+            .ai_set_plan(members[0].id, &targets)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Moves one volume to its planned place and records it there. Safe to
+    /// run again after any interruption: it looks at what is on disk first.
+    async fn ai_move_one(
+        &self,
+        m: &ItemRow,
+        dst: &Path,
+        final_state: AiState,
+    ) -> Result<(), Fail> {
+        if self.fault_at("move_start") {
+            return Err(Fail::Crash);
+        }
+        let dests = self.package_dests();
+        let src = path_of(
+            m,
+            dests.get(&m.package_id).map(String::as_str).unwrap_or(""),
+        );
+        let (s2, d2) = (src.clone(), dst.to_path_buf());
+        let state = tokio::task::spawn_blocking(move || classify(&s2, &d2))
+            .await
+            .map_err(|e| format!("Internal error: {e}"))?
+            .map_err(|e| format!("Cannot look at {}: {e}", file_name_of(dst)))?;
+        match state {
+            Where::Moved => {}
+            Where::Neither => {
+                return Err(Fail::Msg(format!(
+                    "The file {} is missing from the AI folder",
+                    file_name_of(&src)
+                )))
+            }
+            Where::Both(false) => {
+                return Err(Fail::Msg(format!(
+                    "A file named {} already exists; nothing was replaced",
+                    file_name_of(dst)
+                )))
+            }
+            Where::Both(true) => {
+                std::fs::remove_file(&src).map_err(|e| {
+                    format!("Cannot remove {} from the AI folder: {e}", file_name_of(&src))
+                })?;
+            }
+            Where::Staged => {
+                let tmp = mover::tmp_path(dst).to_string_lossy().into_owned();
+                let _ = self.db.ai_tmp_add(&tmp);
+                let (s2, d2) = (src.clone(), dst.to_path_buf());
+                let force_copy = self.ai.force_copy;
+                let fault = self.ai.fault.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    mover::move_with(&s2, &d2, force_copy, fault.as_ref())
+                })
                 .await
-                .map_err(|e| format!("Internal error: {e}"))?
-                .map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::AlreadyExists {
+                .map_err(|e| format!("Internal error: {e}"))?;
+                if let Err(e) = res {
+                    if mover::is_crash(&e) {
+                        return Err(Fail::Crash);
+                    }
+                    let _ = self.db.ai_tmp_remove(&tmp);
+                    return Err(Fail::Msg(if e.kind() == std::io::ErrorKind::AlreadyExists {
                         format!(
                             "A file named {} already exists; nothing was replaced",
-                            file_name_of(&target)
+                            file_name_of(dst)
                         )
                     } else {
-                        format!("Cannot move the file to {}: {e}", dir.display())
-                    }
-                })?;
-            let _ = self.db.set_location(
-                m.id,
-                &file_name_of(&target),
-                &dir.to_string_lossy(),
-                &target.to_string_lossy(),
-            );
-            let _ = self.db.set_ai(m.id, final_state, None);
-            self.changed();
+                        format!(
+                            "Cannot move the file to {}: {e}",
+                            dst.parent().unwrap_or(dst).display()
+                        )
+                    }));
+                }
+                let _ = self.db.ai_tmp_remove(&tmp);
+            }
         }
+        if self.fault_at("db") {
+            return Err(Fail::Crash);
+        }
+        self.db
+            .ai_finish_member(
+                m.id,
+                &file_name_of(dst),
+                &dst.parent()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                &dst.to_string_lossy(),
+                final_state,
+            )
+            .map_err(|e| e.to_string())?;
+        self.changed();
         Ok(())
     }
 }
+
+/// Where the key's service address is remembered.
+const KEY_HOST_KV: &str = "ai_key_host_openai";
 
 #[cfg(test)]
 mod tests {
