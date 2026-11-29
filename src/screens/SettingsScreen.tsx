@@ -3,7 +3,7 @@ import { DirField, Icon, Spinner } from '../components/common';
 import { AiGroup } from '../components/AiGroup';
 import { RulesGroup } from '../components/RulesGroup';
 import { Group, Row } from '../components/SettingsParts';
-import { validateSettings } from '../lib/rules';
+import { locateRuleError, validateSettings } from '../lib/rules';
 import { invoke } from '../lib/ipc';
 import { logout, run, saveSettings, trySaveSettings } from '../lib/actions';
 import { daysUntil, formatBytes, formatDate } from '../lib/format';
@@ -23,6 +23,8 @@ export function SettingsScreen() {
   const [busy, setBusy] = useState(false);
   const [newPw, setNewPw] = useState('');
   const [saveError, setSaveError] = useState<string | null>(null);
+  /** The backend's rejection text and the rules it was about, to show it next to the rule while they are unchanged. */
+  const [rejection, setRejection] = useState<{ error: string; rules: string } | null>(null);
 
   const prevSaved = useRef(saved);
   useEffect(() => {
@@ -35,6 +37,7 @@ export function SettingsScreen() {
   const set = <K extends keyof Settings>(k: K, v: Settings[K]) => setDraft({ ...draft, [k]: v });
   const dirty = JSON.stringify(draft) !== JSON.stringify(saved);
   const validation = validateSettings(draft);
+  const ruleRejection = rejection && rejection.rules === JSON.stringify(draft.folderRules) ? locateRuleError(rejection.error, draft.folderRules) : null;
 
   const clampInt = (v: string, min: number, max: number, fallback: number) => {
     const n = Math.round(Number(v));
@@ -49,9 +52,11 @@ export function SettingsScreen() {
     }
     setBusy(true);
     setSaveError(null);
+    setRejection(null);
     const err = await trySaveSettings(draft);
     setBusy(false);
     if (err) {
+      setRejection({ error: err, rules: JSON.stringify(draft.folderRules) });
       setSaveError(t('settings.rejected', { error: err }));
       return false;
     }
@@ -149,7 +154,7 @@ export function SettingsScreen() {
             {check('groupByWorkTitle', t('settings.groupByWorkTitle'), t('settings.groupByWorkTitleHint'))}
           </Group>
 
-          <RulesGroup rules={draft.folderRules} onChange={(r) => set('folderRules', r)} recent={draft.recentDestDirs} errors={validation.rules} />
+          <RulesGroup rules={draft.folderRules} onChange={(r) => set('folderRules', r)} recent={draft.recentDestDirs} errors={validation.rules} backendError={ruleRejection} />
 
           <AiGroup ai={draft.ai} onChange={(a) => set('ai', a)} recent={draft.recentDestDirs} errors={validation.ai} ensureSaved={ensureSaved} />
 
@@ -229,7 +234,7 @@ export function SettingsScreen() {
         <span className={`mr-auto min-w-0 truncate text-[12px] ${saveError || !validation.ok ? 'text-err' : dirty ? 'text-warn' : 'text-muted'}`} role="status" title={saveError ?? undefined} data-testid="settings-status">
           {saveError ?? (!validation.ok && dirty ? t('settings.invalid') : dirty ? t('settings.unsaved') : '')}
         </span>
-        <button className="btn" disabled={!dirty || busy} onClick={() => { setDraft(saved); setSaveError(null); }}>
+        <button className="btn" disabled={!dirty || busy} onClick={() => { setDraft(saved); setSaveError(null); setRejection(null); }}>
           {t('settings.revert')}
         </button>
         <button className="btn btn-primary" disabled={!dirty || busy || !validation.ok} onClick={() => void save()}>

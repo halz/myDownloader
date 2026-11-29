@@ -5,7 +5,7 @@ import { invoke } from '../lib/ipc';
 import { refreshSettings } from '../lib/actions';
 import { formatBytes } from '../lib/format';
 import { useT } from '../lib/i18n';
-import { applyExisting, existingQuery, hostOf, mergeRows, rowId, suggestPackageName, type Row } from '../lib/linkRows';
+import { applyExisting, existingQuery, hostOf, mergeRows, pageUrlsIn, rowId, shouldReadPages, suggestPackageName, type CheckSource, type Row } from '../lib/linkRows';
 import { useApp } from '../lib/store';
 import { useUi } from '../lib/ui';
 import type { NewLink, PageInfo } from '../lib/types';
@@ -28,6 +28,8 @@ export function AddLinksDialog() {
   const [refreshing, setRefreshing] = useState(false);
   const [checking, setChecking] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  /** Page URLs found in clipboard text that have not been read (only a check the user runs reads them). */
+  const [unread, setUnread] = useState<string[]>([]);
   const [adding, setAdding] = useState(false);
   const [nameEdited, setNameEdited] = useState(false);
   const [form, setForm] = useState<PackageForm>({
@@ -50,15 +52,21 @@ export function AddLinksDialog() {
     }
   }, [settings]);
 
-  const runCheck = async (source: string) => {
+  const runCheck = async (source: string, from: CheckSource) => {
     if (!source.trim()) return;
     setChecking((n) => n + 1);
     setError(null);
     try {
       const dest = formRef.current.destDir.trim();
       markedDest.current = dest;
-      const res = await invoke('check_links', { text: source, destDir: dest || null });
+      const res = await invoke('check_links', { text: source, destDir: dest || null, readPages: shouldReadPages(from) });
       if (res.links.length === 0 && res.pages.length === 0) setError(t('add.noLinks'));
+      if (from === 'clipboard') {
+        const found = pageUrlsIn(source);
+        setUnread((u) => [...u, ...found.filter((x) => !u.includes(x))]);
+      } else if (res.pages.length) {
+        setUnread((u) => u.filter((x) => !res.pages.some((p) => p.url === x)));
+      }
       setPages((ps) => [...ps.filter((p) => !res.pages.some((n) => n.url === p.url)), ...res.pages]);
       setRows((r) => mergeRows(r, res.links, skipExisting));
     } catch (e) {
@@ -75,7 +83,7 @@ export function AddLinksDialog() {
     const auto = incoming.filter((i) => i.auto).map((i) => i.text);
     const manual = incoming.filter((i) => !i.auto).map((i) => i.text);
     if (manual.length) setText((cur) => [cur, ...manual].filter(Boolean).join('\n'));
-    if (auto.length) void runCheck(auto.join('\n'));
+    if (auto.length) void runCheck(auto.join('\n'), 'clipboard');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [incoming]);
 
@@ -172,7 +180,7 @@ export function AddLinksDialog() {
     if (pending) {
       const src = text;
       setText('');
-      void runCheck(src);
+      void runCheck(src, 'user');
     } else if (canAdd) void add();
   };
 
@@ -239,6 +247,22 @@ export function AddLinksDialog() {
         <div role="alert" className="selectable mt-2 flex items-start gap-2 rounded-md bg-err-bg px-3 py-2 text-err">
           <Icon name="alert" className="mt-0.5" />
           <span className="min-w-0 break-words">{error}</span>
+        </div>
+      )}
+
+      {unread.length > 0 && (
+        <div role="note" data-testid="unread-pages" className="mt-2 flex items-start gap-2 rounded-md bg-warn-bg px-3 py-2 text-[12px] text-warn">
+          <Icon name="alert" size={14} className="mt-px shrink-0" />
+          <span className="min-w-0 flex-1">
+            {t('add.unreadPages', { n: unread.length })}
+            <span className="selectable block truncate text-muted" title={unread.join('\n')}>
+              {unread.map(hostOf).join(', ')}
+            </span>
+          </span>
+          <button type="button" className="btn btn-sm shrink-0" disabled={checking > 0} onClick={() => void runCheck(unread.join('\n'), 'user')}>
+            <Icon name="file" size={13} />
+            {t('add.readPages')}
+          </button>
         </div>
       )}
 

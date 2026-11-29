@@ -32,7 +32,9 @@ function WatchCard({ w, onRemove }: { w: WatchPage; onRemove: (w: WatchPage) => 
   /** The value being saved, shown at once until the list refreshes. */
   const [pendingEnabled, setPendingEnabled] = useState<boolean | null>(null);
 
+  const enabledNow = pendingEnabled ?? w.enabled;
   const checkNow = async () => {
+    if (!enabledNow) return;
     setChecking(true);
     const ok = await run(() => invoke('check_watch_now', { id: w.id }));
     setChecking(false);
@@ -61,7 +63,7 @@ function WatchCard({ w, onRemove }: { w: WatchPage; onRemove: (w: WatchPage) => 
           </div>
         </div>
         <label className="flex shrink-0 items-center gap-1.5">
-          <input type="checkbox" role="switch" checked={pendingEnabled ?? w.enabled} onChange={(e) => void toggle(e.target.checked)} aria-label={`${t('watch.field.enabled')}: ${w.title || w.url}`} />
+          <input type="checkbox" role="switch" checked={enabledNow} onChange={(e) => void toggle(e.target.checked)} aria-label={`${t('watch.field.enabled')}: ${w.title || w.url}`} />
           {t('watch.field.enabled')}
         </label>
       </div>
@@ -92,14 +94,22 @@ function WatchCard({ w, onRemove }: { w: WatchPage; onRemove: (w: WatchPage) => 
         </div>
         <div>
           <dt className="text-muted">{t('watch.counts')}</dt>
-          <dd className="tnum m-0">{t('watch.counts.value', { known: w.knownLinks, added: w.addedLinks })}</dd>
+          <dd className="tnum m-0" data-testid="watch-counts">{t('watch.counts.value', { known: w.knownLinks, added: w.addedLinks, skipped: w.skippedLinks })}</dd>
         </div>
       </dl>
+      {w.skippedLinks > 0 && (
+        <div className="mx-4 mb-2 flex items-start gap-2 rounded-md bg-warn-bg px-3 py-1.5 text-[12px] text-warn" data-testid="watch-skipped" role="note">
+          <Icon name="folder" size={13} className="mt-px shrink-0" />
+          <span className="min-w-0">{t('watch.skipped', { n: w.skippedLinks })}</span>
+        </div>
+      )}
       <div className="flex justify-end gap-1.5 border-t border-line/60 px-4 py-2">
-        <button className="btn" onClick={() => void checkNow()} disabled={checking}>
-          {checking ? <Spinner /> : <Icon name="refresh" size={13} />}
-          {checking ? t('watch.checking') : t('watch.checkNow')}
-        </button>
+        <span title={enabledNow ? undefined : t('watch.checkNow.disabledTip')}>
+          <button className="btn" onClick={() => void checkNow()} disabled={checking || !enabledNow} aria-label={enabledNow ? undefined : `${t('watch.checkNow')} (${t('watch.checkNow.disabledTip')})`}>
+            {checking ? <Spinner /> : <Icon name="refresh" size={13} />}
+            {checking ? t('watch.checking') : t('watch.checkNow')}
+          </button>
+        </span>
         <button className="btn" onClick={() => openWatchDialog({ editId: w.id })}>
           <Icon name="edit" size={13} />
           {t('common.edit')}

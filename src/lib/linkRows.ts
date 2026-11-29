@@ -89,3 +89,37 @@ export function hostOf(url: string): string {
     return url;
   }
 }
+
+/** Where text handed to the check came from. */
+export type CheckSource = 'clipboard' | 'user';
+
+/**
+ * Whether `check_links` may fetch the web pages whose URLs are in the text.
+ * Only a check the user ran themselves may: text from the clipboard monitor
+ * must never make the app request URLs the user did not choose.
+ */
+export function shouldReadPages(source: CheckSource): boolean {
+  return source === 'user';
+}
+
+const RG_HOSTS = ['rapidgator.net', 'rg.to', 'rapidgator.asia'];
+
+/**
+ * The http(s) URLs in `text` that are not Rapidgator links (what the backend
+ * would treat as link-list pages), in order and without duplicates.
+ */
+export function pageUrlsIn(text: string): string[] {
+  const out: string[] = [];
+  for (const m of text.matchAll(/https?:\/\/[^\s<>"'[\]()　-〿（）]+/gi)) {
+    const u = m[0].replace(/[.,;:!?、。]+$/, '');
+    let host: string;
+    try {
+      host = new URL(u).hostname.toLowerCase().replace(/^www\./, '');
+    } catch {
+      continue;
+    }
+    if (RG_HOSTS.includes(host) || out.includes(u)) continue;
+    out.push(u);
+  }
+  return out;
+}

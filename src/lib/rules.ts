@@ -9,7 +9,7 @@ export const isAiField = (f: RuleField): boolean => AI_FIELDS.includes(f);
 export const DEST_PLACEHOLDERS = ['title', 'volume', 'author', 'publisher'] as const;
 export const NAME_PLACEHOLDERS = ['title', 'volume', 'volume2', 'author', 'publisher'] as const;
 
-export type RuleErrorCode = 'nameEmpty' | 'noConditions' | 'valueEmpty' | 'regex' | 'destEmpty' | 'relative' | 'placeholder';
+export type RuleErrorCode = 'nameEmpty' | 'noConditions' | 'valueEmpty' | 'destEmpty' | 'relative' | 'placeholder';
 
 export interface RuleErrors {
   name?: RuleErrorCode;
@@ -21,9 +21,13 @@ export interface RuleErrors {
 
 export const hasRuleErrors = (e: RuleErrors): boolean => !!e.name || !!e.destDir || e.conditions.some(Boolean);
 
-/** Absolute on POSIX (`/x`), Windows drive (`C:\x`, `C:/x`) or UNC (`\\host\x`). */
+/**
+ * A folder the backend accepts: absolute on POSIX (`/x`), Windows drive
+ * (`C:\x`, `C:/x`) or UNC (`\\host\x`), or the home folder written as `~`,
+ * `~/x` or `~\x` (the backend expands it; `~name` is not accepted).
+ */
 export function isAbsolutePath(p: string): boolean {
-  return /^(\/|[A-Za-z]:[\\/]|\\\\)/.test(p.trim());
+  return /^(\/|[A-Za-z]:[\\/]|\\\\|~$|~[\\/])/.test(p.trim());
 }
 
 /** First `{name}` in `s` that is not in `allowed`, or null. */
@@ -32,16 +36,32 @@ export function unknownPlaceholder(s: string, allowed: readonly string[]): strin
   return null;
 }
 
+/**
+ * Only an empty value is judged here. Regular expressions are compiled by the
+ * backend with Rust's `regex` crate, whose syntax differs from JavaScript's
+ * (`(?i)` is valid, lookaround and backreferences are not), so the UI does
+ * not guess: a rejection from the backend is shown instead.
+ */
 export function validateCondition(c: RuleCondition): RuleErrorCode | undefined {
-  if (c.value.trim() === '') return 'valueEmpty';
-  if (c.op === 'regex') {
-    try {
-      new RegExp(c.value, 'iu');
-    } catch {
-      return 'regex';
-    }
+  return c.value.trim() === '' ? 'valueEmpty' : undefined;
+}
+
+/**
+ * Finds the rule a backend rejection names. The backend writes
+ * `Folder rule "<name>": <reason>` (or `Folder rule <n>: <reason>` for an
+ * unnamed rule, n counting from 1). Returns the rule index and the reason, or
+ * null when the text does not name a rule.
+ */
+export function locateRuleError(message: string, rules: readonly FolderRule[]): { index: number; text: string } | null {
+  const m = /Folder rule (?:"([^"]*)"|(\d+)): ([\s\S]*)$/.exec(message);
+  if (!m) return null;
+  const text = m[3]!.trim();
+  if (m[1] !== undefined) {
+    const index = rules.findIndex((r) => r.name.trim() === m[1]!.trim());
+    return index >= 0 ? { index, text } : null;
   }
-  return undefined;
+  const index = Number(m[2]) - 1;
+  return index >= 0 && index < rules.length ? { index, text } : null;
 }
 
 export function validateRule(rule: FolderRule): RuleErrors {

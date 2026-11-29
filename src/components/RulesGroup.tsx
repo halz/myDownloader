@@ -21,7 +21,6 @@ const ERR_KEY: Record<RuleErrorCode, Key> = {
   nameEmpty: 'rules.err.nameEmpty',
   noConditions: 'rules.err.noConditions',
   valueEmpty: 'rules.err.valueEmpty',
-  regex: 'rules.err.regex',
   destEmpty: 'rules.err.destEmpty',
   relative: 'rules.err.relative',
   placeholder: 'rules.err.placeholder',
@@ -33,11 +32,14 @@ export function RulesGroup({
   onChange,
   recent,
   errors,
+  backendError,
 }: {
   rules: FolderRule[];
   onChange: (r: FolderRule[]) => void;
   recent: string[];
   errors: Record<string, RuleErrors>;
+  /** A rejection from the backend that names one of the rules (index into `rules`). */
+  backendError?: { index: number; text: string } | null;
 }) {
   const t = useT();
   const patch = (i: number, p: Partial<FolderRule>) => onChange(rules.map((r, j) => (j === i ? { ...r, ...p } : r)));
@@ -86,6 +88,12 @@ export function RulesGroup({
                 </button>
               </div>
               <div className="space-y-2 px-3 py-2">
+                {backendError?.index === i && (
+                  <div role="alert" data-testid="rule-backend-error" className="selectable flex items-start gap-2 rounded-md bg-err-bg px-3 py-1.5 text-err">
+                    <Icon name="alert" size={14} className="mt-0.5 shrink-0" />
+                    <span className="min-w-0 break-words">{t('rules.err.backend', { error: backendError.text })}</span>
+                  </div>
+                )}
                 {e.name && <FieldError>{errText(t, e.name)}</FieldError>}
                 <div className="text-[12px] text-muted">{t('rules.conditions.all')}</div>
                 {r.conditions.map((c, k) => {
@@ -129,6 +137,7 @@ export function RulesGroup({
                         </button>
                       </div>
                       {ce && <FieldError>{errText(t, ce)}</FieldError>}
+                      {c.op === 'regex' && <div className="mt-0.5 text-[12px] text-muted">{t('rules.regexNote')}</div>}
                       {isAiField(c.field) && <div className="mt-0.5 text-[12px] text-muted">{t('rules.afterAi.note')}</div>}
                     </div>
                   );
@@ -172,6 +181,7 @@ export function RulesGroup({
             {t('rules.legend.placeholders', { list: DEST_PLACEHOLDERS.map((p) => `{${p}}`).join(' ') })}
           </li>
           <li>{t('rules.legend.match')}</li>
+          <li>{t('rules.regexNote')}</li>
           <li>{t('rules.legend.ai', { fields: AI_FIELDS.map((f) => t(`rules.field.${f}`)).join(' / ') })}</li>
         </ul>
       </div>
