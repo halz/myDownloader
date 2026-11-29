@@ -1,9 +1,14 @@
 name: Release
 
+# Pushing a `v*` tag builds the installers and attaches them to a draft
+# GitHub Release. Running this workflow by hand (Actions -> Release -> Run
+# workflow) only builds: no tag and no release are created, and the
+# installers are available as artifacts of the run.
 on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -55,8 +60,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: 'myDownloader ${{ github.ref_name }}'
+          tagName: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          releaseName: ${{ github.ref_type == 'tag' && format('myDownloader {0}', github.ref_name) || '' }}
+          uploadWorkflowArtifacts: true
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
