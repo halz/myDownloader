@@ -1,0 +1,25 @@
+[package]
+name = "mydownloader-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GUI-independent download engine and Rapidgator API client for myDownloader"
+
+[dependencies]
+fs4 = "1.1.0"
+futures-util = "0.3.34"
+md-5 = "0.11.0"
+mydownloader-extract = { path = "../extract" }
+regex = "1.13.2"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "form", "stream"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "io-util"] }
+tokio-util = "0.7.20"
+
+[dev-dependencies]
+axum = "0.8.9"
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["full"] }

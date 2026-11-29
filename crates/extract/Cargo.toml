@@ -1,0 +1,16 @@
+[package]
+name = "mydownloader-extract"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Archive detection and extraction (zip / 7z / rar) for myDownloader"
+
+[dependencies]
+encoding_rs = "0.8.44"
+sevenz-rust2 = "0.27.0"
+thiserror = "2"
+unrar = "0.5.8"
+zip = "9.9.0"
+
+[dev-dependencies]
+tempfile = "3.27.0"
