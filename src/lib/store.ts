@@ -1,0 +1,203 @@
+import { create } from 'zustand';
+import type {
+  AccountState,
+  DownloadItem,
+  DownloadPackage,
+  ExtractEvent,
+  ItemState,
+  ProgressEvent,
+  Settings,
+} from './types';
+
+/** A package without its items; items live in `itemsById` so progress ticks touch only what changed. */
+export type PkgMeta = Omit<DownloadPackage, 'items'> & { itemIds: number[] };
+
+export interface Agg {
+  total: number;
+  size: number;
+  downloaded: number;
+  speed: number;
+  counts: Record<ItemState, number>;
+  /** Package level state derived from its items. */
+  status: ItemState;
+}
+
+const STATES: ItemState[] = ['queued', 'resolving', 'downloading', 'verifying', 'paused', 'completed', 'failed'];
+
+export function emptyCounts(): Record<ItemState, number> {
+  return { queued: 0, resolving: 0, downloading: 0, verifying: 0, paused: 0, completed: 0, failed: 0 };
+}
+
+export function computeAgg(itemIds: readonly number[], itemsById: Readonly<Record<number, DownloadItem>>): Agg {
+  const counts = emptyCounts();
+  let size = 0;
+  let downloaded = 0;
+  let speed = 0;
+  let total = 0;
+  for (const id of itemIds) {
+    const it = itemsById[id];
+    if (!it) continue;
+    total++;
+    counts[it.state]++;
+    size += it.size;
+    downloaded += it.state === 'completed' && it.size > 0 ? it.size : it.downloaded;
+    speed += it.speed;
+  }
+  let status: ItemState = 'queued';
+  if (total === 0) status = 'paused';
+  else if (counts.downloading > 0) status = 'downloading';
+  else if (counts.resolving > 0) status = 'resolving';
+  else if (counts.verifying > 0) status = 'verifying';
+  else if (counts.completed === total) status = 'completed';
+  else if (counts.failed > 0) status = 'failed';
+  else if (counts.queued > 0) status = 'queued';
+  else status = 'paused';
+  return { total, size, downloaded, speed, counts, status };
+}
+
+function aggEqual(a: Agg, b: Agg): boolean {
+  if (a.total !== b.total || a.size !== b.size || a.downloaded !== b.downloaded || a.speed !== b.speed || a.status !== b.status)
+    return false;
+  return STATES.every((s) => a.counts[s] === b.counts[s]);
+}
+
+function itemEqual(a: DownloadItem, b: DownloadItem): boolean {
+  return (
+    a.id === b.id &&
+    a.packageId === b.packageId &&
+    a.fileId === b.fileId &&
+    a.url === b.url &&
+    a.name === b.name &&
+    a.relativeDir === b.relativeDir &&
+    a.size === b.size &&
+    a.downloaded === b.downloaded &&
+    a.state === b.state &&
+    a.error === b.error &&
+    a.speed === b.speed
+  );
+}
+
+function metaEqual(a: PkgMeta, b: PkgMeta): boolean {
+  return (
+    a.id === b.id &&
+    a.name === b.name &&
+    a.destDir === b.destDir &&
+    a.createdAt === b.createdAt &&
+    a.hasPassword === b.hasPassword &&
+    a.extractState === b.extractState &&
+    a.extractProgress === b.extractProgress &&
+    a.extractError === b.extractError &&
+    a.itemIds.length === b.itemIds.length &&
+    a.itemIds.every((v, i) => v === b.itemIds[i])
+  );
+}
+
+export interface DownloadsState {
+  loaded: boolean;
+  packages: PkgMeta[];
+  itemsById: Record<number, DownloadItem>;
+  aggs: Record<number, Agg>;
+  totalSpeed: number;
+  /** File currently being extracted, per package. */
+  extractFile: Record<number, string | null>;
+}
+
+export const initialDownloads: DownloadsState = {
+  loaded: false,
+  packages: [],
+  itemsById: {},
+  aggs: {},
+  totalSpeed: 0,
+  extractFile: {},
+};
+
+/** Pure: replaces the list, reusing previous object identities when nothing changed. */
+export function replacePackages(prev: DownloadsState, list: DownloadPackage[]): DownloadsState {
+  const itemsById: Record<number, DownloadItem> = {};
+  const packages: PkgMeta[] = [];
+  const aggs: Record<number, Agg> = {};
+  let changedPackages = list.length !== prev.packages.length;
+  list.forEach((p, idx) => {
+    const itemIds: number[] = [];
+    for (const it of p.items) {
+      const old = prev.itemsById[it.id];
+      itemsById[it.id] = old && itemEqual(old, it) ? old : it;
+      itemIds.push(it.id);
+    }
+    const { items: _items, ...rest } = p;
+    void _items;
+    const meta: PkgMeta = { ...rest, itemIds };
+    const oldMeta = prev.packages[idx];
+    const reused = oldMeta && metaEqual(oldMeta, meta) ? oldMeta : meta;
+    if (reused !== oldMeta) changedPackages = true;
+    packages.push(reused);
+    const agg = computeAgg(itemIds, itemsById);
+    const oldAgg = prev.aggs[p.id];
+    aggs[p.id] = oldAgg && aggEqual(oldAgg, agg) ? oldAgg : agg;
+  });
+  let totalSpeed = 0;
+  for (const id in aggs) totalSpeed += aggs[id]!.speed;
+  return {
+    ...prev,
+    loaded: true,
+    packages: changedPackages ? packages : prev.packages,
+    itemsById,
+    aggs,
+    totalSpeed: Math.max(totalSpeed, 0),
+  };
+}
+
+/** Pure: applies a `downloads:progress` delta in place; only touched items/packages get new identities. */
+export function applyProgressDelta(prev: DownloadsState, ev: ProgressEvent): DownloadsState {
+  let itemsById: Record<number, DownloadItem> | null = null;
+  const touched = new Set<number>();
+  for (const u of ev.items) {
+    const cur = (itemsById ?? prev.itemsById)[u.id];
+    if (!cur) continue;
+    if (cur.downloaded === u.downloaded && cur.speed === u.speed && cur.state === u.state) continue;
+    if (!itemsById) itemsById = { ...prev.itemsById };
+    itemsById[u.id] = { ...cur, downloaded: u.downloaded, speed: u.speed, state: u.state };
+    touched.add(cur.packageId);
+  }
+  if (!itemsById) return prev.totalSpeed === ev.totalSpeed ? prev : { ...prev, totalSpeed: ev.totalSpeed };
+  const aggs = { ...prev.aggs };
+  for (const p of prev.packages) {
+    if (!touched.has(p.id)) continue;
+    const agg = computeAgg(p.itemIds, itemsById);
+    const old = prev.aggs[p.id];
+    aggs[p.id] = old && aggEqual(old, agg) ? old : agg;
+  }
+  return { ...prev, itemsById, aggs, totalSpeed: ev.totalSpeed };
+}
+
+/** Pure: applies an `extract:progress` event to the package it names. */
+export function applyExtractEvent(prev: DownloadsState, ev: ExtractEvent): DownloadsState {
+  const idx = prev.packages.findIndex((p) => p.id === ev.packageId);
+  if (idx < 0) return prev;
+  const old = prev.packages[idx]!;
+  const next: PkgMeta = { ...old, extractState: ev.state, extractProgress: ev.progress, extractError: ev.error };
+  const packages = prev.packages.slice();
+  packages[idx] = next;
+  return { ...prev, packages, extractFile: { ...prev.extractFile, [ev.packageId]: ev.currentFile } };
+}
+
+interface AppState extends DownloadsState {
+  account: AccountState | null;
+  settings: Settings | null;
+  setAccount: (a: AccountState) => void;
+  setSettings: (s: Settings) => void;
+  setPackages: (list: DownloadPackage[]) => void;
+  applyProgress: (ev: ProgressEvent) => void;
+  applyExtract: (ev: ExtractEvent) => void;
+}
+
+export const useApp = create<AppState>((set) => ({
+  ...initialDownloads,
+  account: null,
+  settings: null,
+  setAccount: (account) => set({ account }),
+  setSettings: (settings) => set({ settings }),
+  setPackages: (list) => set((s) => replacePackages(s, list)),
+  applyProgress: (ev) => set((s) => applyProgressDelta(s, ev)),
+  applyExtract: (ev) => set((s) => applyExtractEvent(s, ev)),
+}));

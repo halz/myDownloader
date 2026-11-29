@@ -1,0 +1,238 @@
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { DirField, Icon, Spinner } from '../components/common';
+import { invoke } from '../lib/ipc';
+import { run, saveSettings } from '../lib/actions';
+import { daysUntil, formatBytes, formatDate } from '../lib/format';
+import { useT } from '../lib/i18n';
+import { useApp } from '../lib/store';
+import { useUi } from '../lib/ui';
+import type { AccountState, Language, Settings } from '../lib/types';
+import type { TFn } from '../lib/i18n';
+
+function Group({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <section className="mb-4 rounded-lg border border-line bg-surface">
+      <h3 className="m-0 border-b border-line px-4 py-2 text-[13px] font-semibold">{title}</h3>
+      <div className="px-4 py-2">{children}</div>
+    </section>
+  );
+}
+
+function Row({ label, hint, children, htmlFor }: { label: string; hint?: string; children: ReactNode; htmlFor?: string }) {
+  return (
+    <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,340px)] items-center gap-x-6 gap-y-0.5 border-b border-line/60 py-2 last:border-b-0 max-[1000px]:grid-cols-1">
+      <div className="min-w-0">
+        <label htmlFor={htmlFor} className="block">
+          {label}
+        </label>
+        {hint && <div className="text-[12px] text-muted">{hint}</div>}
+      </div>
+      <div className="min-w-0">{children}</div>
+    </div>
+  );
+}
+
+export function SettingsScreen() {
+  const t = useT();
+  const saved = useApp((s) => s.settings);
+  const account = useApp((s) => s.account);
+  const toast = useUi((s) => s.toast);
+  const openLogin = useUi((s) => s.openLogin);
+  const [draft, setDraft] = useState<Settings | null>(saved);
+  const [busy, setBusy] = useState(false);
+  const [newPw, setNewPw] = useState('');
+
+  const prevSaved = useRef(saved);
+  useEffect(() => {
+    // follow external changes (language switch, recent dirs) unless the user has unsaved edits
+    setDraft((d) => (d === null || JSON.stringify(d) === JSON.stringify(prevSaved.current) ? saved : d));
+    prevSaved.current = saved;
+  }, [saved]);
+
+  if (!draft || !saved) return <div className="p-6 text-muted">{t('common.loading')}</div>;
+  const set = <K extends keyof Settings>(k: K, v: Settings[K]) => setDraft({ ...draft, [k]: v });
+  const dirty = JSON.stringify(draft) !== JSON.stringify(saved);
+
+  const clampInt = (v: string, min: number, max: number, fallback: number) => {
+    const n = Math.round(Number(v));
+    return Number.isFinite(n) && v !== '' ? Math.max(min, Math.min(max, n)) : fallback;
+  };
+
+  const save = async () => {
+    setBusy(true);
+    const ok = await saveSettings(draft);
+    setBusy(false);
+    if (ok) toast('success', t('settings.saved'));
+  };
+
+  const setLanguage = async (language: Language) => {
+    setDraft({ ...draft, language });
+    await saveSettings({ language });
+  };
+
+  const addPw = () => {
+    const p = newPw.trim();
+    if (!p || draft.extractPasswords.includes(p)) return;
+    set('extractPasswords', [...draft.extractPasswords, p]);
+    setNewPw('');
+  };
+  const movePw = (i: number, d: number) => {
+    const a = [...draft.extractPasswords];
+    const j = i + d;
+    if (j < 0 || j >= a.length) return;
+    [a[i], a[j]] = [a[j]!, a[i]!];
+    set('extractPasswords', a);
+  };
+
+  const check = (k: 'speedLimitEnabled' | 'autoStart' | 'verifyMd5' | 'clipboardMonitor' | 'autoExtract' | 'extractToSubfolder' | 'deleteArchivesAfterExtract' | 'notifyOnComplete' | 'apiLog', label: string, hint?: string) => (
+    <Row label={label} hint={hint} htmlFor={`s-${k}`}>
+      <input id={`s-${k}`} type="checkbox" checked={draft[k]} onChange={(e) => set(k, e.target.checked)} />
+    </Row>
+  );
+
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="scroll-thin min-h-0 flex-1 overflow-auto p-4">
+        <div className="mx-auto max-w-[820px]">
+          <Group title={t('settings.account')}>
+            <Row label={account?.loggedIn ? (account.email ?? '') : t('account.loggedOut')} hint={account?.loggedIn ? accountHint(account, t) : undefined}>
+              {account?.loggedIn ? (
+                <button className="btn" onClick={() => void run(() => invoke('logout'))}>
+                  {t('settings.logout')}
+                </button>
+              ) : (
+                <button className="btn btn-primary" onClick={() => openLogin()}>
+                  {t('login.submit')}
+                </button>
+              )}
+            </Row>
+          </Group>
+
+          <Group title={t('settings.group.dest')}>
+            <Row label={t('settings.defaultDest')} htmlFor="s-dest">
+              <DirField id="s-dest" value={draft.defaultDestDir} onChange={(v) => set('defaultDestDir', v)} recent={draft.recentDestDirs} />
+            </Row>
+            <Row label={t('settings.recentDirs')} hint={t('settings.recentDirsHint', { n: draft.recentDestDirs.length })}>
+              <button className="btn" disabled={draft.recentDestDirs.length === 0} onClick={() => set('recentDestDirs', [])}>
+                {t('settings.clearRecent')}
+              </button>
+            </Row>
+          </Group>
+
+          <Group title={t('settings.group.download')}>
+            <Row label={t('settings.maxConcurrent')} hint="1–10" htmlFor="s-max">
+              <input id="s-max" type="number" min={1} max={10} className="input w-24 tnum" value={draft.maxConcurrentDownloads} onChange={(e) => set('maxConcurrentDownloads', clampInt(e.target.value, 1, 10, draft.maxConcurrentDownloads))} />
+            </Row>
+            <Row label={t('settings.connections')} hint="1–8" htmlFor="s-conn">
+              <input id="s-conn" type="number" min={1} max={8} className="input w-24 tnum" value={draft.connectionsPerFile} onChange={(e) => set('connectionsPerFile', clampInt(e.target.value, 1, 8, draft.connectionsPerFile))} />
+            </Row>
+            {check('autoStart', t('settings.autoStart'), t('settings.autoStartHint'))}
+            {check('verifyMd5', t('settings.verifyMd5'))}
+          </Group>
+
+          <Group title={t('settings.group.speed')}>
+            {check('speedLimitEnabled', t('settings.speedLimitEnabled'))}
+            <Row label={t('settings.speedLimitKib')} hint={`≈ ${formatBytes(draft.speedLimitKib * 1024)}/s`} htmlFor="s-kib">
+              <div className="flex items-center gap-2">
+                <input id="s-kib" type="number" min={1} step={256} className="input w-28 tnum" value={draft.speedLimitKib} onChange={(e) => set('speedLimitKib', clampInt(e.target.value, 1, 10_000_000, draft.speedLimitKib))} />
+                <span className="text-muted">KiB/s</span>
+              </div>
+            </Row>
+          </Group>
+
+          <Group title={t('settings.group.clipboard')}>{check('clipboardMonitor', t('settings.clipboardMonitor'), t('settings.clipboardMonitorHint'))}</Group>
+
+          <Group title={t('settings.group.extract')}>
+            {check('autoExtract', t('settings.autoExtract'))}
+            {check('extractToSubfolder', t('settings.extractToSubfolder'))}
+            {check('deleteArchivesAfterExtract', t('settings.deleteArchives'))}
+            <Row label={t('settings.passwords')} hint={t('settings.passwordsHint')} htmlFor="s-pw">
+              <ul className="m-0 mb-2 list-none p-0">
+                {draft.extractPasswords.length === 0 && <li className="text-muted">{t('settings.noPasswords')}</li>}
+                {draft.extractPasswords.map((p, i) => (
+                  <li key={p} className="flex items-center gap-1 border-b border-line/60 py-0.5 last:border-b-0">
+                    <span className="selectable min-w-0 flex-1 truncate font-mono text-[12px]">{p}</span>
+                    <button className="btn btn-ghost btn-sm !px-1" disabled={i === 0} onClick={() => movePw(i, -1)} aria-label={t('settings.moveUp')}>
+                      <Icon name="up" size={12} />
+                    </button>
+                    <button className="btn btn-ghost btn-sm !px-1" disabled={i === draft.extractPasswords.length - 1} onClick={() => movePw(i, 1)} aria-label={t('settings.moveDown')}>
+                      <Icon name="up" size={12} className="rotate-180" />
+                    </button>
+                    <button className="btn btn-ghost btn-sm !px-1 text-err" onClick={() => set('extractPasswords', draft.extractPasswords.filter((_, j) => j !== i))} aria-label={t('settings.removePassword')}>
+                      <Icon name="x" size={12} />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+              <div className="flex gap-1.5">
+                <input
+                  id="s-pw"
+                  className="input selectable min-w-0 flex-1"
+                  value={newPw}
+                  onChange={(e) => setNewPw(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      addPw();
+                    }
+                  }}
+                  placeholder={t('settings.passwordPlaceholder')}
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+                <button className="btn" onClick={addPw} disabled={!newPw.trim()}>
+                  <Icon name="plus" size={13} />
+                  {t('common.add')}
+                </button>
+              </div>
+            </Row>
+          </Group>
+
+          <Group title={t('settings.group.notify')}>{check('notifyOnComplete', t('settings.notifyOnComplete'))}</Group>
+
+          <Group title={t('settings.group.advanced')}>
+            <Row label={t('settings.language')}>
+              <div className="flex gap-4" role="radiogroup" aria-label={t('settings.language')}>
+                {(['ja', 'en'] as const).map((l) => (
+                  <label key={l} className="flex items-center gap-1.5">
+                    <input type="radio" name="lang" checked={draft.language === l} onChange={() => void setLanguage(l)} />
+                    {l === 'ja' ? '日本語' : 'English'}
+                  </label>
+                ))}
+              </div>
+            </Row>
+            {check('apiLog', t('settings.apiLog'), t('settings.apiLogHint'))}
+            <Row label={t('settings.logDir')}>
+              <button className="btn" onClick={() => void run(() => invoke('open_log_dir'))}>
+                <Icon name="folder" size={14} />
+                {t('settings.openLogDir')}
+              </button>
+            </Row>
+          </Group>
+        </div>
+      </div>
+
+      <div className="flex items-center justify-end gap-2 border-t border-line bg-surface px-4 py-2">
+        <span className={`mr-auto text-[12px] ${dirty ? 'text-warn' : 'text-muted'}`} role="status">
+          {dirty ? t('settings.unsaved') : ''}
+        </span>
+        <button className="btn" disabled={!dirty || busy} onClick={() => setDraft(saved)}>
+          {t('settings.revert')}
+        </button>
+        <button className="btn btn-primary" disabled={!dirty || busy} onClick={() => void save()}>
+          {busy ? <Spinner /> : <Icon name="check" size={14} />}
+          {t('settings.save')}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function accountHint(a: AccountState, t: TFn): string {
+  const parts: string[] = [];
+  if (a.isPremium && a.premiumEndTime) parts.push(t('account.premiumUntil', { date: formatDate(a.premiumEndTime), days: daysUntil(a.premiumEndTime) }));
+  else parts.push(t('account.free'));
+  if (a.trafficLeft != null) parts.push(t('account.traffic', { left: formatBytes(a.trafficLeft), total: formatBytes(a.trafficTotal) }));
+  parts.push(a.credentialsSaved ? t('account.saved') : t('account.notSaved'));
+  return parts.join(' · ');
+}

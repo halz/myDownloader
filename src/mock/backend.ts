@@ -1,0 +1,612 @@
+/**
+ * In-browser mock of the Rust backend. Only loaded (dynamic import) when the
+ * page is not running inside Tauri. Query parameters:
+ *   ?loggedin=1   start logged in        ?lang=en     start in English
+ *   ?speed=20     simulation speed       ?stress=2000 seed N extra items
+ *   ?empty=1      no packages
+ * Log in with any e-mail/password; an e-mail containing "2fa" needs code 123456,
+ * password "wrong" is rejected. `window.__mock` exposes helpers for tests.
+ */
+import type {
+  AccountState,
+  AuthRequiredEvent,
+  CheckedLink,
+  Commands,
+  DownloadItem,
+  DownloadPackage,
+  Events,
+  ExtractEvent,
+  FolderListing,
+  ItemState,
+  NewLink,
+  RemoteFile,
+  RemoteFolder,
+  Settings,
+} from '../lib/types';
+
+type Handler = (payload: unknown) => void;
+const listeners = new Map<string, Set<Handler>>();
+
+export function mockListen<K extends keyof Events>(name: K, cb: (p: Events[K]) => void): () => void {
+  let set = listeners.get(name);
+  if (!set) listeners.set(name, (set = new Set()));
+  set.add(cb as Handler);
+  return () => set!.delete(cb as Handler);
+}
+
+function emit<K extends keyof Events>(name: K, payload: Events[K]) {
+  listeners.get(name)?.forEach((h) => h(payload));
+}
+
+const params = new URLSearchParams(typeof location !== 'undefined' ? location.search : '');
+const speedMul = Number(params.get('speed')) || 1;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms / Math.min(speedMul, 4)));
+const now = () => Math.floor(Date.now() / 1000);
+
+// ------------------------------------------------------------------ state
+
+const GB = 1024 ** 3;
+const MB = 1024 ** 2;
+
+let account: AccountState = loggedOutState();
+let settings: Settings = {
+  defaultDestDir: '/home/user/Downloads',
+  recentDestDirs: ['/home/user/Downloads', '/mnt/nas/backups', '/home/user/Videos/Archive'],
+  maxConcurrentDownloads: 3,
+  connectionsPerFile: 4,
+  speedLimitEnabled: false,
+  speedLimitKib: 5120,
+  autoStart: true,
+  verifyMd5: true,
+  clipboardMonitor: true,
+  autoExtract: true,
+  extractToSubfolder: true,
+  deleteArchivesAfterExtract: false,
+  extractPasswords: ['rapidgator', 'backup2024'],
+  notifyOnComplete: true,
+  apiLog: false,
+  language: params.get('lang') === 'en' ? 'en' : 'ja',
+};
+let packages: DownloadPackage[] = [];
+let nextPkg = 100;
+let nextItem = 1000;
+const runtime = new Map<number, { ticks: number }>();
+const completedNotified = new Set<number>();
+const opened: { kind: string; path: string }[] = [];
+let pickCounter = 0;
+
+function loggedOutState(): AccountState {
+  return {
+    loggedIn: false,
+    email: null,
+    isPremium: false,
+    premiumEndTime: null,
+    trafficLeft: null,
+    trafficTotal: null,
+    credentialsSaved: false,
+  };
+}
+
+function loggedInState(email: string, remember: boolean): AccountState {
+  return {
+    loggedIn: true,
+    email,
+    isPremium: true,
+    premiumEndTime: now() + 87 * 86400,
+    trafficLeft: Math.round(1.84 * 1024 * GB),
+    trafficTotal: 3 * 1024 * GB,
+    credentialsSaved: remember,
+  };
+}
+
+const L = (ja: string, en: string) => (settings.language === 'en' ? en : ja);
+
+// ------------------------------------------------------------------- seed
+
+function mkItem(
+  pkgId: number,
+  name: string,
+  size: number,
+  state: ItemState,
+  opts: { frac?: number; error?: string; dir?: string } = {},
+): DownloadItem {
+  const id = nextItem++;
+  const fileId = (1000000 + id * 7919).toString(36);
+  const downloaded = state === 'completed' ? size : Math.floor(size * (opts.frac ?? 0));
+  runtime.set(id, { ticks: 2 });
+  return {
+    id,
+    packageId: pkgId,
+    fileId,
+    url: `https://rapidgator.net/file/${fileId}/${name}.html`,
+    name,
+    relativeDir: opts.dir ?? '',
+    size,
+    downloaded,
+    state,
+    error: opts.error ?? null,
+    speed: 0,
+  };
+}
+
+function mkPkg(name: string, dest: string, ageH: number, extra: Partial<DownloadPackage> = {}): DownloadPackage {
+  return {
+    id: nextPkg++,
+    name,
+    destDir: dest,
+    createdAt: now() - ageH * 3600,
+    hasPassword: false,
+    extractState: 'none',
+    extractProgress: 0,
+    extractError: null,
+    items: [],
+    ...extra,
+  };
+}
+
+function seed() {
+  packages = [];
+  const p1 = mkPkg('Holiday.Footage.2024', '/home/user/Videos/Archive', 1, { hasPassword: true });
+  p1.items = [
+    mkItem(p1.id, 'Holiday.Footage.2024.part01.rar', 1.2 * GB, 'downloading', { frac: 0.62 }),
+    mkItem(p1.id, 'Holiday.Footage.2024.part02.rar', 1.2 * GB, 'downloading', { frac: 0.18 }),
+    mkItem(p1.id, 'Holiday.Footage.2024.part03.rar', 1.2 * GB, 'queued'),
+    mkItem(p1.id, 'Holiday.Footage.2024.part04.rar', 740 * MB, 'queued'),
+    mkItem(p1.id, 'Holiday.Footage.2024.part05.rar', 1.2 * GB, 'completed'),
+  ];
+  const p2 = mkPkg('ProjectBackup_2024-11', '/mnt/nas/backups', 5, { hasPassword: true, extractState: 'extracting', extractProgress: 0.42 });
+  p2.items = [
+    mkItem(p2.id, 'ProjectBackup_2024-11.7z.001', 2 * GB, 'completed'),
+    mkItem(p2.id, 'ProjectBackup_2024-11.7z.002', 2 * GB, 'completed'),
+    mkItem(p2.id, 'ProjectBackup_2024-11.7z.003', 388 * MB, 'completed'),
+  ];
+  completedNotified.add(p2.id);
+  const p3 = mkPkg('Music.Collection.FLAC', '/home/user/Downloads', 26);
+  p3.items = [
+    mkItem(p3.id, '01 - Opening.flac', 38 * MB, 'completed', { dir: 'Disc 1' }),
+    mkItem(p3.id, '02 - Interlude.flac', 29 * MB, 'paused', { frac: 0.4, dir: 'Disc 1' }),
+    mkItem(p3.id, '03 - Finale.flac', 51 * MB, 'failed', {
+      frac: 0.1,
+      error: L('ファイルが見つかりません (404)', 'File not found (404)'),
+      dir: 'Disc 1',
+    }),
+    mkItem(p3.id, 'cover.jpg', 2.4 * MB, 'paused'),
+  ];
+  const p4 = mkPkg('Old.Photos.2019', '/home/user/Pictures', 70, {
+    hasPassword: true,
+    extractState: 'failed',
+    extractError: L('パスワードが違います (3件を試行)', 'Wrong password (3 tried)'),
+  });
+  p4.items = [
+    mkItem(p4.id, 'Old.Photos.2019.part1.rar', 900 * MB, 'completed'),
+    mkItem(p4.id, 'Old.Photos.2019.part2.rar', 612 * MB, 'completed'),
+  ];
+  completedNotified.add(p4.id);
+  const p5 = mkPkg('Documents.Scan.Archive', '/home/user/Documents', 120, { extractState: 'done', extractProgress: 1 });
+  p5.items = [mkItem(p5.id, 'Documents.Scan.Archive.zip', 214 * MB, 'completed')];
+  completedNotified.add(p5.id);
+  const p6 = mkPkg('Resolving.Example', '/home/user/Downloads', 0.1);
+  p6.items = [mkItem(p6.id, 'Resolving.Example.bin', 0, 'resolving')];
+  packages = [p1, p2, p3, p4, p5, p6];
+
+  const stress = Number(params.get('stress')) || 0;
+  if (stress > 0) {
+    const per = 100;
+    for (let k = 0; k < Math.ceil(stress / per); k++) {
+      const p = mkPkg(`Stress.Package.${String(k + 1).padStart(2, '0')}`, '/home/user/Downloads/stress', 2 + k);
+      const n = Math.min(per, stress - k * per);
+      for (let i = 0; i < n; i++) {
+        const state: ItemState = i % 3 === 0 ? 'downloading' : i % 7 === 0 ? 'completed' : 'queued';
+        p.items.push(
+          mkItem(p.id, `stress_${k + 1}_${String(i + 1).padStart(3, '0')}.part.rar`, (200 + i * 3) * MB, state, {
+            frac: state === 'downloading' ? (i % 10) / 12 : 0,
+          }),
+        );
+      }
+      packages.push(p);
+    }
+  }
+  if (params.get('empty') === '1') packages = [];
+}
+
+if (params.get('loggedin') === '1') {
+  account = loggedInState('taro.yamada@example.com', true);
+}
+seed();
+
+// ----------------------------------------------------------------- engine
+
+function itemBase(id: number): number {
+  return 1.6e6 + ((id * 7919) % 3_800_000);
+}
+
+function tick() {
+  const dt = 0.25 * speedMul;
+  let structural = false;
+  const changed = new Map<number, DownloadItem>();
+  const all = packages.flatMap((p) => p.items);
+  let active = all.filter((i) => i.state === 'resolving' || i.state === 'downloading').length;
+  const stress = Number(params.get('stress')) || 0;
+  const cap = stress > 0 ? 100000 : settings.maxConcurrentDownloads;
+
+  for (const it of all) {
+    if (it.state === 'queued' && active < cap) {
+      it.state = 'resolving';
+      runtime.set(it.id, { ticks: 2 });
+      active++;
+      structural = true;
+      changed.set(it.id, it);
+    }
+  }
+
+  const downloading = all.filter((i) => i.state === 'downloading');
+  let scale = 1;
+  if (settings.speedLimitEnabled) {
+    const raw = downloading.reduce((a, i) => a + itemBase(i.id) * speedMul, 0);
+    const limit = settings.speedLimitKib * 1024;
+    if (raw > limit) scale = limit / raw;
+  }
+  let total = 0;
+  for (const it of all) {
+    const rt = runtime.get(it.id) ?? { ticks: 0 };
+    if (it.state === 'resolving') {
+      if (--rt.ticks <= 0) {
+        it.state = 'downloading';
+        if (it.size === 0) it.size = 640 * MB;
+        structural = true;
+      }
+      changed.set(it.id, it);
+    } else if (it.state === 'downloading') {
+      const sp = itemBase(it.id) * speedMul * scale * (0.85 + Math.random() * 0.3);
+      it.downloaded = Math.min(it.size, it.downloaded + sp * 0.25);
+      it.speed = sp;
+      if (it.downloaded >= it.size) {
+        it.speed = 0;
+        rt.ticks = 2;
+        it.state = settings.verifyMd5 ? 'verifying' : 'completed';
+        structural = true;
+      }
+      total += it.speed;
+      changed.set(it.id, it);
+    } else if (it.state === 'verifying') {
+      if (--rt.ticks <= 0) {
+        it.state = 'completed';
+        structural = true;
+      }
+      changed.set(it.id, it);
+    }
+    runtime.set(it.id, rt);
+  }
+
+  emit('downloads:progress', {
+    totalSpeed: total,
+    items: [...changed.values()].map((i) => ({ id: i.id, downloaded: i.downloaded, speed: i.speed, state: i.state })),
+  });
+
+  for (const p of packages) {
+    if (p.items.length > 0 && p.items.every((i) => i.state === 'completed') && !completedNotified.has(p.id)) {
+      completedNotified.add(p.id);
+      structural = true;
+      emit('downloads:package-completed', { packageId: p.id, name: p.name, destDir: p.destDir });
+      if (settings.autoExtract && p.items.some((i) => /\.(rar|7z|zip|\d{3})$/i.test(i.name))) {
+        p.extractState = 'extracting';
+        p.extractProgress = 0;
+      }
+    }
+    if (p.extractState === 'extracting') {
+      p.extractProgress = Math.min(1, p.extractProgress + 0.06 * speedMul);
+      const done = p.extractProgress >= 1;
+      if (done) p.extractState = 'done';
+      const ev: ExtractEvent = {
+        packageId: p.id,
+        state: p.extractState,
+        progress: p.extractProgress,
+        currentFile: done ? null : `${p.name}/data_${Math.ceil(p.extractProgress * 40)}.bin`,
+        error: null,
+      };
+      emit('extract:progress', ev);
+    }
+  }
+  if (structural) emit('downloads:changed', null);
+}
+
+setInterval(tick, 250);
+
+// ------------------------------------------------------------- link check
+
+const LINK_RE = /https?:\/\/(?:www\.)?(?:rapidgator\.net|rg\.to)\/(file|folder)\/([A-Za-z0-9_-]+)(?:\/([^\s"'<>]+))?/gi;
+
+function hash(s: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+  return h >>> 0;
+}
+
+function checkLinks(text: string): CheckedLink[] {
+  const out: CheckedLink[] = [];
+  const seen = new Set<string>();
+  for (const m of text.matchAll(LINK_RE)) {
+    const [, kind, id, tail] = m;
+    if (!kind || !id) continue;
+    if (kind === 'folder') {
+      for (let i = 1; i <= 3; i++) {
+        const fid = `${id}f${i}`;
+        if (seen.has(fid)) continue;
+        seen.add(fid);
+        const name = `Shared_${id.slice(0, 5)}_${String(i).padStart(2, '0')}.zip`;
+        out.push({
+          url: `https://rapidgator.net/file/${fid}/${name}.html`,
+          fileId: fid,
+          name,
+          size: (80 + (hash(fid) % 400)) * MB,
+          status: 'online',
+          relativeDir: `Shared_${id.slice(0, 5)}`,
+          error: null,
+        });
+      }
+      continue;
+    }
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const h = hash(id);
+    const dead = /dead|gone/i.test(id) || h % 7 === 0;
+    const name = tail ? decodeURIComponent(tail.replace(/\.html$/i, '')) : null;
+    out.push({
+      url: m[0],
+      fileId: id,
+      name: dead ? name : (name ?? `File_${id.slice(0, 6)}.part01.rar`),
+      size: dead ? null : (150 + (h % 1800)) * MB,
+      status: dead ? 'offline' : 'online',
+      relativeDir: '',
+      error: dead ? L('ファイルが見つかりません', 'File not found') : null,
+    });
+  }
+  return out;
+}
+
+// ----------------------------------------------------------------- my files
+
+interface FolderDef {
+  id: string;
+  name: string;
+  parent: string | null;
+  files: number;
+}
+const FOLDERS: FolderDef[] = [
+  { id: 'root', name: '/', parent: null, files: 4 },
+  { id: 'f1', name: 'Backups', parent: 'root', files: 5 },
+  { id: 'f11', name: '2023', parent: 'f1', files: 6 },
+  { id: 'f12', name: '2024', parent: 'f1', files: 9 },
+  { id: 'f2', name: 'Photos 2024', parent: 'root', files: 12 },
+  { id: 'f3', name: 'Documents', parent: 'root', files: 7 },
+  { id: 'f4', name: 'Videos', parent: 'root', files: 63 },
+  { id: 'f5', name: 'Misc', parent: 'root', files: 0 },
+];
+
+function filesOf(def: FolderDef): RemoteFile[] {
+  const out: RemoteFile[] = [];
+  const exts = ['part01.rar', 'part02.rar', 'zip', '7z', 'mkv', 'pdf'];
+  for (let i = 0; i < def.files; i++) {
+    const h = hash(def.id + i);
+    const stem = def.name === '/' ? 'Archive' : def.name.replace(/\s+/g, '_');
+    const name = `${stem}_${String(i + 1).padStart(3, '0')}.${exts[h % exts.length]}`;
+    const id = `${def.id}x${i}`;
+    out.push({
+      fileId: id,
+      name,
+      size: (20 + (h % 3000)) * MB,
+      created: now() - ((h % 400) + 1) * 86400,
+      url: `https://rapidgator.net/file/${id}/${name}.html`,
+      hash: h.toString(16).padStart(8, '0').repeat(4),
+    });
+  }
+  return out;
+}
+
+function folderMeta(def: FolderDef): RemoteFolder {
+  const files = filesOf(def);
+  return {
+    folderId: def.id,
+    parentFolderId: def.parent,
+    name: def.name,
+    nbFolders: FOLDERS.filter((f) => f.parent === def.id).length,
+    nbFiles: files.length,
+    sizeFiles: files.reduce((a, f) => a + f.size, 0),
+    created: now() - (hash(def.id) % 500) * 86400,
+  };
+}
+
+const PAGE_SIZE = 25;
+
+function browse(a: Commands['browse_folder']['args']): FolderListing {
+  const def = FOLDERS.find((f) => f.id === (a.folderId ?? 'root'));
+  if (!def) throw L('フォルダが見つかりません', 'Folder not found');
+  const dir = a.sortDirection === 'ASC' ? 1 : -1;
+  const cmp = <T extends { name: string }>(x: T, y: T, vx: number, vy: number) =>
+    a.sortColumn === 'name' ? dir * x.name.localeCompare(y.name, 'ja') : dir * (vx - vy);
+  const folders = FOLDERS.filter((f) => f.parent === def.id)
+    .map(folderMeta)
+    .sort((x, y) => cmp(x, y, a.sortColumn === 'size' ? x.sizeFiles : x.created, a.sortColumn === 'size' ? y.sizeFiles : y.created));
+  const files = filesOf(def).sort((x, y) => cmp(x, y, a.sortColumn === 'size' ? x.size : x.created, a.sortColumn === 'size' ? y.size : y.created));
+  const totalPages = Math.max(1, Math.ceil(files.length / PAGE_SIZE));
+  const page = Math.min(Math.max(1, a.page), totalPages);
+  return {
+    folder: folderMeta(def),
+    folders: page === 1 ? folders : [],
+    files: files.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE),
+    page,
+    totalPages,
+  };
+}
+
+// ------------------------------------------------------------------ commands
+
+function requireLogin() {
+  if (!account.loggedIn) throw L('ログインしていません', 'Not logged in');
+}
+
+function pushRecent(dir: string) {
+  settings = { ...settings, recentDestDirs: [dir, ...settings.recentDestDirs.filter((d) => d !== dir)].slice(0, 10) };
+}
+
+function addPackage(name: string, destDir: string, password: string | null, links: NewLink[], autoStart: boolean) {
+  const p = mkPkg(name, destDir, 0, { hasPassword: !!password });
+  p.items = links.map((l) =>
+    mkItem(p.id, l.name ?? `${l.fileId}.bin`, l.size ?? 0, autoStart ? 'queued' : 'paused', { dir: l.relativeDir }),
+  );
+  packages.unshift(p);
+  pushRecent(destDir);
+  emit('downloads:changed', null);
+  return p.id;
+}
+
+function setState(ids: number[], from: ItemState[], to: ItemState) {
+  for (const p of packages)
+    for (const it of p.items)
+      if (ids.includes(it.id) && from.includes(it.state)) {
+        it.state = to;
+        it.speed = 0;
+        if (to === 'queued') it.error = null;
+      }
+  for (const p of packages) {
+    if (p.items.some((i) => i.state !== 'completed')) completedNotified.delete(p.id);
+  }
+  emit('downloads:changed', null);
+}
+
+const clone = <T,>(v: T): T => structuredClone(v);
+
+type Impl = { [K in keyof Commands]: (a: Commands[K]['args']) => Commands[K]['result'] | Promise<Commands[K]['result']> };
+
+const impl: Impl = {
+  get_account: () => clone(account),
+  refresh_account: () => clone(account),
+  login: async ({ email, password, code, remember }) => {
+    await sleep(700);
+    if (!email.trim() || !password) throw L('メールアドレスとパスワードを入力してください', 'Enter your e-mail and password');
+    if (password === 'wrong') throw L('メールアドレスまたはパスワードが正しくありません', 'Wrong e-mail or password');
+    if (/2fa/i.test(email)) {
+      if (!code) throw L('2段階認証コードが必要です。認証アプリの6桁のコードを入力してください。', 'A two-factor code is required. Enter the 6-digit code from your authenticator app.');
+      if (code !== '123456') throw L('認証コードが正しくありません', 'The verification code is incorrect');
+    }
+    account = loggedInState(email.trim(), remember);
+    emit('account:changed', clone(account));
+    return clone(account);
+  },
+  logout: () => {
+    account = loggedOutState();
+    emit('account:changed', clone(account));
+    return null;
+  },
+
+  check_links: async ({ text }) => {
+    await sleep(800);
+    requireLogin();
+    return checkLinks(text);
+  },
+  add_package: ({ name, destDir, password, links, autoStart }) => {
+    requireLogin();
+    return addPackage(name, destDir, password, links, autoStart);
+  },
+
+  list_packages: () => clone(packages),
+  start_items: ({ ids }) => (setState(ids, ['paused', 'failed'], 'queued'), null),
+  pause_items: ({ ids }) => (setState(ids, ['queued', 'downloading', 'resolving'], 'paused'), null),
+  retry_items: ({ ids }) => (setState(ids, ['failed'], 'queued'), null),
+  remove_items: ({ ids }) => {
+    for (const p of packages) p.items = p.items.filter((i) => !ids.includes(i.id));
+    packages = packages.filter((p) => p.items.length > 0);
+    emit('downloads:changed', null);
+    return null;
+  },
+  remove_packages: ({ ids }) => {
+    packages = packages.filter((p) => !ids.includes(p.id));
+    emit('downloads:changed', null);
+    return null;
+  },
+  start_all: () => {
+    setState(packages.flatMap((p) => p.items.map((i) => i.id)), ['paused', 'failed'], 'queued');
+    return null;
+  },
+  pause_all: () => {
+    setState(packages.flatMap((p) => p.items.map((i) => i.id)), ['queued', 'downloading', 'resolving'], 'paused');
+    return null;
+  },
+  clear_completed: () => {
+    packages = packages.filter((p) => !(p.items.length > 0 && p.items.every((i) => i.state === 'completed') && p.extractState !== 'extracting'));
+    emit('downloads:changed', null);
+    return null;
+  },
+  extract_package: ({ packageId }) => {
+    const p = packages.find((x) => x.id === packageId);
+    if (!p) throw L('パッケージが見つかりません', 'Package not found');
+    p.extractState = 'extracting';
+    p.extractProgress = 0;
+    p.extractError = null;
+    emit('downloads:changed', null);
+    return null;
+  },
+
+  browse_folder: async (a) => {
+    await sleep(450);
+    requireLogin();
+    if (params.get('fail') === 'browse') throw L('Rapidgator APIに接続できません (タイムアウト)', 'Cannot reach the Rapidgator API (timeout)');
+    return browse(a);
+  },
+  add_remote: ({ name, destDir, password, files, folderIds, autoStart }) => {
+    requireLogin();
+    const links: NewLink[] = files.map((f) => ({ url: f.url, fileId: f.fileId, name: f.name, size: f.size, relativeDir: '' }));
+    for (const fid of folderIds) {
+      const def = FOLDERS.find((f) => f.id === fid);
+      if (!def) continue;
+      for (const f of filesOf({ ...def, files: Math.min(def.files, 4) }))
+        links.push({ url: f.url, fileId: f.fileId, name: f.name, size: f.size, relativeDir: def.name });
+    }
+    return addPackage(name, destDir, password, links, autoStart);
+  },
+
+  get_settings: () => clone(settings),
+  set_settings: ({ settings: s }) => {
+    settings = clone(s);
+    return clone(settings);
+  },
+  open_log_dir: () => {
+    opened.push({ kind: 'logdir', path: '(log dir)' });
+    return null;
+  },
+};
+
+export async function mockInvoke<K extends keyof Commands>(cmd: K, args: Commands[K]['args']): Promise<Commands[K]['result']> {
+  await sleep(40);
+  const fn = impl[cmd] as (a: Commands[K]['args']) => Commands[K]['result'] | Promise<Commands[K]['result']>;
+  if (!fn) throw `unknown command ${String(cmd)}`;
+  return fn(args);
+}
+
+export function mockPickFolder(): string {
+  const dirs = ['/home/user/Downloads/Movies', '/mnt/nas/backups/rapidgator', 'D:\\Downloads\\Rapidgator'];
+  return dirs[pickCounter++ % dirs.length]!;
+}
+
+export function mockOpened(kind: string, path: string) {
+  opened.push({ kind, path });
+}
+
+declare global {
+  interface Window {
+    __mock?: {
+      emit: <K extends keyof Events>(name: K, payload: Events[K]) => void;
+      opened: typeof opened;
+      packages: () => DownloadPackage[];
+      authRequired: (e: AuthRequiredEvent) => void;
+    };
+  }
+}
+if (typeof window !== 'undefined') {
+  window.__mock = {
+    emit,
+    opened,
+    packages: () => packages,
+    authRequired: (e) => emit('auth:required', e),
+  };
+}

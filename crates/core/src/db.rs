@@ -1,0 +1,473 @@
+//! SQLite persistence. Secrets (account password / token) are never stored
+//! here; only the optional archive password of a package is.
+
+use crate::error::Result;
+use crate::types::{ExtractState, ItemState};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::Path;
+use std::sync::Mutex;
+
+pub struct Db {
+    conn: Mutex<Connection>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PackageRow {
+    pub id: i64,
+    pub name: String,
+    pub dest_dir: String,
+    pub created_at: i64,
+    pub password: Option<String>,
+    pub extract_state: ExtractState,
+    pub extract_progress: f64,
+    pub extract_error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewItem {
+    pub file_id: String,
+    pub url: String,
+    pub name: String,
+    pub relative_dir: String,
+    pub size: u64,
+    pub hash: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ItemRow {
+    pub id: i64,
+    pub package_id: i64,
+    pub file_id: String,
+    pub url: String,
+    pub name: String,
+    pub relative_dir: String,
+    pub size: u64,
+    pub downloaded: u64,
+    pub state: ItemState,
+    pub error: Option<String>,
+    pub hash: String,
+    pub info_done: bool,
+    pub final_path: Option<String>,
+    pub single_conn: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegRow {
+    pub start: u64,
+    /// Exclusive; `u64::MAX` when the size is unknown.
+    pub end: u64,
+    /// Bytes already written within this segment.
+    pub pos: u64,
+}
+
+const ITEM_COLS: &str = "id, package_id, file_id, url, name, relative_dir, size, downloaded, state, error, hash, info_done, final_path, single_conn";
+
+fn item_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ItemRow> {
+    Ok(ItemRow {
+        id: r.get(0)?,
+        package_id: r.get(1)?,
+        file_id: r.get(2)?,
+        url: r.get(3)?,
+        name: r.get(4)?,
+        relative_dir: r.get(5)?,
+        size: r.get::<_, i64>(6)?.max(0) as u64,
+        downloaded: r.get::<_, i64>(7)?.max(0) as u64,
+        state: ItemState::parse(&r.get::<_, String>(8)?),
+        error: r.get(9)?,
+        hash: r.get(10)?,
+        info_done: r.get::<_, i64>(11)? != 0,
+        final_path: r.get(12)?,
+        single_conn: r.get::<_, i64>(13)? != 0,
+    })
+}
+
+fn pkg_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PackageRow> {
+    Ok(PackageRow {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        dest_dir: r.get(2)?,
+        created_at: r.get(3)?,
+        password: r.get(4)?,
+        extract_state: ExtractState::parse(&r.get::<_, String>(5)?),
+        extract_progress: r.get(6)?,
+        extract_error: r.get(7)?,
+    })
+}
+
+const PKG_COLS: &str =
+    "id, name, dest_dir, created_at, password, extract_state, extract_progress, extract_error";
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Db> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let conn = Connection::open(path)?;
+        Self::init(conn)
+    }
+
+    #[allow(dead_code)]
+    pub fn open_memory() -> Result<Db> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Db> {
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             CREATE TABLE IF NOT EXISTS packages(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                dest_dir TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                password TEXT,
+                extract_state TEXT NOT NULL DEFAULT 'none',
+                extract_progress REAL NOT NULL DEFAULT 0,
+                extract_error TEXT);
+             CREATE TABLE IF NOT EXISTS items(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                package_id INTEGER NOT NULL REFERENCES packages(id) ON DELETE CASCADE,
+                file_id TEXT NOT NULL,
+                url TEXT NOT NULL,
+                name TEXT NOT NULL,
+                relative_dir TEXT NOT NULL DEFAULT '',
+                size INTEGER NOT NULL DEFAULT 0,
+                downloaded INTEGER NOT NULL DEFAULT 0,
+                state TEXT NOT NULL,
+                error TEXT,
+                hash TEXT NOT NULL DEFAULT '',
+                info_done INTEGER NOT NULL DEFAULT 0,
+                final_path TEXT,
+                single_conn INTEGER NOT NULL DEFAULT 0);
+             CREATE INDEX IF NOT EXISTS items_pkg ON items(package_id);
+             CREATE TABLE IF NOT EXISTS segments(
+                item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+                idx INTEGER NOT NULL,
+                start INTEGER NOT NULL,
+                end INTEGER NOT NULL,
+                pos INTEGER NOT NULL,
+                PRIMARY KEY(item_id, idx));
+             CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        )?;
+        Ok(Db {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut Connection) -> rusqlite::Result<R>) -> Result<R> {
+        let mut g = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(f(&mut g)?)
+    }
+
+    // ------------------------------------------------------------- kv
+
+    pub fn kv_get(&self, key: &str) -> Result<Option<String>> {
+        self.with(|c| {
+            c.query_row("SELECT value FROM kv WHERE key=?1", [key], |r| r.get(0))
+                .optional()
+        })
+    }
+
+    pub fn kv_set(&self, key: &str, value: &str) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO kv(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2",
+                params![key, value],
+            )
+            .map(|_| ())
+        })
+    }
+
+    // ------------------------------------------------------- packages
+
+    pub fn insert_package(
+        &self,
+        name: &str,
+        dest_dir: &str,
+        password: Option<&str>,
+        created_at: i64,
+        items: &[NewItem],
+        state: ItemState,
+    ) -> Result<i64> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            tx.execute(
+                "INSERT INTO packages(name,dest_dir,created_at,password) VALUES(?1,?2,?3,?4)",
+                params![name, dest_dir, created_at, password],
+            )?;
+            let pid = tx.last_insert_rowid();
+            {
+                let mut st = tx.prepare(
+                    "INSERT INTO items(package_id,file_id,url,name,relative_dir,size,state,hash)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                )?;
+                for it in items {
+                    st.execute(params![
+                        pid,
+                        it.file_id,
+                        it.url,
+                        it.name,
+                        it.relative_dir,
+                        it.size as i64,
+                        state.as_str(),
+                        it.hash
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            Ok(pid)
+        })
+    }
+
+    pub fn list_packages(&self) -> Result<Vec<PackageRow>> {
+        self.with(|c| {
+            let mut st = c.prepare(&format!("SELECT {PKG_COLS} FROM packages ORDER BY id"))?;
+            let rows = st.query_map([], pkg_from_row)?;
+            rows.collect()
+        })
+    }
+
+    pub fn get_package(&self, id: i64) -> Result<Option<PackageRow>> {
+        self.with(|c| {
+            c.query_row(
+                &format!("SELECT {PKG_COLS} FROM packages WHERE id=?1"),
+                [id],
+                pkg_from_row,
+            )
+            .optional()
+        })
+    }
+
+    pub fn delete_package(&self, id: i64) -> Result<()> {
+        self.with(|c| c.execute("DELETE FROM packages WHERE id=?1", [id]).map(|_| ()))
+    }
+
+    pub fn set_extract(
+        &self,
+        id: i64,
+        state: ExtractState,
+        progress: f64,
+        error: Option<&str>,
+    ) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE packages SET extract_state=?2, extract_progress=?3, extract_error=?4 WHERE id=?1",
+                params![id, state.as_str(), progress, error],
+            )
+            .map(|_| ())
+        })
+    }
+
+    pub fn reset_stale_extractions(&self) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE packages SET extract_state='failed', extract_progress=0,
+                 extract_error='Extraction was interrupted' WHERE extract_state='extracting'",
+                [],
+            )
+            .map(|_| ())
+        })
+    }
+
+    // ---------------------------------------------------------- items
+
+    pub fn items_of_package(&self, pid: i64) -> Result<Vec<ItemRow>> {
+        self.with(|c| {
+            let mut st = c.prepare(&format!(
+                "SELECT {ITEM_COLS} FROM items WHERE package_id=?1 ORDER BY id"
+            ))?;
+            let rows = st.query_map([pid], item_from_row)?;
+            rows.collect()
+        })
+    }
+
+    pub fn all_items(&self) -> Result<Vec<ItemRow>> {
+        self.with(|c| {
+            let mut st = c.prepare(&format!("SELECT {ITEM_COLS} FROM items ORDER BY id"))?;
+            let rows = st.query_map([], item_from_row)?;
+            rows.collect()
+        })
+    }
+
+    pub fn get_item(&self, id: i64) -> Result<Option<ItemRow>> {
+        self.with(|c| {
+            c.query_row(
+                &format!("SELECT {ITEM_COLS} FROM items WHERE id=?1"),
+                [id],
+                item_from_row,
+            )
+            .optional()
+        })
+    }
+
+    pub fn queued_ids(&self, limit: usize) -> Result<Vec<i64>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT id FROM items WHERE state='queued' ORDER BY package_id, id LIMIT ?1",
+            )?;
+            let rows = st.query_map([limit as i64], |r| r.get(0))?;
+            rows.collect()
+        })
+    }
+
+    pub fn set_state(&self, id: i64, state: ItemState, error: Option<&str>) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE items SET state=?2, error=?3 WHERE id=?1",
+                params![id, state.as_str(), error],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Conditional transition (used by user commands so they never clobber a
+    /// state a worker changed meanwhile).
+    pub fn transition(&self, id: i64, from: &[ItemState], to: ItemState) -> Result<bool> {
+        self.with(|c| {
+            let list = from
+                .iter()
+                .map(|s| format!("'{}'", s.as_str()))
+                .collect::<Vec<_>>()
+                .join(",");
+            let n = c.execute(
+                &format!("UPDATE items SET state=?2, error=NULL WHERE id=?1 AND state IN ({list})"),
+                params![id, to.as_str()],
+            )?;
+            Ok(n > 0)
+        })
+    }
+
+    pub fn set_info(&self, id: i64, name: &str, size: u64, hash: &str) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE items SET name=?2, size=?3, hash=?4, info_done=1 WHERE id=?1",
+                params![id, name, size as i64, hash],
+            )
+            .map(|_| ())
+        })
+    }
+
+    pub fn set_info_done(&self, id: i64) -> Result<()> {
+        self.with(|c| {
+            c.execute("UPDATE items SET info_done=1 WHERE id=?1", [id])
+                .map(|_| ())
+        })
+    }
+
+    pub fn set_size(&self, id: i64, size: u64) -> Result<()> {
+        self.with(|c| {
+            c.execute("UPDATE items SET size=?2 WHERE id=?1", params![id, size as i64])
+                .map(|_| ())
+        })
+    }
+
+    pub fn set_final_path(&self, id: i64, path: Option<&str>) -> Result<()> {
+        self.with(|c| {
+            c.execute("UPDATE items SET final_path=?2 WHERE id=?1", params![id, path])
+                .map(|_| ())
+        })
+    }
+
+    pub fn set_single_conn(&self, id: i64, v: bool) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE items SET single_conn=?2 WHERE id=?1",
+                params![id, v as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    pub fn set_downloaded(&self, id: i64, n: u64) -> Result<()> {
+        self.with(|c| {
+            c.execute("UPDATE items SET downloaded=?2 WHERE id=?1", params![id, n as i64])
+                .map(|_| ())
+        })
+    }
+
+    pub fn final_path_in_use(&self, path: &str, except_id: i64) -> Result<bool> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT 1 FROM items WHERE lower(final_path)=lower(?1) AND id<>?2 LIMIT 1",
+                params![path, except_id],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|o| o.is_some())
+        })
+    }
+
+    pub fn delete_item(&self, id: i64) -> Result<()> {
+        self.with(|c| c.execute("DELETE FROM items WHERE id=?1", [id]).map(|_| ()))
+    }
+
+    pub fn package_item_count(&self, pid: i64) -> Result<(i64, i64)> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(state='completed'),0) FROM items WHERE package_id=?1",
+                [pid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })
+    }
+
+    /// Items that were mid-flight when the app stopped become queued.
+    pub fn requeue_interrupted(&self) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE items SET state='queued' WHERE state IN ('resolving','downloading','verifying')",
+                [],
+            )
+            .map(|_| ())
+        })
+    }
+
+    // ------------------------------------------------------- segments
+
+    pub fn load_segments(&self, id: i64) -> Result<Vec<SegRow>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT start, end, pos FROM segments WHERE item_id=?1 ORDER BY idx",
+            )?;
+            let rows = st.query_map([id], |r| {
+                let end: i64 = r.get(1)?;
+                Ok(SegRow {
+                    start: r.get::<_, i64>(0)?.max(0) as u64,
+                    end: if end < 0 { u64::MAX } else { end as u64 },
+                    pos: r.get::<_, i64>(2)?.max(0) as u64,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
+    pub fn save_segments(&self, id: i64, segs: &[SegRow], downloaded: u64) -> Result<()> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            tx.execute("DELETE FROM segments WHERE item_id=?1", [id])?;
+            {
+                let mut st = tx.prepare(
+                    "INSERT INTO segments(item_id,idx,start,end,pos) VALUES(?1,?2,?3,?4,?5)",
+                )?;
+                for (i, s) in segs.iter().enumerate() {
+                    let end = if s.end == u64::MAX { -1 } else { s.end as i64 };
+                    st.execute(params![id, i as i64, s.start as i64, end, s.pos as i64])?;
+                }
+            }
+            tx.execute(
+                "UPDATE items SET downloaded=?2 WHERE id=?1",
+                params![id, downloaded as i64],
+            )?;
+            tx.commit()
+        })
+    }
+
+    pub fn clear_segments(&self, id: i64) -> Result<()> {
+        self.with(|c| {
+            c.execute("DELETE FROM segments WHERE item_id=?1", [id])
+                .map(|_| ())
+        })
+    }
+}

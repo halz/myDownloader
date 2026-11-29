@@ -8,6 +8,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
+mod common;
+mod concat;
+mod detect;
+mod names;
+mod rar_fmt;
+mod sevenz_fmt;
+mod zip_fmt;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchiveKind {
     Zip,
@@ -75,8 +83,36 @@ pub enum ExtractError {
 /// not archives are ignored. Only sets whose first volume is present are
 /// returned; a gap in the middle is reported by [`extract_set`] as
 /// [`ExtractError::MissingVolume`].
-pub fn find_archive_sets(_files: &[PathBuf]) -> Vec<ArchiveSet> {
-    Vec::new()
+pub fn find_archive_sets(files: &[PathBuf]) -> Vec<ArchiveSet> {
+    detect::find_sets(files)
+}
+
+/// Verifies all volumes exist and their numbering has no gap.
+fn check_volumes(set: &ArchiveSet) -> Result<(), ExtractError> {
+    let file_name = |p: &Path| {
+        p.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    };
+    if let Some(first) = set.volumes.first().and_then(|v| detect::parse_path(v)) {
+        let mut expected = first.index;
+        for v in &set.volumes {
+            let Some(p) = detect::parse_path(v) else {
+                break;
+            };
+            if expected < p.index {
+                return Err(ExtractError::MissingVolume(first.render(expected)));
+            }
+            expected = p.index + 1;
+        }
+    }
+    for v in &set.volumes {
+        if !v.is_file() {
+            return Err(ExtractError::MissingVolume(file_name(v)));
+        }
+    }
+    Ok(())
 }
 
 /// Extracts one archive set into `dest_dir` (or a subfolder, see options).
@@ -85,11 +121,74 @@ pub fn find_archive_sets(_files: &[PathBuf]) -> Vec<ArchiveSet> {
 /// between entries/blocks; when set, partially written output of the current
 /// entry is removed and [`ExtractError::Cancelled`] is returned.
 pub fn extract_set(
-    _set: &ArchiveSet,
-    _dest_dir: &Path,
-    _options: &ExtractOptions,
-    _progress: &mut dyn FnMut(ExtractProgress),
-    _cancel: &AtomicBool,
+    set: &ArchiveSet,
+    dest_dir: &Path,
+    options: &ExtractOptions,
+    progress: &mut dyn FnMut(ExtractProgress),
+    cancel: &AtomicBool,
 ) -> Result<ExtractReport, ExtractError> {
-    Err(ExtractError::Unsupported("not implemented".into()))
+    let first = set
+        .volumes
+        .first()
+        .ok_or_else(|| ExtractError::Corrupt("archive set has no volumes".into()))?;
+    check_volumes(set)?;
+
+    let out_root = if options.to_subfolder {
+        let base = names::entry_rel_path(&detect::base_name(first))
+            .ok()
+            .flatten()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "archive".to_string());
+        dest_dir.join(base)
+    } else {
+        dest_dir.to_path_buf()
+    };
+    let archive_name = first
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let mut ctx = common::Ctx::new(archive_name, out_root.clone(), progress, cancel);
+
+    let mut candidates: Vec<Option<&str>> = vec![None];
+    for p in &options.passwords {
+        if !p.is_empty() && !candidates.contains(&Some(p.as_str())) {
+            candidates.push(Some(p.as_str()));
+        }
+    }
+
+    let mut done = false;
+    for pw in candidates {
+        ctx.check_cancel()?;
+        ctx.reset_attempt();
+        ctx.create_root()?;
+        let result = match set.kind {
+            ArchiveKind::Zip => zip_fmt::extract(set, &mut ctx, pw),
+            ArchiveKind::SevenZ => sevenz_fmt::extract(set, &mut ctx, pw),
+            ArchiveKind::Rar => rar_fmt::extract(set, &mut ctx, pw),
+        };
+        match result {
+            Ok(()) => {
+                done = true;
+                break;
+            }
+            Err(ExtractError::WrongPassword) => ctx.cleanup_attempt(),
+            Err(e) => return Err(e),
+        }
+    }
+    if !done {
+        return Err(ExtractError::WrongPassword);
+    }
+    ctx.finish_progress();
+
+    if options.delete_archives {
+        for v in &set.volumes {
+            let _ = std::fs::remove_file(v);
+        }
+    }
+    Ok(ExtractReport {
+        output_dir: out_root,
+        files: ctx.files,
+        bytes: ctx.bytes,
+    })
 }
