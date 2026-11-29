@@ -832,9 +832,6 @@ pub fn keys_equal(a: &TitleKey, b: &TitleKey) -> bool {
         return false;
     }
     let ((pa, ca), (pb, cb)) = (split_variant(&a.variant), split_variant(&b.variant));
-    if is_weak(a) {
-        return false;
-    }
     if !pa.is_empty() && !pb.is_empty() && pa != pb {
         return false;
     }
@@ -1076,7 +1073,8 @@ mod tests {
         assert!(same("Ｓａｍｐｌｅ Ｓａｇａ 第３巻", "Sample Saga 3"));
         assert!(same("[A] Sample Saga 1-10", "Sample Saga 第01-10巻.zip"));
         assert!(same("Sample Saga.zip", "Sample Saga"));
-        assert!(same("Sample Saga 03 (2).zip", "Sample Saga 03.zip"));
+        // a `(n)` at the end needs the sizes (see `a_counter_...` below)
+        assert!(!same("Sample Saga 03 (2).zip", "Sample Saga 03.zip"));
         assert!(same(
             "(一般コミック) [作者] Sample Saga 第03巻.zip",
             "Sample Saga v03.rar"
@@ -1202,6 +1200,9 @@ mod tests {
             ("【続】Sample Saga 3.zip", "Sample Saga 3.zip"),
             ("[アンソロジー] Sample Saga 3.zip", "Sample Saga 3.zip"),
             ("[2024] Sample Saga 3.zip", "[2025] Sample Saga 3.zip"),
+            // two halves of one volume are two files
+            ("Sample Saga 第3巻 (1).zip", "Sample Saga 第3巻 (2).zip"),
+            ("Sample Saga 第3巻 (1).zip", "Sample Saga 第3巻.zip"),
             ("Sample Saga (第2部) 第3巻.zip", "Sample Saga 第3巻.zip"),
             ("[第2部] Sample Saga 03.zip", "Sample Saga 03.zip"),
             ("Sample Saga [2期] 03.zip", "Sample Saga 03.zip"),
@@ -1217,11 +1218,13 @@ mod tests {
         }
         // a bracket in front on one side only is what it always was: noise
         for (a, b) in [
-            ("[作者A] 短編集.zip", "短編集.zip"),
             ("(カラー) Sample Saga 3.zip", "Sample Saga 3.zip"),
-            ("[Author] Sample Saga 03 (2).zip", "Sample Saga 03.zip"),
+            ("[Author] Sample Saga 03.zip", "Sample Saga 03.zip"),
             ("Sample Saga v3.zip", "Sample Saga vol.3.zip"),
-            ("Sample Saga 第3巻 (2) [Raw].zip", "Sample Saga 第3巻.zip"),
+            (
+                "Sample Saga 第3巻 (2) [Raw].zip",
+                "Sample Saga 第3巻 (2).zip",
+            ),
         ] {
             assert!(same(a, b), "{a:?} and {b:?} must match");
         }
@@ -1229,12 +1232,14 @@ mod tests {
         // through JSON (the UI hands the key back unchanged)
         let key = title_key("[作者A] 短編集.zip").unwrap();
         assert!(!key.variant.is_empty());
+        let long = title_key("[作者A] Sample Saga 3.zip").unwrap();
+        assert!(!key.variant.is_empty());
         let back: TitleKey = serde_json::from_str(&serde_json::to_string(&key).unwrap()).unwrap();
         assert_eq!(back, key);
         // a key from a UI build that does not know the field still works
         let old: TitleKey =
-            serde_json::from_str(r#"{"title":"短編集","volume":"","part":""}"#).unwrap();
-        assert!(keys_equal(&old, &key));
+            serde_json::from_str(r#"{"title":"Sample Saga","volume":"3","part":""}"#).unwrap();
+        assert!(keys_equal(&old, &long));
         assert!(title_key("Sample Saga 3").unwrap().variant.is_empty());
     }
 
@@ -1278,6 +1283,94 @@ mod tests {
         insert_key(&mut set, &k, Some(100));
         assert!(contains_key(&set, &k, Some(1)));
         assert!(contains_key(&set, &k, None));
+    }
+
+    /// One side with a bracket in front, the other without: the same book
+    /// listed twice, but for a short title only when the sizes agree. A `(n)`
+    /// at the end beside a volume likewise.
+    #[test]
+    fn one_sided_brackets_and_counters_need_equal_sizes() {
+        let has = |disk: &str, dsize: Option<u64>, link: &str, lsize: Option<u64>| {
+            let mut set = std::collections::HashSet::new();
+            insert_key(&mut set, &title_key(disk).unwrap(), dsize);
+            contains_key(&set, &title_key(link).unwrap(), lsize)
+        };
+        // a short title: the bracket on one side only
+        assert!(!has("[作者A] 短編集.zip", Some(9), "短編集.zip", Some(8)));
+        assert!(!has("[作者A] 短編集.zip", Some(9), "短編集.zip", None));
+        assert!(!has("[作者A] 短編集.zip", None, "短編集.zip", Some(9)));
+        assert!(has("[作者A] 短編集.zip", Some(9), "短編集.zip", Some(9)));
+        assert!(!has("画集.zip", Some(9), "[作者B] 画集.zip", Some(8)));
+        assert!(has("画集.zip", Some(9), "[作者B] 画集.zip", Some(9)));
+        // the same bracket on both sides needs nothing
+        assert!(has(
+            "[作者A] 短編集.zip",
+            Some(9),
+            "[作者A] 短編集.zip",
+            Some(8)
+        ));
+        // a longer title keeps the plain rule
+        assert!(has(
+            "[作者A] Sample Saga 3.zip",
+            Some(9),
+            "Sample Saga 3.zip",
+            Some(8)
+        ));
+        assert!(has(
+            "Sample Saga 3.zip",
+            None,
+            "[作者A] Sample Saga 3.zip",
+            None
+        ));
+        // a counter on one side only
+        assert!(!has(
+            "Sample Saga 第3巻.zip",
+            Some(9),
+            "Sample Saga 第3巻 (1).zip",
+            Some(8)
+        ));
+        assert!(!has(
+            "Sample Saga 第3巻.zip",
+            Some(9),
+            "Sample Saga 第3巻 (1).zip",
+            None
+        ));
+        assert!(has(
+            "Sample Saga 第3巻.zip",
+            Some(9),
+            "Sample Saga 第3巻 (1).zip",
+            Some(9)
+        ));
+        assert!(!has(
+            "Sample Saga 第3巻 (1).zip",
+            Some(9),
+            "Sample Saga 第3巻.zip",
+            Some(8)
+        ));
+        assert!(has(
+            "Sample Saga 第3巻 (1).zip",
+            Some(9),
+            "Sample Saga 第3巻.zip",
+            Some(9)
+        ));
+        // two different counters are two files, whatever the sizes
+        assert!(!has(
+            "Sample Saga 第3巻 (1).zip",
+            Some(9),
+            "Sample Saga 第3巻 (2).zip",
+            Some(9)
+        ));
+        assert!(has(
+            "Sample Saga 第3巻 (2).zip",
+            Some(9),
+            "Sample Saga 第3巻 (2).zip",
+            Some(8)
+        ));
+        // the key of a counter name still carries the volume
+        assert_eq!(
+            k("Sample Saga 第3巻 (2).zip"),
+            ("Sample Saga".into(), "3".into())
+        );
     }
 
     #[test]

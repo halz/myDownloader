@@ -620,3 +620,72 @@ async fn generic_and_short_names_are_judged_by_size_and_kept_apart() {
         vec![false, true]
     );
 }
+
+/// A bracket in front on one side only (of a short title) and a `(n)` at the
+/// end beside a volume: "existing" only when the sizes are known and equal.
+#[tokio::test]
+async fn one_sided_brackets_and_counters_are_judged_by_size() {
+    let env = setup(Opts::default()).await;
+    let pages = start_pages().await;
+    env.mock
+        .state
+        .add_file("6001", "短編集.zip", payload(2000, 1));
+    env.mock
+        .state
+        .add_file("6002", "短編集.zip", payload(3000, 2));
+    env.mock
+        .state
+        .add_file("6003", "Sample Saga 第3巻 (1).zip", payload(2000, 3));
+    env.mock
+        .state
+        .add_file("6004", "Sample Saga 第3巻 (1).zip", payload(2500, 4));
+    env.mock
+        .state
+        .add_file("6005", "Sample Saga 第3巻 (2).zip", payload(2000, 5));
+    env.mock
+        .state
+        .add_file("6006", "Sample Saga 第4巻.zip", payload(2000, 6));
+    pages.set(
+        "l",
+        PageSpec::html(
+            &["6001", "6002", "6003", "6004", "6005", "6006"]
+                .iter()
+                .map(|i| rg(i, "x.zip"))
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+    );
+    let dest = env.dest();
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(dest.join("[作者A] 短編集.zip"), payload(2000, 9)).unwrap();
+    std::fs::write(dest.join("Sample Saga 第3巻.zip"), payload(2000, 9)).unwrap();
+    // an uploader's second half of volume 4, with nothing numbered before it
+    std::fs::write(dest.join("Sample Saga 第4巻 (1).zip"), payload(2000, 9)).unwrap();
+    let res = env
+        .core
+        .check_links(&pages.url("l"), Some(&env.dest_str()), true)
+        .await
+        .unwrap();
+    let got: Vec<(String, bool)> = res
+        .links
+        .iter()
+        .map(|l| (l.file_id.clone(), l.exists_locally))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            // the same size: it is the book listed with an author bracket
+            ("6001".into(), true),
+            ("6002".into(), false),
+            // `(1)` beside a volume that is there: only with the same size
+            ("6003".into(), true),
+            ("6004".into(), false),
+            // a counter of its own is no different: same size as the file
+            // that is there
+            ("6005".into(), true),
+            // `第4巻 (1)` alone on disk does not make 第4巻 existing unless
+            // the size agrees (it does here)
+            ("6006".into(), true),
+        ]
+    );
+}

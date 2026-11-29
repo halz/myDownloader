@@ -383,14 +383,29 @@ impl Engine {
                 pkgs.get(&i.package_id).map(String::as_str).unwrap_or(""),
             );
             if src.is_file() {
-                // The original is intact: a temporary copy is just litter.
-                let _ = std::fs::remove_file(&tmp);
+                // A temporary copy goes only when its original is confirmed
+                // present and intact (the size and MD5 taken at planning).
+                if tmp.exists() {
+                    let intact = !i.ai_src.is_empty()
+                        && mover::signature(&src).is_ok_and(|sig| sig == i.ai_src);
+                    if intact {
+                        let _ = std::fs::remove_file(&tmp);
+                        let _ = self.db.ai_tmp_remove(&tmp.to_string_lossy());
+                    } else {
+                        keep.insert(tmp.to_string_lossy().into_owned());
+                        eprintln!(
+                            "myDownloader: kept the temporary copy {}: its original cannot be confirmed",
+                            tmp.display()
+                        );
+                    }
+                }
                 continue;
             }
             keep.insert(tmp.to_string_lossy().into_owned());
             match settle(&dst, &i.ai_src) {
                 Ok(Gone::Adopted) => {
                     keep.remove(tmp.to_string_lossy().as_ref());
+                    let _ = self.db.ai_tmp_remove(&tmp.to_string_lossy());
                     let state = i
                         .ai_info
                         .as_deref()
@@ -419,15 +434,33 @@ impl Engine {
                 }
             }
         }
+        // A temporary copy no plan accounts for is kept and reported, never
+        // deleted: nothing proves that its original still exists.
         for t in self.db.ai_tmp_all().unwrap_or_default() {
-            if !keep.contains(&t) {
-                let _ = std::fs::remove_file(&t);
-            }
-            if !keep.contains(&t) {
+            if !Path::new(&t).exists() {
                 let _ = self.db.ai_tmp_remove(&t);
+            } else if !keep.contains(&t) {
+                eprintln!("myDownloader: kept the temporary copy {t}: no move accounts for it");
             }
         }
         self.changed();
+    }
+
+    /// Is every planned part still purely staged: its staged file there, and
+    /// neither its planned name nor its temporary copy on disk? Only then the
+    /// plan can be dropped without losing what the move already did.
+    fn plan_untouched(&self, members: &[&ItemRow]) -> bool {
+        let dests = self.package_dests();
+        members.iter().filter(|m| !m.ai_target.is_empty()).all(|m| {
+            let src = path_of(
+                m,
+                dests.get(&m.package_id).map(String::as_str).unwrap_or(""),
+            );
+            let dst = Path::new(&m.ai_target);
+            src.is_file()
+                && std::fs::symlink_metadata(dst).is_err()
+                && std::fs::symlink_metadata(mover::tmp_path(dst)).is_err()
+        })
     }
 
     fn package_dests(&self) -> std::collections::HashMap<i64, String> {
@@ -467,7 +500,10 @@ impl Engine {
                     let a = self.ai.active.lock().unwrap();
                     job.iter().any(|x| a.contains(&x.id))
                 };
-                if !started && !busy {
+                // ... and only while the move has left nothing on disk: a
+                // file already at its planned name or a temporary copy is
+                // what the plan lets the move finish.
+                if !started && !busy && self.plan_untouched(&job) {
                     let planned: Vec<i64> = job
                         .iter()
                         .filter(|x| !x.ai_target.is_empty())
@@ -752,6 +788,13 @@ impl Engine {
                     }
                 }
                 if planned {
+                    let rows: Vec<&ItemRow> = members.iter().collect();
+                    if !self.plan_untouched(&rows) {
+                        return Err(Fail::Msg(
+                            "Part of this archive was already copied or moved under its planned name. Use Retry to finish it."
+                                .into(),
+                        ));
+                    }
                     self.db.ai_clear_plan(&ids).map_err(|e| e.to_string())?;
                 }
                 Decision::Book(info)

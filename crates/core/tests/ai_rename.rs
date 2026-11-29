@@ -2322,3 +2322,162 @@ async fn nothing_is_sent_after_the_ai_is_switched_off() {
     assert_eq!(r.fake.calls().len(), 2, "the third cover was never read");
     assert_eq!(files_under(&r.env.dest()), vec!["a.zip", "b.zip", "c.zip"]);
 }
+
+// ------------------------------------------- Retry must not lose a started move
+
+fn sql(env: &Env) -> rusqlite::Connection {
+    let c = rusqlite::Connection::open(env.data_dir().join("mydownloader.sqlite3")).unwrap();
+    c.busy_timeout(Duration::from_secs(5)).unwrap();
+    c
+}
+
+/// One staged archive, "killed" the first time the move reaches `point`.
+async fn dead_at(ai: &MockAi, fake: &Arc<CoverFake>, point: &'static str, copy: bool) -> Env {
+    let hit = Arc::new(Flag::new(false));
+    let h2 = hit.clone();
+    let fault = Fault::new(1 << 20, move |p| p == point && !h2.swap(true, Ord::SeqCst));
+    let env = journal_env(ai, fake, Some(fault), copy).await;
+    add_set(&env, 1).await;
+    let t = Instant::now();
+    while !hit.load(Ord::SeqCst) {
+        assert!(t.elapsed() < Duration::from_secs(20));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    env
+}
+
+fn mark_failed(env: &Env) {
+    sql(env)
+        .execute(
+            "UPDATE items SET ai_state='failed', ai_error='could not finish the move'",
+            [],
+        )
+        .unwrap();
+}
+
+/// Case A: the book was moved but the record did not follow (a failed
+/// database write). Retry finishes the record; it does not look for the
+/// staged file that is no longer there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retry_adopts_a_book_that_was_moved_but_not_recorded() {
+    let ai = start_ai().await;
+    let fake = CoverFake::new();
+    let env = dead_at(&ai, &fake, "db", false).await;
+    assert_eq!(files_under(&env.dest()), vec!["Sample Saga 第03巻.zip"]);
+    mark_failed(&env);
+    let id = env.items()[0].id;
+    env.core.ai_retry_items(&[id]).unwrap();
+    wait_all(&env, "done", |i| i.ai_state == AiState::Done).await;
+    assert_eq!(files_under(&env.dest()), vec!["Sample Saga 第03巻.zip"]);
+    assert_eq!(env.items()[0].name, "Sample Saga 第03巻.zip");
+    assert_eq!(ai.count(), 1);
+}
+
+/// Case B: the copy was published but the original could not be removed.
+/// Retry removes the original; it does not make a second copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retry_finishes_a_published_copy_instead_of_copying_again() {
+    let ai = start_ai().await;
+    let fake = CoverFake::new();
+    let env = dead_at(&ai, &fake, "tmp_removed", true).await;
+    let before = files_under(&env.dest());
+    assert!(
+        before.contains(&"Sample Saga 第03巻.zip".to_string()),
+        "{before:?}"
+    );
+    assert!(
+        before.contains(&"_AI未処理/scan_0017.zip".to_string()),
+        "{before:?}"
+    );
+    mark_failed(&env);
+    let id = env.items()[0].id;
+    env.core.ai_retry_items(&[id]).unwrap();
+    wait_all(&env, "done", |i| i.ai_state == AiState::Done).await;
+    assert_eq!(files_under(&env.dest()), vec!["Sample Saga 第03巻.zip"]);
+    assert_eq!(ai.count(), 1);
+}
+
+/// Case C: the only copy of a book is a kept temporary file (its planned
+/// name is taken by another file). Neither Retry nor any number of restarts
+/// may delete it, and entering the details by hand is refused with a text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_temp_copy_survives_retry_and_restarts() {
+    let ai = start_ai().await;
+    let fake = CoverFake::new();
+    let (mut env, target, staged) = planned_then_dead(&ai, &fake).await;
+    let tmp = env.dest().join(".Sample Saga 第03巻.zip.aitmp");
+    std::fs::copy(&staged, &tmp).unwrap();
+    std::fs::remove_file(&staged).unwrap();
+    std::fs::write(&target, b"somebody else's file").unwrap();
+    restart_plain(&mut env, &ai, &fake).await;
+    wait_all(&env, "failed", |i| i.ai_state == AiState::Failed).await;
+    let id = env.items()[0].id;
+    // Retry: the plan is kept, the item fails again, the copy stays
+    env.core.ai_retry_items(&[id]).unwrap();
+    wait_all(&env, "failed again", |i| i.ai_state == AiState::Failed).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(std::fs::read(&tmp).unwrap(), content(1));
+    // the details by hand are refused while the move is half done
+    let err = env
+        .core
+        .ai_resolve_item(
+            id,
+            BookInfo {
+                title: "Other".into(),
+                volume: "1".into(),
+                author: String::new(),
+                publisher: String::new(),
+                confidence: 1.0,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("Retry") || err.contains("not the book"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(&tmp).unwrap(), content(1));
+    for _ in 0..2 {
+        restart_plain(&mut env, &ai, &fake).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            std::fs::read(&tmp).unwrap(),
+            content(1),
+            "the copy was deleted"
+        );
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"somebody else's file",
+            "the other file was touched"
+        );
+    }
+    // once the name is free, Retry finishes it from the kept copy
+    std::fs::remove_file(&target).unwrap();
+    let id = env.items()[0].id;
+    env.core.ai_retry_items(&[id]).unwrap();
+    wait_all(&env, "done", |i| i.ai_state == AiState::Done).await;
+    assert_eq!(files_under(&env.dest()), vec!["Sample Saga 第03巻.zip"]);
+    assert_eq!(std::fs::read(&target).unwrap(), content(1));
+    assert_eq!(ai.count(), 1);
+}
+
+/// A temporary copy that no plan accounts for is kept (and reported), never
+/// deleted: nothing proves that its original still exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_temp_copy_no_plan_accounts_for_is_kept() {
+    let ai = start_ai().await;
+    let fake = CoverFake::new();
+    let (mut env, _target, _staged) = planned_then_dead(&ai, &fake).await;
+    let orphan = env.dest().join(".Lost Book 01.zip.aitmp");
+    std::fs::write(&orphan, b"the only copy").unwrap();
+    sql(&env)
+        .execute(
+            "INSERT OR IGNORE INTO ai_tmp(path) VALUES(?1)",
+            [orphan.to_string_lossy().to_string()],
+        )
+        .unwrap();
+    restart_plain(&mut env, &ai, &fake).await;
+    wait_all(&env, "done", |i| i.ai_state == AiState::Done).await;
+    assert_eq!(std::fs::read(&orphan).unwrap(), b"the only copy");
+}
