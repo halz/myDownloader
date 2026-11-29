@@ -85,6 +85,11 @@ const EDITION_MARKERS: &[&str] = &[
     "下巻",
     "完結編",
     "最終",
+    "続編",
+    "続巻",
+    "アンソロジー",
+    "anthology",
+    "sequel",
     "gaiden",
     "side story",
     "sidestory",
@@ -126,6 +131,28 @@ const GENERIC_WORDS: &[&str] = &[
     "名称未設定",
     "画像",
     "スキャン",
+    "book",
+    "books",
+    "comic",
+    "comics",
+    "manga",
+    "mangas",
+    "vol",
+    "volume",
+    "order",
+    "新刊",
+    "コミック",
+    "コミックス",
+    "漫画",
+    "マンガ",
+    "本",
+    "書籍",
+    "雑誌",
+    "作品",
+    "電子書籍",
+    "temp",
+    "tmp",
+    "data",
 ];
 
 fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
@@ -164,7 +191,7 @@ fn vol_latin_re() -> &'static Regex {
     re(
         &R,
         &format!(
-            r"(?i)(?:^|[^a-z0-9])((?:vol(?:ume)?\.?|v)\s*({NUM})(?:\s*{RANGE_SEP}\s*(?:vol(?:ume)?\.?|v)?\s*({NUM}))?)"
+            r"(?i)(?:^|[^a-z0-9])((?:vol(?:ume)?\.?\s*|v)({NUM})(?:\s*{RANGE_SEP}\s*(?:vol(?:ume)?\.?\s*|v)?({NUM}))?)"
         ),
     )
 }
@@ -334,7 +361,7 @@ fn is_tag_group(inner: &str) -> bool {
 fn has_edition_marker(inner: &str) -> bool {
     let l = inner.to_lowercase();
     let t = l.trim();
-    matches!(t, "上" | "中" | "下") || EDITION_MARKERS.iter().any(|m| l.contains(m))
+    matches!(t, "上" | "中" | "下" | "続") || EDITION_MARKERS.iter().any(|m| l.contains(m))
 }
 
 /// Removes tag words (`Raw`, `DL版` ...) from the end, repeatedly. Only
@@ -451,6 +478,8 @@ struct Parsed {
     title: String,
     volume: String,
     part: String,
+    /// Folded author / circle / category bracket in front (may be empty).
+    prefix: String,
 }
 
 /// Normalises and bounds the input: NFKC, at most [`MAX_NAME_CHARS`] chars.
@@ -468,12 +497,14 @@ fn parse(name: &str) -> Parsed {
     let (s, part) = strip_extension(&nfkc);
     let segs = split_groups(&s);
     // `keep_leading`: second try for names that are nothing but brackets.
-    let build = |keep_leading: bool| -> (String, Vec<(bool, String)>) {
-        let mut base = String::new();
-        let mut vol_groups: Vec<(bool, String)> = vec![];
-        for seg in &segs {
+    let build = |keep_leading: bool| -> Built {
+        let mut out = Built::default();
+        let last_text_end = segs
+            .iter()
+            .rposition(|g| matches!(g, Seg::Text(t) if !t.trim().is_empty()));
+        for (si, seg) in segs.iter().enumerate() {
             match seg {
-                Seg::Text(t) => base.push_str(t),
+                Seg::Text(t) => out.base.push_str(t),
                 Seg::Group {
                     open,
                     inner,
@@ -481,55 +512,108 @@ fn parse(name: &str) -> Parsed {
                 } => {
                     let inner_t = inner.trim();
                     if inner_t.is_empty() {
-                        base.push(' ');
+                        out.base.push(' ');
                     } else if is_title_bracket(*open) {
-                        base.push(' ');
-                        base.push_str(inner_t);
-                        base.push(' ');
+                        out.base.push(' ');
+                        out.base.push_str(inner_t);
+                        out.base.push(' ');
                     } else if is_tag_group(inner_t) {
-                        base.push(' ');
+                        out.base.push(' ');
                     } else if let Some(v) = group_volume(inner_t) {
-                        vol_groups.push((*leading, v));
-                        base.push(' ');
+                        // Only a bare number right at the end (nothing but
+                        // brackets after it) can be a collision counter.
+                        let at_end = last_text_end.is_none_or(|t| t < si)
+                            && segs[si + 1..].iter().all(|g| match g {
+                                Seg::Text(t) => t.trim().is_empty(),
+                                Seg::Group { inner, .. } => {
+                                    inner.trim().is_empty() || is_tag_group(inner.trim())
+                                }
+                            });
+                        let counter = at_end
+                            && *open == '('
+                            && !inner_t.is_empty()
+                            && inner_t.bytes().all(|b| b.is_ascii_digit());
+                        out.vol_groups.push(VolGroup {
+                            leading: *leading,
+                            volume: v,
+                            text: inner_t.to_string(),
+                            counter,
+                        });
+                        out.base.push(' ');
                     } else if has_edition_marker(inner_t) || !*leading || keep_leading {
-                        base.push(' ');
-                        base.push_str(inner_t);
-                        base.push(' ');
+                        out.base.push(' ');
+                        out.base.push_str(inner_t);
+                        out.base.push(' ');
                     } else {
                         // author / circle / category in front of the title
-                        base.push(' ');
+                        out.prefix.push(inner_t.to_string());
+                        out.base.push(' ');
                     }
                 }
             }
         }
-        (base, vol_groups)
+        out
     };
-    let (mut base, mut vol_groups) = build(false);
-    if tidy(&strip_trailing_tags(&base)).is_empty() {
+    let mut built = build(false);
+    if tidy(&strip_trailing_tags(&built.base)).is_empty() {
         // Nothing but brackets (`[Sample Saga 第3巻].zip`): use their content.
-        let (b, v) = build(true);
-        base = b;
-        vol_groups = v;
+        built = build(true);
     }
+    let Built {
+        base,
+        vol_groups,
+        prefix,
+    } = built;
     let base = strip_trailing_tags(&base);
     let (mut volume, rest) = take_volume(&base);
+    let mut back: Vec<&VolGroup> = vec![];
     if volume.is_empty() {
-        // `Title (3)`, `Title [v03]`: only when no other volume was found
-        // (otherwise a bracketed number is a collision counter).
+        // `Title (3)`, `Title [v03]`: only when no other volume was found.
         let pick = vol_groups
             .iter()
-            .find(|(leading, _)| !*leading)
-            .or_else(|| vol_groups.first());
-        if let Some((_, v)) = pick {
-            volume = v.clone();
+            .position(|g| !g.leading)
+            .or(if vol_groups.is_empty() { None } else { Some(0) });
+        for (i, g) in vol_groups.iter().enumerate() {
+            if Some(i) == pick {
+                volume = g.volume.clone();
+            } else {
+                back.push(g);
+            }
         }
+    } else {
+        // A real volume is there: a bare `(n)` at the end is the collision
+        // counter and goes; any other bracketed number or marker (`(第2部)`,
+        // `[2期]`, `(v2)`) says something about which book it is and stays.
+        back.extend(vol_groups.iter().filter(|g| !g.counter));
     }
-    let title = tidy(&strip_trailing_tags(&tidy(&rest)));
+    let mut title_src = rest;
+    for g in back {
+        title_src.push(' ');
+        title_src.push_str(&g.text);
+    }
+    let title = tidy(&strip_trailing_tags(&tidy(&title_src)));
     Parsed {
         title,
         volume,
         part,
+        prefix: fold(&prefix.join(" ")),
     }
+}
+
+#[derive(Default)]
+struct Built {
+    base: String,
+    vol_groups: Vec<VolGroup>,
+    /// Author / circle / category brackets in front of the title.
+    prefix: Vec<String>,
+}
+
+struct VolGroup {
+    leading: bool,
+    volume: String,
+    text: String,
+    /// A bare `(n)` at the very end of the name.
+    counter: bool,
 }
 
 /// The volume a bracket's content denotes, if it is nothing but a volume
@@ -648,6 +732,7 @@ pub fn title_key(name: &str) -> Option<TitleKey> {
         title: p.title,
         volume: p.volume,
         part: p.part,
+        variant: p.prefix,
     })
 }
 
@@ -669,9 +754,14 @@ pub fn clean_title(page_title: &str) -> String {
     }
 }
 
+fn is_generic_token(t: &str) -> bool {
+    let letters: String = t.chars().filter(|c| !c.is_ascii_digit()).collect();
+    t.chars().all(|c| c.is_ascii_digit()) || GENERIC_WORDS.contains(&letters.as_str())
+}
+
 /// Can this key say which book a file is? Empty, digit-only and generic
-/// titles (`001`, `scan_0017`, `IMG 12`) cannot: they never count as
-/// "existing", whatever else carries the same name.
+/// titles (`001`, `scan_0017`, `IMG 12`, `book_01`, `コミック 1`) cannot:
+/// they never count as "existing", whatever else carries the same name.
 pub fn is_meaningful(k: &TitleKey) -> bool {
     let f = fold(&k.title);
     if !f.chars().any(|c| c.is_alphabetic()) {
@@ -680,26 +770,95 @@ pub fn is_meaningful(k: &TitleKey) -> bool {
     if f.is_ascii() && f.chars().count() < 2 {
         return false;
     }
-    let generic = |t: &str| {
-        let letters: String = t.chars().filter(|c| !c.is_ascii_digit()).collect();
-        t.chars().all(|c| c.is_ascii_digit())
-            || GENERIC_WORDS.contains(&letters.as_str())
-            || matches!(letters.as_str(), "temp" | "tmp" | "data")
-    };
-    !tokens_of(&k.title).iter().all(|t| generic(t))
+    !tokens_of(&k.title).iter().all(|t| is_generic_token(t))
+}
+
+/// A title that is short or has a generic word in it: it names a book only
+/// together with the file size. Such a key counts as "existing" only when
+/// the size of the file and of the link are both known and equal.
+pub fn is_weak(k: &TitleKey) -> bool {
+    let f = fold(&k.title);
+    let n = f.chars().count();
+    let short = if f.is_ascii() { n < 4 } else { n < 2 };
+    short || tokens_of(&k.title).iter().any(|t| is_generic_token(t))
 }
 
 /// Do both keys denote the same book (volume, split part) of the same work?
-/// Never true for keys that are not [`is_meaningful`].
+/// Never true for keys that are not [`is_meaningful`]. A name with an
+/// author / category bracket in front equals the same name without one, but
+/// not the same name with a different one.
 pub fn keys_equal(a: &TitleKey, b: &TitleKey) -> bool {
-    is_meaningful(a) && is_meaningful(b) && key_id(a) == key_id(b)
+    is_meaningful(a)
+        && is_meaningful(b)
+        && (a.variant.is_empty() || b.variant.is_empty() || a.variant == b.variant)
+        && fold(&a.title) == fold(&b.title)
+        && canon_volume(&a.volume) == canon_volume(&b.volume)
+        && canon_part(&a.part) == canon_part(&b.part)
 }
 
-/// Hashable form of a key for set lookups: folded title, volume, part.
+/// Hashable form of a key for set lookups: folded title (with the bracket
+/// in front), volume, part (with the file size for weak titles).
 pub type KeyId = (String, String, String);
 
-pub fn key_id(k: &TitleKey) -> KeyId {
-    (fold(&k.title), canon_volume(&k.volume), canon_part(&k.part))
+fn id_of(k: &TitleKey, variant_slot: &str, size: Option<u64>) -> KeyId {
+    (
+        format!("{}\u{1}{variant_slot}", fold(&k.title)),
+        canon_volume(&k.volume),
+        match size {
+            Some(n) => format!("{}\u{2}{n}", canon_part(&k.part)),
+            None => canon_part(&k.part),
+        },
+    )
+}
+
+/// Records a key found on disk (`size`: the file's size, `None` for a
+/// folder). A weak title is recorded only with a size. The bracket in front
+/// is recorded twice, as itself and as "some bracket", so a name without one
+/// finds it.
+pub fn insert_key(set: &mut std::collections::HashSet<KeyId>, k: &TitleKey, size: Option<u64>) {
+    if !is_meaningful(k) {
+        return;
+    }
+    let size = if is_weak(k) {
+        match size {
+            Some(n) => Some(n),
+            None => return,
+        }
+    } else {
+        None
+    };
+    if k.variant.is_empty() {
+        set.insert(id_of(k, "", size));
+    } else {
+        set.insert(id_of(k, &k.variant, size));
+        set.insert(id_of(k, "*", size));
+    }
+}
+
+/// Is the key (of a link of `size` bytes, if known) among those recorded?
+/// A weak title needs its size.
+pub fn contains_key(
+    set: &std::collections::HashSet<KeyId>,
+    k: &TitleKey,
+    size: Option<u64>,
+) -> bool {
+    if !is_meaningful(k) {
+        return false;
+    }
+    let size = if is_weak(k) {
+        match size {
+            Some(n) => Some(n),
+            None => return false,
+        }
+    } else {
+        None
+    };
+    let slots: Vec<&str> = if k.variant.is_empty() {
+        vec!["", "*"]
+    } else {
+        vec!["", k.variant.as_str()]
+    };
+    slots.iter().any(|slot| set.contains(&id_of(k, slot, size)))
 }
 
 #[cfg(test)]
@@ -953,6 +1112,113 @@ mod tests {
             assert!(!same(a, b), "{a:?} and {b:?} must not match");
             assert!(!same(b, a), "{b:?} and {a:?} must not match");
         }
+    }
+
+    /// Names that told the previous parser nothing: two different brackets in
+    /// front, markers and part / season numbers next to a real volume, and a
+    /// lone `V` in front of the number.
+    #[test]
+    fn brackets_in_front_and_markers_beside_a_volume_keep_books_apart() {
+        let pairs = [
+            ("[作者A] 短編集.zip", "[作者B] 短編集.zip"),
+            ("(作者A) 画集.zip", "(作者B) 画集.zip"),
+            ("(カラー) Sample Saga 3.zip", "(モノクロ) Sample Saga 3.zip"),
+            ("[英語版] Sample Saga 3.zip", "[日本語版] Sample Saga 3.zip"),
+            ("[小説] Sample Saga 3.zip", "[漫画] Sample Saga 3.zip"),
+            ("[A] Title 3.zip", "[B] Title 3.zip"),
+            ("[続編] Sample Saga 3.zip", "Sample Saga 3.zip"),
+            ("【続】Sample Saga 3.zip", "Sample Saga 3.zip"),
+            ("[アンソロジー] Sample Saga 3.zip", "Sample Saga 3.zip"),
+            ("[2024] Sample Saga 3.zip", "[2025] Sample Saga 3.zip"),
+            ("Sample Saga (第2部) 第3巻.zip", "Sample Saga 第3巻.zip"),
+            ("[第2部] Sample Saga 03.zip", "Sample Saga 03.zip"),
+            ("Sample Saga [2期] 03.zip", "Sample Saga 03.zip"),
+            ("Sample Saga (2) 第3巻.zip", "Sample Saga 第3巻.zip"),
+            ("Sample Saga (v2) 03.zip", "Sample Saga 03.zip"),
+            ("Sample Saga (2) 第3巻.zip", "Sample Saga (3) 第3巻.zip"),
+            ("Sample Saga V 3.zip", "Sample Saga 3.zip"),
+            ("Sample Saga Ⅴ 3.zip", "Sample Saga 3.zip"),
+        ];
+        for (a, b) in pairs {
+            assert!(!same(a, b), "{a:?} and {b:?} must not match");
+            assert!(!same(b, a), "{b:?} and {a:?} must not match");
+        }
+        // a bracket in front on one side only is what it always was: noise
+        for (a, b) in [
+            ("[作者A] 短編集.zip", "短編集.zip"),
+            ("(カラー) Sample Saga 3.zip", "Sample Saga 3.zip"),
+            ("[Author] Sample Saga 03 (2).zip", "Sample Saga 03.zip"),
+            ("Sample Saga v3.zip", "Sample Saga vol.3.zip"),
+            ("Sample Saga 第3巻 (2) [Raw].zip", "Sample Saga 第3巻.zip"),
+        ] {
+            assert!(same(a, b), "{a:?} and {b:?} must match");
+        }
+        // the author bracket is carried by the key, and survives a trip
+        // through JSON (the UI hands the key back unchanged)
+        let key = title_key("[作者A] 短編集.zip").unwrap();
+        assert!(!key.variant.is_empty());
+        let back: TitleKey = serde_json::from_str(&serde_json::to_string(&key).unwrap()).unwrap();
+        assert_eq!(back, key);
+        // a key from a UI build that does not know the field still works
+        let old: TitleKey =
+            serde_json::from_str(r#"{"title":"短編集","volume":"","part":""}"#).unwrap();
+        assert!(keys_equal(&old, &key));
+        assert!(title_key("Sample Saga 3").unwrap().variant.is_empty());
+    }
+
+    #[test]
+    fn unlisted_generic_names_are_not_meaningful_and_short_ones_are_weak() {
+        for n in [
+            "book_01.zip",
+            "Book 1.zip",
+            "comic01.zip",
+            "本1.zip",
+            "コミック 1.zip",
+            "コミック1.zip",
+            "新刊 3.zip",
+            "order_1234_01.zip",
+            "manga 12.zip",
+        ] {
+            let key = title_key(n).unwrap();
+            assert!(!is_meaningful(&key), "{n} must be generic");
+        }
+        let weak = |n: &str| is_weak(&title_key(n).unwrap());
+        assert!(weak("Ab 3.zip"));
+        assert!(weak("あ 3.zip"));
+        assert!(weak("Scan Saga 3.zip"));
+        assert!(!weak("Sample Saga 3.zip"));
+        assert!(!weak("サンプル物語 3.zip"));
+        // a weak title is "there" only with equal, known sizes
+        let k = title_key("Ab 3.zip").unwrap();
+        let mut set = std::collections::HashSet::new();
+        insert_key(&mut set, &k, Some(100));
+        assert!(contains_key(&set, &k, Some(100)));
+        assert!(!contains_key(&set, &k, Some(101)));
+        assert!(!contains_key(&set, &k, None));
+        let mut set = std::collections::HashSet::new();
+        insert_key(&mut set, &k, None);
+        assert!(!contains_key(&set, &k, None));
+        // a strong one does not care
+        let k = title_key("Sample Saga 3.zip").unwrap();
+        let mut set = std::collections::HashSet::new();
+        insert_key(&mut set, &k, Some(100));
+        assert!(contains_key(&set, &k, Some(1)));
+        assert!(contains_key(&set, &k, None));
+    }
+
+    #[test]
+    fn the_bracket_in_front_is_a_wildcard_for_set_lookups_too() {
+        let mut set = std::collections::HashSet::new();
+        insert_key(&mut set, &title_key("[作者A] 短編集.zip").unwrap(), Some(5));
+        let has = |n: &str| contains_key(&set, &title_key(n).unwrap(), Some(5));
+        assert!(has("短編集.zip"));
+        assert!(has("[作者A] 短編集.zip"));
+        assert!(!has("[作者B] 短編集.zip"));
+        let mut set = std::collections::HashSet::new();
+        insert_key(&mut set, &title_key("短編集.zip").unwrap(), Some(5));
+        let has = |n: &str| contains_key(&set, &title_key(n).unwrap(), Some(5));
+        assert!(has("[作者A] 短編集.zip"));
+        assert!(has("[作者B] 短編集.zip"));
     }
 
     #[test]

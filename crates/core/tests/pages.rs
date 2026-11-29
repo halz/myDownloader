@@ -342,16 +342,19 @@ async fn exists_locally_and_find_existing() {
             title: "sample saga".into(),
             volume: "1".into(),
             part: String::new(),
+            ..Default::default()
         },
         TitleKey {
             title: "Sample Saga".into(),
             volume: "2".into(),
             part: String::new(),
+            ..Default::default()
         },
         TitleKey {
             title: "Other Tale".into(),
             volume: "10".into(),
             part: String::new(),
+            ..Default::default()
         },
     ];
     assert_eq!(
@@ -367,7 +370,8 @@ async fn exists_locally_and_find_existing() {
                 vec![TitleKey {
                     title: "Sample Saga".into(),
                     volume: "1".into(),
-                    part: String::new()
+                    part: String::new(),
+                    ..Default::default()
                 }]
             )
             .await

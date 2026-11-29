@@ -5,7 +5,8 @@
 //! folder named after a work counts for a volume-less name only when it is
 //! not a grouping folder that holds the volumes of that work.
 
-use crate::titlekey::{fold, is_meaningful, key_id, loose_parts, title_key, KeyId};
+use crate::titlekey::{fold, insert_key, is_meaningful, loose_parts, title_key, KeyId};
+use crate::types::TitleKey;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -13,6 +14,24 @@ use std::path::{Path, PathBuf};
 pub const MAX_DEPTH: usize = 6;
 /// How many directory entries are looked at in total.
 pub const MAX_ENTRIES: usize = 50_000;
+
+/// Is this file the app's own duplicate of a file next to it? The engine
+/// names a download that finds its name taken `name (1).ext` (the counter in
+/// front of the whole archive suffix); when the file without the counter is
+/// right there, the numbered one is that duplicate, not volume 1.
+pub fn is_app_duplicate(path: &Path) -> bool {
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        return false;
+    };
+    static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let r = R.get_or_init(|| {
+        regex::Regex::new(r"^(.*\S) \(\d{1,4}\)((?:\.[^.\s()]{1,12}){0,3})$").expect("valid")
+    });
+    let Some(c) = r.captures(&name) else {
+        return false;
+    };
+    path.with_file_name(format!("{}{}", &c[1], &c[2])).exists()
+}
 
 /// Names of unfinished files: they are not "the book".
 fn is_incomplete(name: &str) -> bool {
@@ -31,7 +50,7 @@ fn is_incomplete(name: &str) -> bool {
 }
 
 struct DirInfo {
-    key: Option<KeyId>,
+    key: Option<TitleKey>,
     title_fold: String,
     /// A child shows that the folder groups volumes of its title.
     grouping: bool,
@@ -76,12 +95,11 @@ pub fn collect_keys(dir: &Path) -> HashSet<KeyId> {
             let key = title_key(&name).filter(is_meaningful);
             if is_dir {
                 let descend = depth + 1 < MAX_DEPTH;
-                let id = key.as_ref().map(key_id);
                 dirs.insert(
                     e.path(),
                     DirInfo {
                         title_fold: key.as_ref().map(|k| fold(&k.title)).unwrap_or_default(),
-                        key: id,
+                        key,
                         grouping: false,
                         scanned: descend,
                     },
@@ -90,25 +108,30 @@ pub fn collect_keys(dir: &Path) -> HashSet<KeyId> {
                     stack.push((e.path(), depth + 1));
                 }
             } else if let Some(k) = key {
-                keys.insert(key_id(&k));
+                // The app's own `name (1)` duplicate adds nothing: the file
+                // it duplicates is what says which book this is.
+                if !is_app_duplicate(&e.path()) {
+                    let size = e.metadata().map(|m| m.len()).ok();
+                    insert_key(&mut keys, &k, size);
+                }
             }
         }
     }
     if !capped {
         for info in dirs.values() {
-            let Some(id) = &info.key else { continue };
+            let Some(k) = &info.key else { continue };
             // A folder with a volume is that volume; one without is the work
             // itself only when it does not hold volumes of it.
-            if !id.1.is_empty() || (info.scanned && !info.grouping) {
-                keys.insert(id.clone());
+            if !k.volume.is_empty() || (info.scanned && !info.grouping) {
+                insert_key(&mut keys, k, None);
             }
         }
     } else {
         // Partial walk: only what is certain.
         for info in dirs.values() {
-            if let Some(id) = &info.key {
-                if !id.1.is_empty() {
-                    keys.insert(id.clone());
+            if let Some(k) = &info.key {
+                if !k.volume.is_empty() {
+                    insert_key(&mut keys, k, None);
                 }
             }
         }
@@ -119,21 +142,18 @@ pub fn collect_keys(dir: &Path) -> HashSet<KeyId> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::titlekey::is_meaningful;
-    use crate::types::TitleKey;
+    use crate::titlekey::contains_key;
 
     fn find_existing(dir: &Path, keys: &[TitleKey]) -> Vec<bool> {
         let have = collect_keys(dir);
-        keys.iter()
-            .map(|k| is_meaningful(k) && have.contains(&key_id(k)))
-            .collect()
+        keys.iter().map(|k| contains_key(&have, k, None)).collect()
     }
 
     fn key(t: &str, v: &str) -> TitleKey {
         TitleKey {
             title: t.into(),
             volume: v.into(),
-            part: String::new(),
+            ..Default::default()
         }
     }
 

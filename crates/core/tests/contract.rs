@@ -267,6 +267,7 @@ async fn new_dtos_match_types_ts() {
             title: "t".into(),
             volume: "1".into(),
             part: String::new(),
+            ..Default::default()
         }),
         exists_locally: true,
     };

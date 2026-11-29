@@ -414,10 +414,7 @@ impl Engine {
                     keep.remove(tmp.to_string_lossy().as_ref());
                 }
                 Err(e) => {
-                    let msg = format!(
-                        "Cannot check {} after the restart: {e}",
-                        file_name_of(&dst)
-                    );
+                    let msg = format!("Cannot check {} after the restart: {e}", file_name_of(&dst));
                     let _ = self.db.set_ai(i.id, AiState::Failed, Some(&msg));
                 }
             }
@@ -812,7 +809,11 @@ impl Engine {
             return Err(Fail::Crash);
         }
         // 3. the moves
-        let job = members.iter().map(|m| m.ai_job).find(|j| *j != 0).unwrap_or(0);
+        let job = members
+            .iter()
+            .map(|m| m.ai_job)
+            .find(|j| *j != 0)
+            .unwrap_or(0);
         let started = job != 0
             && self
                 .db
@@ -931,9 +932,8 @@ impl Engine {
                 })?;
                 out.push(match known {
                     Some(h) => format!("{}:{h}", meta.len()),
-                    None => mover::signature(&p).map_err(|e| {
-                        Fail::Msg(format!("Cannot read {}: {e}", file_name_of(&p)))
-                    })?,
+                    None => mover::signature(&p)
+                        .map_err(|e| Fail::Msg(format!("Cannot read {}: {e}", file_name_of(&p))))?,
                 });
             }
             Ok(out)

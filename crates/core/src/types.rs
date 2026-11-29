@@ -176,7 +176,7 @@ pub struct CheckedLink {
 }
 
 /// What a file "is", independent of how it is named.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TitleKey {
     pub title: String,
@@ -186,6 +186,13 @@ pub struct TitleKey {
     /// other's duplicates.
     #[serde(default)]
     pub part: String,
+    /// The folded author / circle / category bracket in front of the name
+    /// (`` when there is none). Two names with different ones are different
+    /// books; one without matches either. Not part of the UI contract: the
+    /// UI hands the key back unchanged, a key without it just matches more
+    /// loosely.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub variant: String,
 }
 
 /// A web page that was read for links.

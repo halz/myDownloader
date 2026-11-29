@@ -9,7 +9,7 @@ use crate::extract::{Extractor, RealExtractor};
 use crate::links::{extract_links, ParsedLink};
 use crate::pages::{fetch_page, page_urls, PageClient, PageOutcome};
 use crate::session::{CredentialStore, Session};
-use crate::titlekey::{is_meaningful, key_id, title_key, KeyId};
+use crate::titlekey::{contains_key, insert_key, title_key, KeyId};
 use crate::types::*;
 use crate::util::now_secs;
 use std::collections::{HashSet, VecDeque};
@@ -668,15 +668,11 @@ impl Core {
         let extra = idx.extra.as_ref().expect("loaded");
         for (l, dirs) in links.iter_mut().zip(dirs_of) {
             let Some(k) = &l.title_key else { continue };
-            if !is_meaningful(k) {
-                l.exists_locally = false;
-                continue;
-            }
-            let id = key_id(k);
+            let size = l.size;
             l.exists_locally = dirs
                 .iter()
-                .any(|d| idx.trees.get(d).is_some_and(|t| t.contains(&id)))
-                || extra.contains(&id);
+                .any(|d| idx.trees.get(d).is_some_and(|t| contains_key(t, k, size)))
+                || contains_key(extra, k, size);
         }
     }
 
@@ -704,8 +700,16 @@ impl Core {
                 if !there {
                     continue;
                 }
-                if let Some(k) = title_key(&i.name).filter(is_meaningful) {
-                    out.insert(key_id(&k));
+                let Some(fp) = i.final_path.as_deref() else {
+                    continue;
+                };
+                // The app's own `name (1)` duplicate adds nothing.
+                if crate::existing::is_app_duplicate(Path::new(fp)) {
+                    continue;
+                }
+                if let Some(k) = title_key(&i.name) {
+                    let size = std::fs::metadata(fp).map(|m| m.len()).ok();
+                    insert_key(&mut out, &k, size);
                 }
             }
             if let Some(d) = staging {
@@ -730,13 +734,8 @@ impl Core {
             .map_err(|e| e.to_string())?;
         Ok(keys
             .iter()
-            .map(|k| {
-                if !is_meaningful(k) {
-                    return false;
-                }
-                let id = key_id(k);
-                have.contains(&id) || extra.contains(&id)
-            })
+            // No size is known here: a weak title is never "existing".
+            .map(|k| contains_key(&have, k, None) || contains_key(&extra, k, None))
             .collect())
     }
 
