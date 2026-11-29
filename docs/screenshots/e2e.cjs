@@ -546,6 +546,37 @@ const ok = (c, m) => { if (!c) throw new Error('FAIL: ' + m); console.log('ok  '
   await page5.getByText('設定を保存しました').waitFor();
   const aiStates = await page5.evaluate(() => Object.fromEntries(window.__mock.packages().flatMap((p) => p.items).filter((i) => i.name.startsWith('scan_')).map((i) => [i.name, i.aiState])));
   ok(aiStates['scan_0019.zip'] === 'none' && aiStates['scan_0017.zip'] === 'failed' && aiStates['scan_0023_unreadable.zip'] === 'failed', 'mock: the pending file was released, failed ones stayed: ' + JSON.stringify(aiStates));
+  // ---- OpenAI-compatible key is bound to the saved address
+  await page5.getByRole('radio', { name: 'OpenAI 互換' }).check();
+  const k5 = page5.getByTestId('ai-key-status');
+  const res5 = page5.getByTestId('ai-test-result');
+  const keyIn = page5.locator('input[id$="-key"]');
+  await page5.getByLabel('モデル名').fill('gpt-test');
+  // a rejected settings save means the key is not stored
+  await page5.evaluate(() => window.__mock.rejectNextSave('The model name is not accepted'));
+  await keyIn.fill('sk-test-111');
+  await page5.getByRole('button', { name: 'キーを保存' }).click();
+  await page5.getByText('The model name is not accepted').first().waitFor();
+  ok((await k5.getByText('未設定').count()) === 1, 'a rejected settings save is shown and the key is not stored');
+  await page5.getByRole('button', { name: 'キーを保存' }).click();
+  await k5.getByText('保存済み').waitFor();
+  ok(true, 'the draft is saved first, then the key is stored');
+  await page5.getByLabel('ベース URL').fill('https://llm.example.test/v1');
+  const note5 = page5.getByTestId('ai-key-address-note');
+  await note5.waitFor();
+  ok((await note5.textContent()).includes('前の接続先'), 'changing the address while a key is saved shows the note');
+  await page5.getByRole('button', { name: '接続テスト' }).click();
+  await res5.getByText('別の接続先', { exact: false }).waitFor();
+  ok(true, 'the test shows the backend refusal as is: ' + (await res5.textContent()).trim());
+  const setBefore = await page5.evaluate(() => window.__mock.calls.set_settings ?? 0);
+  await keyIn.fill('sk-test-111');
+  await page5.getByRole('button', { name: 'キーを保存' }).click();
+  await page5.waitForFunction(() => !document.querySelector('[data-testid=ai-key-address-note]'));
+  ok(true, 'entering the key again for the new address removes the note');
+  ok(true, 'set_settings calls: ' + setBefore);
+  await page5.getByRole('button', { name: '接続テスト' }).click();
+  await res5.getByText('接続できました').waitFor();
+  ok(true, 'the test passes after the key was saved again');
   await page5.close();
 
   // ---- a watch that finds additions on its own timer (English UI)
