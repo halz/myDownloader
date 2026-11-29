@@ -6,4 +6,5 @@ export const SAMPLE: SampleValues = {
   volume: '3',
   author: '架空 太郎',
   publisher: 'ダミー書房',
+  package: '星降る図書館の司書 全5巻',
 };

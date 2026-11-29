@@ -597,7 +597,14 @@ impl Core {
                     host
                 };
                 let pid = self
-                    .add_package(name, w.dest_dir.clone(), None, links, true)
+                    .add_package(
+                        name,
+                        w.dest_dir.clone(),
+                        None,
+                        links,
+                        true,
+                        settings.package_subfolder,
+                    )
                     .await?;
                 progress.package = Some(pid);
             }

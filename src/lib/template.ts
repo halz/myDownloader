@@ -3,6 +3,8 @@ export interface SampleValues {
   volume: string;
   author: string;
   publisher: string;
+  /** The package name, for `{package}` in a rule destination. */
+  package?: string;
 }
 
 /** Characters not allowed in a file or folder name on Windows, macOS or Linux. */
@@ -39,5 +41,5 @@ export function previewTemplate(tpl: string, v: SampleValues): string {
 
 /** Preview of a folder rule destination; placeholders without a value become '_'. */
 export function previewDestDir(tpl: string, v: SampleValues): string {
-  return fill(tpl, { title: sanitizeName(v.title), volume: sanitizeName(v.volume), author: sanitizeName(v.author), publisher: sanitizeName(v.publisher) }, '_');
+  return fill(tpl, { title: sanitizeName(v.title), volume: sanitizeName(v.volume), author: sanitizeName(v.author), publisher: sanitizeName(v.publisher), package: sanitizeName(v.package ?? '') }, '_');
 }

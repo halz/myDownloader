@@ -641,6 +641,7 @@ impl Core {
                     &settings,
                     "",
                     Path::new(b),
+                    false,
                     name,
                     "",
                     l.source_url.as_deref(),
@@ -817,6 +818,7 @@ impl Core {
         password: Option<String>,
         links: Vec<NewLink>,
         auto_start: bool,
+        package_subfolder: bool,
     ) -> R<i64> {
         self.create_package(
             name,
@@ -824,6 +826,7 @@ impl Core {
             password,
             items_from_links(links),
             auto_start,
+            package_subfolder,
         )
     }
 
@@ -835,7 +838,7 @@ impl Core {
             .get_package(pid)?
             .ok_or("This package no longer exists")?;
         let mut items = items_from_links(links);
-        self.plan_new_items(&pkg.name, &pkg.dest_dir, &mut items);
+        self.plan_new_items(&pkg.name, &pkg.dest_dir, pkg.subfolder, &mut items);
         self.inner.db.insert_items(pid, &items, ItemState::Queued)?;
         self.eng().changed();
         self.eng().schedule();
@@ -843,13 +846,14 @@ impl Core {
     }
 
     /// Folder rules and AI staging, decided with what is known now.
-    fn plan_new_items(&self, name: &str, dest: &str, items: &mut [NewItem]) {
+    fn plan_new_items(&self, name: &str, dest: &str, subfolder: bool, items: &mut [NewItem]) {
         let settings = self.eng().settings();
         for it in items.iter_mut() {
             let plan = crate::plan::plan_item(
                 &settings,
                 name,
                 Path::new(dest),
+                subfolder,
                 &it.name,
                 &it.relative_dir,
                 it.source_url.as_deref(),
@@ -867,6 +871,7 @@ impl Core {
         password: Option<String>,
         mut items: Vec<NewItem>,
         auto_start: bool,
+        subfolder: bool,
     ) -> R<i64> {
         if items.is_empty() {
             return Err("No links to add".into());
@@ -877,17 +882,22 @@ impl Core {
         } else {
             name.trim().to_string()
         };
-        self.plan_new_items(&name, &dest, &mut items);
+        self.plan_new_items(&name, &dest, subfolder, &mut items);
         let state = if auto_start {
             ItemState::Queued
         } else {
             ItemState::Paused
         };
         let pw = password.filter(|p| !p.is_empty());
-        let id =
-            self.inner
-                .db
-                .insert_package(&name, &dest, pw.as_deref(), now_secs(), &items, state)?;
+        let id = self.inner.db.insert_package(
+            &name,
+            &dest,
+            pw.as_deref(),
+            now_secs(),
+            subfolder,
+            &items,
+            state,
+        )?;
         // Recent destinations, most recent first, max 10.
         let mut s = self.eng().settings();
         s.recent_dest_dirs.retain(|d| d != &dest);
@@ -985,7 +995,14 @@ impl Core {
             .get_package(package_id)?
             .ok_or("This package no longer exists")?;
         let dest = Path::new(&pkg.dest_dir);
-        if dest.is_dir() {
+        if pkg.subfolder {
+            // The folder named after the package (what a rule or the AI step
+            // moved elsewhere is found below).
+            let own = dest.join(crate::util::sanitize_component(pkg.name.trim()));
+            if own.is_dir() {
+                return existing_dir(&own);
+            }
+        } else if dest.is_dir() {
             return existing_dir(dest);
         }
         // Files that were moved elsewhere (folder rules, AI renaming): show
@@ -1068,6 +1085,7 @@ impl Core {
         files: Vec<RemoteFile>,
         folder_ids: Vec<String>,
         auto_start: bool,
+        package_subfolder: bool,
     ) -> R<i64> {
         let mut seen = HashSet::new();
         let mut items = vec![];
@@ -1110,7 +1128,14 @@ impl Core {
         if items.is_empty() {
             return Err("Nothing selected".into());
         }
-        self.create_package(name, dest_dir, password, items, auto_start)
+        self.create_package(
+            name,
+            dest_dir,
+            password,
+            items,
+            auto_start,
+            package_subfolder,
+        )
     }
 
     // ---------------------------------------------------------- AI rename

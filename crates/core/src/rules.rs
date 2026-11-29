@@ -96,7 +96,7 @@ pub fn matching_rule<'a>(rules: &'a [FolderRule], ctx: &RuleCtx<'_>) -> Option<&
     rules.iter().find(|r| rule_matches(r, ctx))
 }
 
-const PLACEHOLDERS: [&str; 4] = ["title", "volume", "author", "publisher"];
+const PLACEHOLDERS: [&str; 5] = ["title", "volume", "author", "publisher", "package"];
 
 /// Placeholders used in `template`; `Err` names an unknown or unbalanced one.
 fn check_placeholders(template: &str) -> Result<(), String> {
@@ -112,7 +112,7 @@ fn check_placeholders(template: &str) -> Result<(), String> {
         let name = &after[..j];
         if !PLACEHOLDERS.contains(&name) {
             return Err(format!(
-                "unknown placeholder {{{name}}} (use {{title}} {{volume}} {{author}} {{publisher}})"
+                "unknown placeholder {{{name}}} (use {{title}} {{volume}} {{author}} {{publisher}} {{package}})"
             ));
         }
         rest = &after[j + 1..];
@@ -151,6 +151,7 @@ pub fn fill_path(
     volume: &str,
     author: &str,
     publisher: &str,
+    package: &str,
 ) -> String {
     let comp = |v: &str| {
         if v.trim().is_empty() {
@@ -164,12 +165,21 @@ pub fn fill_path(
         .replace("{volume}", &comp(volume))
         .replace("{author}", &comp(author))
         .replace("{publisher}", &comp(publisher))
+        .replace("{package}", &comp(package))
 }
 
-/// Folder for a file: the first matching rule's folder (placeholders filled)
-/// or `package_dest`, then, with `groupByWorkTitle`, a folder named after
-/// the work. The result is always inside the chosen base.
-pub fn resolve_dest(settings: &Settings, ctx: &RuleCtx<'_>, package_dest: &Path) -> PathBuf {
+/// Folder for a file: the first matching rule's folder (placeholders filled,
+/// used as written) or, with no rule, `package_dest` (with `subfolder`: the
+/// folder named after the package below it), then, with `groupByWorkTitle`, a
+/// folder named after the work, unless that would only repeat the package
+/// folder.
+pub fn resolve_dest(
+    settings: &Settings,
+    ctx: &RuleCtx<'_>,
+    package_dest: &Path,
+    subfolder: bool,
+) -> PathBuf {
+    let mut is_package_folder = false;
     let base: PathBuf = match matching_rule(&settings.folder_rules, ctx) {
         Some(r) => {
             let filled = fill_path(
@@ -178,6 +188,7 @@ pub fn resolve_dest(settings: &Settings, ctx: &RuleCtx<'_>, package_dest: &Path)
                 ctx.volume,
                 ctx.author.unwrap_or(""),
                 ctx.publisher.unwrap_or(""),
+                ctx.package_name,
             );
             let p = PathBuf::from(filled);
             if p.is_absolute()
@@ -190,13 +201,33 @@ pub fn resolve_dest(settings: &Settings, ctx: &RuleCtx<'_>, package_dest: &Path)
                 package_dest.to_path_buf()
             }
         }
+        None if subfolder => {
+            is_package_folder = true;
+            let name = if ctx.package_name.trim().is_empty() {
+                "Package".to_string()
+            } else {
+                sanitize_component(ctx.package_name.trim())
+            };
+            let p = package_dest.join(name);
+            if is_within(&p, package_dest) {
+                p
+            } else {
+                package_dest.to_path_buf()
+            }
+        }
         None => package_dest.to_path_buf(),
     };
-    let out = if settings.group_by_work_title && !ctx.work_title.trim().is_empty() {
-        base.join(sanitize_component(ctx.work_title.trim()))
-    } else {
-        base.clone()
-    };
+    let work = sanitize_component(ctx.work_title.trim());
+    let repeats_package = is_package_folder
+        && base
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().to_lowercase() == work.to_lowercase());
+    let out =
+        if settings.group_by_work_title && !ctx.work_title.trim().is_empty() && !repeats_package {
+            base.join(work)
+        } else {
+            base.clone()
+        };
     if is_within(&out, &base) {
         out
     } else {
@@ -371,13 +402,13 @@ mod tests {
         );
         let s = settings(vec![r1, r2, r3], false);
         assert_eq!(
-            resolve_dest(&s, &ctx(), Path::new("/pkg")),
+            resolve_dest(&s, &ctx(), Path::new("/pkg"), false),
             PathBuf::from("/books/Sample Saga/v3/_")
         );
         let mut c = ctx();
         c.extension = "pdf";
         assert_eq!(
-            resolve_dest(&s, &c, Path::new("/pkg")),
+            resolve_dest(&s, &c, Path::new("/pkg"), false),
             PathBuf::from("/pkg")
         );
     }
@@ -386,13 +417,13 @@ mod tests {
     fn group_by_work_title_appends_a_folder() {
         let s = settings(vec![], true);
         assert_eq!(
-            resolve_dest(&s, &ctx(), Path::new("/pkg")),
+            resolve_dest(&s, &ctx(), Path::new("/pkg"), false),
             PathBuf::from("/pkg/Sample Saga")
         );
         let mut c = ctx();
         c.work_title = "";
         assert_eq!(
-            resolve_dest(&s, &c, Path::new("/pkg")),
+            resolve_dest(&s, &c, Path::new("/pkg"), false),
             PathBuf::from("/pkg")
         );
     }
@@ -420,7 +451,7 @@ mod tests {
             let mut c = ctx();
             c.work_title = evil;
             c.author = Some(evil);
-            let out = resolve_dest(&s, &c, Path::new("/pkg"));
+            let out = resolve_dest(&s, &c, Path::new("/pkg"), false);
             assert!(out.starts_with("/books"), "{evil}: {out:?}");
             assert!(
                 !out.components()
@@ -430,7 +461,7 @@ mod tests {
             // exactly /books/<author>/<title>/<title>
             assert_eq!(out.components().count(), 5, "{evil}: {out:?}");
             let plain = settings(vec![], true);
-            let out = resolve_dest(&plain, &c, Path::new("/pkg"));
+            let out = resolve_dest(&plain, &c, Path::new("/pkg"), false);
             assert!(
                 out.starts_with("/pkg") && out.components().count() == 3,
                 "{evil}: {out:?}"

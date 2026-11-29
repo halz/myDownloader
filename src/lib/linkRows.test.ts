@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyExisting, defaultChecked, existingQuery, hostOf, mergeRows, pageUrlsIn, shouldReadPages, suggestPackageName, type Row } from './linkRows';
+import { applyExisting, defaultChecked, existingQuery, duplicateOfName, hostOf, mergeRows, pageUrlsIn, shouldReadPages, suggestPackageName, type Row } from './linkRows';
 import type { CheckedLink, PageInfo } from './types';
 
 const link = (id: string, over: Partial<CheckedLink> = {}): CheckedLink => ({
@@ -13,6 +13,7 @@ const link = (id: string, over: Partial<CheckedLink> = {}): CheckedLink => ({
   sourceUrl: null,
   titleKey: { title: 'Work', volume: id, part: '' },
   existsLocally: false,
+  duplicateOf: null,
   ...over,
 });
 const page = (url: string, over: Partial<PageInfo> = {}): PageInfo => ({ url, title: 'Work 全3巻 [zip]', cleanTitle: 'Work', linkCount: 3, error: null, ...over });
@@ -118,5 +119,37 @@ describe('pageUrlsIn', () => {
   it('is empty for text with only Rapidgator links', () => {
     expect(pageUrlsIn('https://rapidgator.net/file/abc/x.zip.html')).toEqual([]);
     expect(pageUrlsIn('')).toEqual([]);
+  });
+});
+
+describe('duplicates', () => {
+  const dup = link('b', { name: 'Work 1 (other).zip', duplicateOf: 'https://rapidgator.net/file/a' });
+  it('starts unchecked only with skipDuplicates on; offline stays unchecked', () => {
+    expect(defaultChecked(dup, true, true)).toBe(false);
+    expect(defaultChecked(dup, true, false)).toBe(true);
+    expect(defaultChecked(link('c', { status: 'offline', duplicateOf: null }), true, true)).toBe(false);
+  });
+  it('an existing duplicate follows either setting', () => {
+    const both = link('d', { existsLocally: true, duplicateOf: 'x' });
+    expect(defaultChecked(both, false, true)).toBe(false);
+    expect(defaultChecked(both, true, false)).toBe(false);
+    expect(defaultChecked(both, false, false)).toBe(true);
+  });
+  it('mergeRows applies the default; ticking one row never changes another', () => {
+    const kept = link('a');
+    const rows = mergeRows([], [kept, dup], true, true);
+    expect(rows.map((r) => r.checked)).toEqual([true, false]);
+    const swapped = rows.map((r, i) => (i === 0 ? { ...r, checked: false, touched: true } : { ...r, checked: true, touched: true }));
+    expect(swapped.map((r) => r.checked)).toEqual([false, true]);
+  });
+  it('a hand-made choice survives applyExisting', () => {
+    const r: Row[] = [{ link: dup, checked: true, touched: true }];
+    const out = applyExisting(r, [{ index: 0 }], [true], true, true);
+    expect(out[0]!.checked).toBe(true);
+  });
+  it('names the row a link duplicates', () => {
+    const rows = mergeRows([], [link('a', { name: 'Work 1.zip', url: 'https://rapidgator.net/file/a' }), dup], true, true);
+    expect(duplicateOfName(rows, dup)).toBe('Work 1.zip');
+    expect(duplicateOfName(rows, rows[0]!.link)).toBeNull();
   });
 });

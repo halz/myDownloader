@@ -1039,7 +1039,7 @@ impl Engine {
             author: Some(author.as_str()).filter(|a| !a.is_empty()),
             publisher: Some(publisher.as_str()).filter(|a| !a.is_empty()),
         };
-        let dir = resolve_dest(settings, &ctx, Path::new(&pkg.dest_dir));
+        let dir = resolve_dest(settings, &ctx, Path::new(&pkg.dest_dir), pkg.subfolder);
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("Cannot create the folder {}: {e}", dir.display()))?;
         // One counter for the whole set: " (1)" before every part suffix.

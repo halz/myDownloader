@@ -830,6 +830,7 @@ async fn folder_walk_truncation_is_an_error_the_user_sees() {
             vec![],
             vec!["2000".into()],
             true,
+            false,
         )
         .await
         .unwrap_err();
@@ -848,6 +849,7 @@ async fn relative_destination_is_rejected() {
                 bad.into(),
                 None,
                 vec![env.link("2100", "a.bin", None)],
+                false,
                 false,
             )
             .await

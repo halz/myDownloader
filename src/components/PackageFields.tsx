@@ -1,12 +1,15 @@
 import { useId } from 'react';
 import { DirField, Field } from './common';
 import { useT } from '../lib/i18n';
+import { previewPackageDir } from '../lib/packageDest';
 
 export interface PackageForm {
   destDir: string;
   name: string;
   password: string;
   autoStart: boolean;
+  /** Save into `<destDir>/<name>`. */
+  subfolder: boolean;
 }
 
 export function PackageFields({
@@ -57,6 +60,14 @@ export function PackageFields({
           <input type="checkbox" checked={value.autoStart} onChange={(e) => onChange({ ...value, autoStart: e.target.checked })} />
           {t('pkg.startNow')}
         </label>
+        <label className="mt-1 flex items-center gap-2">
+          <input type="checkbox" checked={value.subfolder} onChange={(e) => onChange({ ...value, subfolder: e.target.checked })} />
+          {t('pkg.subfolder')}
+        </label>
+        <div className="mt-1 text-[12px] text-muted" data-testid="pkg-destination">
+          <div className="selectable break-all font-mono">{t('pkg.willSave', { path: previewPackageDir(value.destDir, value.name, value.subfolder) || '—' })}</div>
+          <div>{t('pkg.willSave.rules')}</div>
+        </div>
       </div>
     </div>
   );

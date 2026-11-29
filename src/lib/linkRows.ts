@@ -10,22 +10,36 @@ export interface Row {
 
 export const rowId = (l: CheckedLink): string => l.fileId || l.url;
 
-/** Offline links are never selected; existing ones start unselected when `skipExisting` is on. */
-export function defaultChecked(link: CheckedLink, skipExisting: boolean): boolean {
+/**
+ * Offline links are never selected; existing ones start unselected when
+ * `skipExisting` is on, and duplicates of another link in the result (same
+ * volume, another service's scan) when `skipDuplicates` is on. Which of a
+ * duplicate group is kept is decided by the backend (`duplicateOf`); ticking
+ * or unticking one row never changes another.
+ */
+export function defaultChecked(link: CheckedLink, skipExisting: boolean, skipDuplicates = false): boolean {
   if (link.status === 'offline') return false;
   if (skipExisting && link.existsLocally) return false;
+  if (skipDuplicates && link.duplicateOf) return false;
   return true;
 }
 
+/** The name of the row `link` duplicates (its `duplicateOf` url), or null. */
+export function duplicateOfName(rows: readonly Row[], link: CheckedLink): string | null {
+  if (!link.duplicateOf) return null;
+  const kept = rows.find((r) => r.link.url === link.duplicateOf);
+  return kept ? (kept.link.name ?? kept.link.url) : link.duplicateOf;
+}
+
 /** Merges newly checked links into the rows (deduplicated by file id). */
-export function mergeRows(rows: Row[], links: CheckedLink[], skipExisting: boolean): Row[] {
+export function mergeRows(rows: Row[], links: CheckedLink[], skipExisting: boolean, skipDuplicates = false): Row[] {
   const seen = new Set(rows.map((r) => rowId(r.link)));
   const added: Row[] = [];
   for (const link of links) {
     const id = rowId(link);
     if (seen.has(id)) continue;
     seen.add(id);
-    added.push({ link, checked: defaultChecked(link, skipExisting), touched: false });
+    added.push({ link, checked: defaultChecked(link, skipExisting, skipDuplicates), touched: false });
   }
   return added.length ? [...rows, ...added] : rows;
 }
@@ -48,6 +62,7 @@ export function applyExisting(
   query: { index: number }[],
   flags: boolean[],
   skipExisting: boolean,
+  skipDuplicates = false,
 ): Row[] {
   const next = rows.slice();
   query.forEach((q, i) => {
@@ -55,7 +70,7 @@ export function applyExisting(
     const flag = flags[i];
     if (!r || flag === undefined || r.link.existsLocally === flag) return;
     const link = { ...r.link, existsLocally: flag };
-    next[q.index] = { ...r, link, checked: r.touched ? r.checked : defaultChecked(link, skipExisting) };
+    next[q.index] = { ...r, link, checked: r.touched ? r.checked : defaultChecked(link, skipExisting, skipDuplicates) };
   });
   return next;
 }

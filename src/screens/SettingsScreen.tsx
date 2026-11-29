@@ -88,7 +88,7 @@ export function SettingsScreen() {
     set('extractPasswords', a);
   };
 
-  const check = (k: 'speedLimitEnabled' | 'autoStart' | 'verifyMd5' | 'clipboardMonitor' | 'autoExtract' | 'extractToSubfolder' | 'deleteArchivesAfterExtract' | 'notifyOnComplete' | 'apiLog' | 'skipExisting' | 'packageNameFromPageTitle' | 'groupByWorkTitle', label: string, hint?: string) => (
+  const check = (k: 'speedLimitEnabled' | 'autoStart' | 'verifyMd5' | 'clipboardMonitor' | 'autoExtract' | 'extractToSubfolder' | 'deleteArchivesAfterExtract' | 'notifyOnComplete' | 'apiLog' | 'skipExisting' | 'skipDuplicateVolumes' | 'packageSubfolder' | 'packageNameFromPageTitle' | 'groupByWorkTitle', label: string, hint?: string) => (
     <div className="border-b border-line/60 py-2 last:border-b-0">
       <label className="flex items-start gap-3">
         <input className="mt-[2px]" type="checkbox" checked={draft[k]} onChange={(e) => set(k, e.target.checked)} />
@@ -152,6 +152,8 @@ export function SettingsScreen() {
 
           <Group title={t('settings.group.existing')}>
             {check('skipExisting', t('settings.skipExisting'), t('settings.skipExistingHint'))}
+            {check('skipDuplicateVolumes', t('settings.skipDuplicateVolumes'), t('settings.skipDuplicateVolumesHint'))}
+            {check('packageSubfolder', t('settings.packageSubfolder'), t('settings.packageSubfolderHint'))}
             {check('packageNameFromPageTitle', t('settings.packageNameFromPageTitle'), t('settings.packageNameFromPageTitleHint'))}
             {check('groupByWorkTitle', t('settings.groupByWorkTitle'), t('settings.groupByWorkTitleHint'))}
           </Group>

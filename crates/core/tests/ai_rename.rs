@@ -1636,6 +1636,7 @@ async fn a_lone_later_volume_waits_for_its_first_one_and_is_never_moved_as_a_pla
             None,
             vec![r.env.link("9702", "book.part1.rar", Some(3000))],
             true,
+            false,
         )
         .await
         .unwrap();
@@ -1671,6 +1672,7 @@ async fn parts_that_arrive_in_two_packages_are_one_set() {
                 None,
                 vec![r.env.link(id, n, Some(3000))],
                 true,
+                false,
             )
             .await
             .unwrap();

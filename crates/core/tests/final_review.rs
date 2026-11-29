@@ -236,6 +236,7 @@ async fn destinations_with_dot_dot_are_normalised() {
             None,
             vec![env.link("900", "x.bin", Some(100))],
             true,
+            false,
         )
         .await
         .unwrap();
@@ -262,6 +263,7 @@ async fn destinations_with_dot_dot_are_normalised() {
             vec![f],
             vec![],
             true,
+            false,
         )
         .await
         .unwrap();
@@ -322,6 +324,7 @@ async fn default_is_one_connection_and_the_space_error_explains_the_join() {
             vec![huge("1100")],
             vec![],
             true,
+            false,
         )
         .await
         .unwrap();
@@ -341,6 +344,7 @@ async fn default_is_one_connection_and_the_space_error_explains_the_join() {
             vec![huge("1101")],
             vec![],
             true,
+            false,
         )
         .await
         .unwrap();

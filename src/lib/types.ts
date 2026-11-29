@@ -110,6 +110,16 @@ export interface CheckedLink {
    * or folder with the same title key. The UI leaves such links unchecked.
    */
   existsLocally: boolean;
+  /**
+   * Set when an earlier link in the same result is the same volume of the
+   * same work (typically another service's scan of it): the `url` of the
+   * link that is kept. Null otherwise. Only judged for names with a clear
+   * volume number and a title that is not generic; a leading bracket such as
+   * `[Service]` is ignored for this. The link kept is the first one that is
+   * online, in the order found. With `settings.skipDuplicateVolumes` the UI
+   * leaves such links unchecked.
+   */
+  duplicateOf: string | null;
 }
 
 /**
@@ -219,9 +229,10 @@ export interface RuleCondition {
 /**
  * Rules are tried top to bottom; the first enabled rule whose conditions all
  * match decides the folder. `destDir` is an absolute path and may contain the
- * placeholders {title} {volume} {author} {publisher}; a placeholder with no
- * known value becomes '_'. With no matching rule the package's own
- * destination is used.
+ * placeholders {title} {volume} {author} {publisher} {package}; a
+ * placeholder with no known value becomes '_'. A rule's destination is used
+ * as written (no package-name folder is added to it). With no matching rule
+ * the package's own destination is used.
  */
 export interface FolderRule {
   id: string;
@@ -339,6 +350,19 @@ export interface Settings {
   language: Language;
   /** Leave links unchecked / do not queue them when `existsLocally` is true. */
   skipExisting: boolean;
+  /**
+   * Treat the same volume of the same work as one book even when the names
+   * carry different leading brackets (another service's scan): such a link
+   * counts as existing when the volume is already there, and of several in
+   * one check or one watch run only the first is taken (`duplicateOf`).
+   */
+  skipDuplicateVolumes: boolean;
+  /**
+   * Save a package's files in a folder named after the package, below the
+   * chosen destination: `<destDir>/<package name>/...`. The default for the
+   * add dialogs and what watches use.
+   */
+  packageSubfolder: boolean;
   /** Name a package after the page its links came from (the clean title). */
   packageNameFromPageTitle: boolean;
   /** Put each work into its own sub-folder named after the work title. */
@@ -387,6 +411,8 @@ export interface Commands {
       password: string | null;
       links: NewLink[];
       autoStart: boolean;
+      /** See `Settings.packageSubfolder`. */
+      packageSubfolder: boolean;
     };
     result: number;
   };
@@ -440,6 +466,8 @@ export interface Commands {
       files: RemoteFile[];
       folderIds: string[];
       autoStart: boolean;
+      /** See `Settings.packageSubfolder`. */
+      packageSubfolder: boolean;
     };
     result: number;
   };
@@ -486,11 +514,59 @@ export interface Commands {
    */
   ai_resolve_item: { args: { id: number; info: BookInfo }; result: null };
 
+  /**
+   * Works out what `rename_items` would do, changing nothing. One row per id,
+   * in the order given.
+   */
+  preview_rename: { args: { ids: number[]; options: RenameOptions }; result: RenameRow[] };
+  /**
+   * Replaces text in the names of the given items. Finished files are renamed
+   * on disk, items not started yet get the new name for when they are saved;
+   * rows whose status is not 'ok' are left untouched. Nothing is ever
+   * overwritten. Returns what happened, one row per id.
+   */
+  rename_items: { args: { ids: number[]; options: RenameOptions }; result: RenameRow[] };
+
   get_settings: { args: Record<string, never>; result: Settings };
   /** Saves and applies immediately (speed limit, concurrency, clipboard...). */
   set_settings: { args: { settings: Settings }; result: Settings };
   /** Opens the directory that holds the API log. */
   open_log_dir: { args: Record<string, never>; result: null };
+}
+
+// ---------------------------------------------------------- batch rename
+
+export interface RenameOptions {
+  /** Text to look for; a regular expression (Rust `regex` syntax) when `regex` is on. */
+  find: string;
+  /** Replacement. With `regex`, `$1`-style groups are expanded. */
+  replace: string;
+  regex: boolean;
+  caseSensitive: boolean;
+}
+
+/**
+ * 'ok': will be / was renamed. 'unchanged': the name does not change.
+ * 'conflict': the new name is taken by a file on disk or by another row.
+ * 'invalid': the new name is empty or not usable as a file name, or the
+ * pattern is not valid. 'busy': the item is downloading, being verified or in
+ * the AI step and cannot be renamed now. 'failed': the rename was tried and
+ * the file system refused (only from `rename_items`).
+ */
+export type RenameStatus = 'ok' | 'unchanged' | 'conflict' | 'invalid' | 'busy' | 'failed';
+
+export interface RenameRow {
+  id: number;
+  oldName: string;
+  /**
+   * The name after replacing. Only the base name is searched and replaced;
+   * the extension and a split-archive suffix (`.zip`, `.part1.rar`,
+   * `.7z.001`) are kept as they are.
+   */
+  newName: string;
+  status: RenameStatus;
+  /** Why, for every status except 'ok' and 'unchanged'. */
+  error: string | null;
 }
 
 // ----------------------------------------------------------------- events
@@ -549,7 +625,10 @@ export interface Events {
   'api:status': ApiStatus;
   /** A watch was added, changed, removed or checked: call `list_watches` again. */
   'watches:changed': null;
-  /** A watch queued new downloads. */
-  'watches:added': { watchId: number; title: string; count: number };
+  /**
+   * A watch queued new downloads. `skipped` is how many links of the same
+   * check were held back (already existing, or a duplicate volume).
+   */
+  'watches:added': { watchId: number; title: string; count: number; skipped: number };
   'auth:required': AuthRequiredEvent;
 }

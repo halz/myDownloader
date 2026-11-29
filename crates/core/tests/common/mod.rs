@@ -530,7 +530,7 @@ impl Env {
     }
     pub async fn add(&self, links: Vec<NewLink>, auto: bool) -> i64 {
         self.core
-            .add_package("pkg".into(), self.dest_str(), None, links, auto)
+            .add_package("pkg".into(), self.dest_str(), None, links, auto, false)
             .await
             .unwrap()
     }

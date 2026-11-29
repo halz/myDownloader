@@ -94,6 +94,7 @@ async fn add_pkg(env: &Env, files: &[(&str, &str)]) -> i64 {
             Some("pkgpw".into()),
             links,
             true,
+            false,
         )
         .await
         .unwrap()
@@ -158,6 +159,7 @@ async fn extraction_waits_for_the_last_item() {
                 env.link("3010", "x.zip", None),
                 env.link("3011", "y.bin", None),
             ],
+            false,
             false,
         )
         .await

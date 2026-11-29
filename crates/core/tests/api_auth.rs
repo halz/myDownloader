@@ -376,6 +376,7 @@ async fn browse_and_add_remote() {
             l.files.clone(),
             vec!["20".into()],
             true,
+            false,
         )
         .await
         .unwrap();

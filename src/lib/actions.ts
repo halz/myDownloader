@@ -3,6 +3,7 @@ import { notify } from './platform';
 import { useApp } from './store';
 import { useUi } from './ui';
 import { translate } from './i18n';
+import { watchAddedMessage } from './watchFormat';
 
 const toastError = (e: unknown) => useUi.getState().toast('error', errorMessage(e));
 
@@ -123,7 +124,7 @@ export async function initApp(): Promise<() => void> {
     }),
     await listen('watches:changed', () => void refreshWatches()),
     await listen('watches:added', (ev) => {
-      useUi.getState().toast('info', tr('watch.added.toast', { title: ev.title, n: ev.count }));
+      useUi.getState().toast('info', watchAddedMessage(ev, (k, p) => tr(k, p)));
       void refreshPackages();
     }),
     await listen('api:status', (st) => useApp.getState().setApiStatus(st)),

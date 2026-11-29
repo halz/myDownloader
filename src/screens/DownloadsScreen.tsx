@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
 import { AiBadge, ConfirmDialog, Icon, ProgressBar, StateBadge } from '../components/common';
 import { BookInfoDialog } from '../components/BookInfoDialog';
+import { RenameDialog } from '../components/RenameDialog';
 import { ContextMenu, type MenuItem } from '../components/ContextMenu';
 import { invoke } from '../lib/ipc';
 import { refreshPackages, run } from '../lib/actions';
@@ -267,6 +268,7 @@ export function DownloadsScreen() {
   const end = Math.min(rows.length, Math.ceil((scrollTop + vh) / ROW_H) + OVERSCAN);
 
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const [renameIds, setRenameIds] = useState<number[] | null>(null);
   const [resolveItem, setResolveItem] = useState<DownloadItem | null>(null);
   const [confirm, setConfirm] = useState<{ packageIds: number[]; itemIds: number[] } | null>(null);
 
@@ -312,6 +314,10 @@ export function DownloadsScreen() {
   const doAiResolve = () => {
     const it = itemsOf(getResolved().allItemIds).find(isAiResolvable);
     if (it) setResolveItem(it);
+  };
+  const doRename = () => {
+    const ids = getResolved().allItemIds;
+    if (ids.length) setRenameIds(ids);
   };
   const doExtract = () => {
     const { packageIds } = getResolved();
@@ -375,6 +381,7 @@ export function DownloadsScreen() {
         ] as MenuItem[])
       : []),
     ...(resolved.packageIds.length ? ([{ label: t('menu.extract'), icon: 'archive', onClick: doExtract, disabled: !canExtract }] as MenuItem[]) : []),
+    { label: t('menu.rename'), icon: 'edit', onClick: doRename, disabled: selItems.length === 0 },
     { separator: true },
     { label: t('menu.openFolder'), icon: 'folder', onClick: doOpen },
     { label: t('menu.copyLinks'), icon: 'copy', onClick: doCopy },
@@ -514,6 +521,19 @@ export function DownloadsScreen() {
             setResolveItem(null);
             toast('success', t('ai.resolve.done'));
             void refreshPackages();
+          }}
+        />
+      )}
+      {renameIds && (
+        <RenameDialog
+          ids={renameIds}
+          onClose={() => setRenameIds(null)}
+          onDone={(n, close) => {
+            void refreshPackages();
+            if (close) {
+              setRenameIds(null);
+              toast('success', t('rename.done.toast', { n }));
+            }
           }}
         />
       )}

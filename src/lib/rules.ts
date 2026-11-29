@@ -6,7 +6,7 @@ export const RULE_OPS: RuleOp[] = ['contains', 'equals', 'startsWith', 'endsWith
 export const AI_FIELDS: readonly RuleField[] = ['author', 'publisher'];
 export const isAiField = (f: RuleField): boolean => AI_FIELDS.includes(f);
 
-export const DEST_PLACEHOLDERS = ['title', 'volume', 'author', 'publisher'] as const;
+export const DEST_PLACEHOLDERS = ['title', 'volume', 'author', 'publisher', 'package'] as const;
 export const NAME_PLACEHOLDERS = ['title', 'volume', 'volume2', 'author', 'publisher'] as const;
 
 export type RuleErrorCode = 'nameEmpty' | 'noConditions' | 'valueEmpty' | 'destEmpty' | 'relative' | 'placeholder';

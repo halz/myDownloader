@@ -173,11 +173,19 @@ pub async fn add_package(
     password: Option<String>,
     links: Vec<NewLink>,
     auto_start: bool,
+    package_subfolder: bool,
 ) -> R<i64> {
     let core = core.inner().clone();
     guarded(async move {
-        core.add_package(name, dest_dir, password, links, auto_start)
-            .await
+        core.add_package(
+            name,
+            dest_dir,
+            password,
+            links,
+            auto_start,
+            package_subfolder,
+        )
+        .await
     })
     .await
 }
@@ -313,11 +321,20 @@ pub async fn add_remote(
     files: Vec<RemoteFile>,
     folder_ids: Vec<String>,
     auto_start: bool,
+    package_subfolder: bool,
 ) -> R<i64> {
     let core = core.inner().clone();
     guarded(async move {
-        core.add_remote(name, dest_dir, password, files, folder_ids, auto_start)
-            .await
+        core.add_remote(
+            name,
+            dest_dir,
+            password,
+            files,
+            folder_ids,
+            auto_start,
+            package_subfolder,
+        )
+        .await
     })
     .await
 }

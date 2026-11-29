@@ -5,9 +5,10 @@ import { refreshWatches } from '../lib/actions';
 import { useT } from '../lib/i18n';
 import { useApp } from '../lib/store';
 import { useUi } from '../lib/ui';
+import type { WatchPage } from '../lib/types';
 import { INTERVAL_PRESETS, MIN_INTERVAL, isHttpUrl, parseInterval } from '../lib/watch';
 import { isAbsolutePath } from '../lib/rules';
-import { formatInterval } from '../lib/watchFormat';
+import { formatInterval, watchCreatedMessage } from '../lib/watchFormat';
 
 /** Add (with optional prefill) or edit a page watch. */
 export function WatchDialog() {
@@ -21,7 +22,7 @@ export function WatchDialog() {
   const [url, setUrl] = useState(existing?.url ?? prefill?.url ?? '');
   const [destDir, setDestDir] = useState(existing?.destDir ?? prefill?.destDir ?? settings?.defaultDestDir ?? '');
   const [interval, setIntervalRaw] = useState(String(existing?.intervalMinutes ?? 60));
-  const [downloadExisting, setDownloadExisting] = useState(false);
+  const [downloadExisting, setDownloadExisting] = useState(true);
   const [enabled, setEnabled] = useState(existing?.enabled ?? true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -38,9 +39,10 @@ export function WatchDialog() {
     setBusy(true);
     setError(null);
     try {
+      let created: WatchPage | null = null;
       if (editId != null) await invoke('update_watch', { id: editId, destDir: destDir.trim(), intervalMinutes: intervalN, enabled });
-      else await invoke('add_watch', { url: url.trim(), destDir: destDir.trim(), intervalMinutes: intervalN, downloadExisting });
-      toast('success', t(editId != null ? 'watch.saved' : 'watch.created'));
+      else created = await invoke('add_watch', { url: url.trim(), destDir: destDir.trim(), intervalMinutes: intervalN, downloadExisting });
+      toast('success', created ? watchCreatedMessage(created, t) : t('watch.saved'));
       void refreshWatches();
       close();
     } catch (e) {

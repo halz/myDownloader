@@ -5,7 +5,7 @@ import { invoke } from '../lib/ipc';
 import { refreshSettings } from '../lib/actions';
 import { formatBytes } from '../lib/format';
 import { useT } from '../lib/i18n';
-import { applyExisting, existingQuery, hostOf, mergeRows, pageUrlsIn, rowId, shouldReadPages, suggestPackageName, type CheckSource, type Row } from '../lib/linkRows';
+import { applyExisting, duplicateOfName, existingQuery, hostOf, mergeRows, pageUrlsIn, rowId, shouldReadPages, suggestPackageName, type CheckSource, type Row } from '../lib/linkRows';
 import { useApp } from '../lib/store';
 import { useUi } from '../lib/ui';
 import type { NewLink, PageInfo } from '../lib/types';
@@ -21,6 +21,7 @@ export function AddLinksDialog() {
   const toast = useUi((s) => s.toast);
   const openWatchDialog = useUi((s) => s.openWatchDialog);
   const skipExisting = settings?.skipExisting ?? false;
+  const skipDuplicates = settings?.skipDuplicateVolumes ?? false;
 
   const [text, setText] = useState('');
   const [rows, setRows] = useState<Row[]>([]);
@@ -37,6 +38,7 @@ export function AddLinksDialog() {
     name: '',
     password: '',
     autoStart: settings?.autoStart ?? true,
+    subfolder: settings?.packageSubfolder ?? true,
   });
   const formRef = useRef(form);
   formRef.current = form;
@@ -48,7 +50,7 @@ export function AddLinksDialog() {
     // settings may arrive after the dialog opened
     if (settings && !formInit.current) {
       formInit.current = true;
-      setForm((f) => ({ ...f, destDir: f.destDir || settings.defaultDestDir, autoStart: settings.autoStart }));
+      setForm((f) => ({ ...f, destDir: f.destDir || settings.defaultDestDir, autoStart: settings.autoStart, subfolder: settings.packageSubfolder }));
     }
   }, [settings]);
 
@@ -68,7 +70,7 @@ export function AddLinksDialog() {
         setUnread((u) => u.filter((x) => !res.pages.some((p) => p.url === x)));
       }
       setPages((ps) => [...ps.filter((p) => !res.pages.some((n) => n.url === p.url)), ...res.pages]);
-      setRows((r) => mergeRows(r, res.links, skipExisting));
+      setRows((r) => mergeRows(r, res.links, skipExisting, skipDuplicates));
     } catch (e) {
       setError(String(e));
     } finally {
@@ -102,13 +104,13 @@ export function AddLinksDialog() {
       invoke('find_existing', { destDir, keys: query.map((q) => q.key) })
         .then((flags) => {
           if (seq !== existingSeq.current) return;
-          setRows((rs) => applyExisting(rs, query, flags, skipExisting));
+          setRows((rs) => applyExisting(rs, query, flags, skipExisting, skipDuplicates));
         })
         .catch((e) => seq === existingSeq.current && setError(String(e)))
         .finally(() => seq === existingSeq.current && setRefreshing(false));
     }, 300);
     return () => clearTimeout(timer);
-  }, [destDir, skipExisting]);
+  }, [destDir, skipExisting, skipDuplicates]);
 
   const checkedRows = rows.filter((r) => r.checked);
   const packageNameFromPageTitle = settings?.packageNameFromPageTitle ?? false;
@@ -128,8 +130,10 @@ export function AddLinksDialog() {
     let size = 0;
     let selected = 0;
     let existing = 0;
+    let duplicates = 0;
     for (const r of rows) {
       if (r.link.existsLocally) existing++;
+      if (r.link.duplicateOf) duplicates++;
       if (r.link.status === 'offline') offline++;
       else online++;
       if (r.checked) {
@@ -137,7 +141,7 @@ export function AddLinksDialog() {
         size += r.link.size ?? 0;
       }
     }
-    return { online, offline, size, selected, existing };
+    return { online, offline, size, selected, existing, duplicates };
   }, [rows]);
 
   const selectable = rows.filter((r) => r.link.status !== 'offline');
@@ -166,6 +170,7 @@ export function AddLinksDialog() {
         password: form.password.trim() || null,
         links,
         autoStart: form.autoStart,
+        packageSubfolder: form.subfolder,
       });
       toast('success', t('add.added', { n: links.length }));
       void refreshSettings();
@@ -355,6 +360,12 @@ export function AddLinksDialog() {
                     ) : (
                       <span className="badge bg-warn-bg text-warn">{t('link.unknown')}</span>
                     )}
+                    {r.link.duplicateOf && (
+                      <span className="badge bg-warn-bg text-warn" title={t('add.duplicate.tip', { name: duplicateOfName(rows, r.link) ?? '' })} data-testid="dup-badge">
+                        <Icon name="copy" size={11} />
+                        {t('add.duplicate')}
+                      </span>
+                    )}
                     {r.link.existsLocally && (
                       <span className="badge bg-warn-bg text-warn" title={t('add.existing.tip')}>
                         <Icon name="folder" size={11} />
@@ -370,6 +381,7 @@ export function AddLinksDialog() {
             <span>{t('add.online', { n: stats.online })}</span>
             <span className={stats.offline ? 'text-err' : ''}>{t('add.offline', { n: stats.offline })}</span>
             {stats.existing > 0 && <span>{t('add.existing.count', { n: stats.existing })}</span>}
+            {stats.duplicates > 0 && <span data-testid="dup-count">{t('add.duplicate.count', { n: stats.duplicates })}</span>}
             {refreshing && (
               <span className="flex items-center gap-1 text-accent" role="status">
                 <Spinner size={11} />
@@ -377,6 +389,7 @@ export function AddLinksDialog() {
               </span>
             )}
             {skipExisting && stats.existing > 0 && <span className="ml-auto">{t('add.existing.skipped')}</span>}
+            {skipDuplicates && stats.duplicates > 0 && <span className={skipExisting && stats.existing > 0 ? '' : 'ml-auto'}>{t('add.duplicate.skipped')}</span>}
           </div>
         </div>
       )}

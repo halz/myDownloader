@@ -1008,6 +1008,7 @@ impl Engine {
                 &self.settings(),
                 &pkg.name,
                 Path::new(&pkg.dest_dir),
+                pkg.subfolder,
                 &item.name,
                 &item.relative_dir,
                 item.source_url.as_deref(),
@@ -2047,6 +2048,7 @@ mod tests {
                 "/x",
                 None,
                 0,
+                false,
                 &[NewItem {
                     file_id: "1".into(),
                     url: "u".into(),

@@ -22,6 +22,8 @@ pub struct PackageRow {
     pub extract_state: ExtractState,
     pub extract_progress: f64,
     pub extract_error: Option<String>,
+    /// Files go in a folder named after the package (`dest_dir/name`).
+    pub subfolder: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -168,11 +170,12 @@ fn pkg_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PackageRow> {
         extract_state: ExtractState::parse(&r.get::<_, String>(5)?),
         extract_progress: r.get(6)?,
         extract_error: r.get(7)?,
+        subfolder: r.get::<_, i64>(8)? != 0,
     })
 }
 
 const PKG_COLS: &str =
-    "id, name, dest_dir, created_at, password, extract_state, extract_progress, extract_error";
+    "id, name, dest_dir, created_at, password, extract_state, extract_progress, extract_error, subfolder";
 
 impl Db {
     pub fn open(path: &Path) -> Result<Db> {
@@ -259,6 +262,17 @@ impl Db {
                 [],
             )?;
         }
+        // Packages made before the package folder existed keep their
+        // destinations: 0.
+        let has_sub: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('packages') WHERE name='subfolder'")?
+            .exists([])?;
+        if !has_sub {
+            conn.execute(
+                "ALTER TABLE packages ADD COLUMN subfolder INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         for (col, def) in [
             ("dest_dir", "TEXT NOT NULL DEFAULT ''"),
             ("ai_state", "TEXT NOT NULL DEFAULT 'none'"),
@@ -328,14 +342,15 @@ impl Db {
         dest_dir: &str,
         password: Option<&str>,
         created_at: i64,
+        subfolder: bool,
         items: &[NewItem],
         state: ItemState,
     ) -> Result<i64> {
         self.with(|c| {
             let tx = c.transaction()?;
             tx.execute(
-                "INSERT INTO packages(name,dest_dir,created_at,password) VALUES(?1,?2,?3,?4)",
-                params![name, dest_dir, created_at, password],
+                "INSERT INTO packages(name,dest_dir,created_at,password,subfolder) VALUES(?1,?2,?3,?4,?5)",
+                params![name, dest_dir, created_at, password, subfolder as i64],
             )?;
             let pid = tx.last_insert_rowid();
             {

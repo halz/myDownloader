@@ -26,11 +26,13 @@ pub struct Plan {
     pub ai_state: AiState,
 }
 
-/// The staging folder is used as is; rules and grouping decide otherwise.
+/// The staging folder is used as is; rules, the package folder and grouping
+/// decide otherwise.
 pub fn plan_item(
     settings: &Settings,
     package_name: &str,
     package_dest: &Path,
+    package_subfolder: bool,
     name: &str,
     relative_dir: &str,
     source_url: Option<&str>,
@@ -59,7 +61,7 @@ pub fn plan_item(
         author: None,
         publisher: None,
     };
-    let dest: PathBuf = resolve_dest(settings, &ctx, package_dest);
+    let dest: PathBuf = resolve_dest(settings, &ctx, package_dest, package_subfolder);
     Plan {
         dest_dir: if dest == package_dest {
             String::new()
@@ -100,6 +102,7 @@ mod tests {
             &s,
             "pkg",
             Path::new("/dl"),
+            false,
             "Sample Saga 第3巻.zip",
             "",
             None,
@@ -111,6 +114,7 @@ mod tests {
             &s,
             "pkg",
             Path::new("/dl"),
+            false,
             "Sample Saga 第3巻.zip",
             "rel",
             None,
@@ -118,11 +122,11 @@ mod tests {
         assert_eq!(p.dest_dir, "/dl/Sample Saga");
         assert_eq!(p.relative_dir, "rel");
         s.ai.enabled = true;
-        let p = plan_item(&s, "pkg", Path::new("/dl"), "x.zip", "rel", None);
+        let p = plan_item(&s, "pkg", Path::new("/dl"), false, "x.zip", "rel", None);
         assert_eq!(p.ai_state, AiState::Pending);
         assert_eq!(p.dest_dir, "/dl/_AI未処理");
         assert_eq!(p.relative_dir, "");
-        let p = plan_item(&s, "pkg", Path::new("/dl"), "x.pdf", "", None);
+        let p = plan_item(&s, "pkg", Path::new("/dl"), false, "x.pdf", "", None);
         assert_eq!(p.ai_state, AiState::None);
         s.folder_rules.push(FolderRule {
             id: "1".into(),
@@ -136,7 +140,7 @@ mod tests {
             dest_dir: "/docs".into(),
         });
         s.group_by_work_title = false;
-        let p = plan_item(&s, "pkg", Path::new("/dl"), "x.pdf", "", None);
+        let p = plan_item(&s, "pkg", Path::new("/dl"), false, "x.pdf", "", None);
         assert_eq!(p.dest_dir, "/docs");
     }
 }
