@@ -1,7 +1,6 @@
 //! "Do I already have this?": a name-only check of a destination tree.
 
 use crate::titlekey::{key_id, title_key};
-use crate::types::TitleKey;
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -37,15 +36,15 @@ pub fn collect_keys(dir: &Path) -> HashSet<(String, String)> {
     keys
 }
 
-/// For each key: does `dir` (or below) hold a file or folder with that key?
-pub fn find_existing(dir: &Path, keys: &[TitleKey]) -> Vec<bool> {
-    let have = collect_keys(dir);
-    keys.iter().map(|k| have.contains(&key_id(k))).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::TitleKey;
+
+    fn find_existing(dir: &Path, keys: &[TitleKey]) -> Vec<bool> {
+        let have = collect_keys(dir);
+        keys.iter().map(|k| have.contains(&key_id(k))).collect()
+    }
 
     fn key(t: &str, v: &str) -> TitleKey {
         TitleKey {
@@ -82,7 +81,10 @@ mod tests {
         }
         std::fs::create_dir_all(&p).unwrap();
         std::fs::write(p.join("Deep Book 1.zip"), b"x").unwrap();
-        assert_eq!(find_existing(d.path(), &[key("Deep Book", "1")]), vec![false]);
+        assert_eq!(
+            find_existing(d.path(), &[key("Deep Book", "1")]),
+            vec![false]
+        );
         assert_eq!(
             find_existing(&d.path().join("nope"), &[key("a", "1")]),
             vec![false]

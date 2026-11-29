@@ -10,10 +10,6 @@ use regex::Regex;
 use std::sync::OnceLock;
 use unicode_normalization::UnicodeNormalization;
 
-const ARCHIVE_EXTS: [&str; 14] = [
-    "zip", "cbz", "rar", "cbr", "7z", "cb7", "pdf", "epub", "tar", "gz", "tgz", "bz2", "xz", "lzh",
-];
-
 const TAGS: [&str; 10] = [
     "raw", "zip", "rar", "7z", "cbz", "cbr", "pdf", "epub", "dl", "scan",
 ];
@@ -144,7 +140,10 @@ fn strip_brackets(s: &str) -> (String, Vec<String>) {
 
 fn strip_tags(s: &str) -> String {
     // 'DL版' and friends first (CJK next to the ASCII letters).
-    let s = s.replace("DL版", " ").replace("dl版", " ").replace("Dl版", " ");
+    let s = s
+        .replace("DL版", " ")
+        .replace("dl版", " ")
+        .replace("Dl版", " ");
     let mut out = String::new();
     let mut run = String::new();
     let flush = |run: &mut String, out: &mut String| {
@@ -282,6 +281,32 @@ fn parse(name: &str) -> Parsed {
     }
 }
 
+/// A volume as printed (`第３巻`, `vol.03`, `1-10`) in the normal form
+/// (`3`, `3`, `1-10`); text without a number is returned trimmed.
+pub fn normalize_volume(s: &str) -> String {
+    let n: String = s.nfkc().collect();
+    static R: OnceLock<Regex> = OnceLock::new();
+    let r = R.get_or_init(|| {
+        Regex::new(&format!(r"(\d+)(?:\s*{RANGE_SEP}\s*(\d+))?")).expect("valid regex")
+    });
+    match r.captures(&n) {
+        Some(c) => vol_string(&c[1], c.get(2).map(|x| x.as_str())),
+        None => n.trim().to_string(),
+    }
+}
+
+/// `3` -> `03`, `1-10` -> `01-10`; anything else unchanged.
+pub fn pad_volume(v: &str) -> String {
+    let pad = |p: &str| {
+        if p.len() == 1 && p.bytes().all(|b| b.is_ascii_digit()) {
+            format!("0{p}")
+        } else {
+            p.to_string()
+        }
+    };
+    v.split('-').map(pad).collect::<Vec<_>>().join("-")
+}
+
 /// Folds a title for comparison: NFKC, lower case, only letters and digits.
 pub fn fold(s: &str) -> String {
     s.nfkc()
@@ -342,17 +367,35 @@ mod tests {
 
     #[test]
     fn parses_volume_forms() {
-        assert_eq!(k("Sample Saga 第3巻.zip"), ("Sample Saga".into(), "3".into()));
+        assert_eq!(
+            k("Sample Saga 第3巻.zip"),
+            ("Sample Saga".into(), "3".into())
+        );
         assert_eq!(k("Sample Saga 3巻.rar"), ("Sample Saga".into(), "3".into()));
         assert_eq!(k("Sample Saga v03.cbz"), ("Sample Saga".into(), "3".into()));
-        assert_eq!(k("Sample Saga Vol.12.zip"), ("Sample Saga".into(), "12".into()));
+        assert_eq!(
+            k("Sample Saga Vol.12.zip"),
+            ("Sample Saga".into(), "12".into())
+        );
         assert_eq!(k("Sample Saga vol 7"), ("Sample Saga".into(), "7".into()));
         assert_eq!(k("Sample Saga #5.zip"), ("Sample Saga".into(), "5".into()));
-        assert_eq!(k("Sample Saga 第01-10巻.zip"), ("Sample Saga".into(), "1-10".into()));
-        assert_eq!(k("Sample Saga 1〜10巻"), ("Sample Saga".into(), "1-10".into()));
+        assert_eq!(
+            k("Sample Saga 第01-10巻.zip"),
+            ("Sample Saga".into(), "1-10".into())
+        );
+        assert_eq!(
+            k("Sample Saga 1〜10巻"),
+            ("Sample Saga".into(), "1-10".into())
+        );
         assert_eq!(k("Sample Saga 08.zip"), ("Sample Saga".into(), "8".into()));
-        assert_eq!(k("Sample Saga 第３巻.zip"), ("Sample Saga".into(), "3".into()));
-        assert_eq!(k("サンプル物語 第１０巻"), ("サンプル物語".into(), "10".into()));
+        assert_eq!(
+            k("Sample Saga 第３巻.zip"),
+            ("Sample Saga".into(), "3".into())
+        );
+        assert_eq!(
+            k("サンプル物語 第１０巻"),
+            ("サンプル物語".into(), "10".into())
+        );
         assert_eq!(k("サンプル物語3"), ("サンプル物語".into(), "3".into()));
         assert_eq!(k("Sample Saga"), ("Sample Saga".into(), "".into()));
     }
@@ -371,10 +414,22 @@ mod tests {
             k("［Author］Sample Saga　第2巻［rar］.rar"),
             ("Sample Saga".into(), "2".into())
         );
-        assert_eq!(k("Sample Saga 4 DL版.zip"), ("Sample Saga".into(), "4".into()));
-        assert_eq!(k("Sample Saga Raw 5.rar"), ("Sample Saga".into(), "5".into()));
-        assert_eq!(k("Sample Saga 第6巻.part01.rar"), ("Sample Saga".into(), "6".into()));
-        assert_eq!(k("Sample Saga 第6巻.7z.001"), ("Sample Saga".into(), "6".into()));
+        assert_eq!(
+            k("Sample Saga 4 DL版.zip"),
+            ("Sample Saga".into(), "4".into())
+        );
+        assert_eq!(
+            k("Sample Saga Raw 5.rar"),
+            ("Sample Saga".into(), "5".into())
+        );
+        assert_eq!(
+            k("Sample Saga 第6巻.part01.rar"),
+            ("Sample Saga".into(), "6".into())
+        );
+        assert_eq!(
+            k("Sample Saga 第6巻.7z.001"),
+            ("Sample Saga".into(), "6".into())
+        );
         assert_eq!(k("Sample Saga [v03]"), ("Sample Saga".into(), "3".into()));
     }
 
@@ -400,15 +455,19 @@ mod tests {
 
     #[test]
     fn no_key_for_only_numbers_or_tags() {
-        assert!(title_key("123.zip").is_none());
-        assert!(title_key("(Raw) 3.zip").is_none());
+        assert_eq!(k("1984.zip"), ("1984".into(), "".into()));
+        assert!(title_key("[Raw].zip").is_none());
+        assert!(title_key("(DL版).rar").is_none());
         assert!(title_key("").is_none());
         assert!(title_key("   ").is_none());
     }
 
     #[test]
     fn clean_title_of_pages() {
-        assert_eq!(clean_title("Sample Saga 第1-10巻 [Raw] [zip]"), "Sample Saga");
+        assert_eq!(
+            clean_title("Sample Saga 第1-10巻 [Raw] [zip]"),
+            "Sample Saga"
+        );
         assert_eq!(clean_title("【DL版】Sample Saga"), "Sample Saga");
         assert_eq!(clean_title(""), "");
     }

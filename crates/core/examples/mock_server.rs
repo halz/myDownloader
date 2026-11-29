@@ -3,7 +3,14 @@
 //!
 //!   cargo run -p mydownloader-core --example mock_server -- <manifest-dir> [chunk-delay-ms]
 //!
-//! Prints `MOCK_API=<base url>` on stdout, then serves until killed. Login is
+//! Control endpoints (GET/POST on the same servers): `/ctl/addfile/<id>/<name>`
+//! (body = file bytes, on the API server), `/ctl/pageset/<name>?enc=&etag=`
+//! (body = HTML, on the pages server; the page is then at `/p/<name>`),
+//! `/ctl/ai/book` (body = book JSON), `/ctl/ai/log`, `/ctl/ai/count`.
+//!
+//! Prints `MOCK_API=<base url>`, `MOCK_PAGES=<base url>` (a link-list web page
+//! server) and `MOCK_AI=<base url>` (mock Anthropic and OpenAI-compatible
+//! endpoints) on stdout, then serves until killed. Login is
 //! `test@example.com` / `secret`. A `manifest.json` with the id, name, size
 //! and md5 of every served file is written to `<manifest-dir>`.
 
@@ -80,7 +87,11 @@ async fn main() {
         serde_json::to_vec_pretty(&manifest).unwrap(),
     )
     .unwrap();
+    let pages = common::web::start_pages().await;
+    let ai = common::web::start_ai().await;
     println!("MOCK_API={}", mock.api);
+    println!("MOCK_PAGES={}", pages.root);
+    println!("MOCK_AI={}", ai.root);
     use std::io::Write;
     std::io::stdout().flush().unwrap();
     std::future::pending::<()>().await;

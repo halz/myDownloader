@@ -10,7 +10,7 @@ import { useApp } from '../lib/store';
 import { useUi } from '../lib/ui';
 import type { NewLink, PageInfo } from '../lib/types';
 
-const COLS = 'grid-cols-[28px_minmax(0,1fr)_minmax(0,118px)_72px_minmax(0,128px)]';
+const COLS = 'grid-cols-[28px_minmax(0,1fr)_minmax(0,112px)_72px_minmax(0,142px)]';
 
 export function AddLinksDialog() {
   const t = useT();
@@ -308,7 +308,7 @@ export function AddLinksDialog() {
                     {src ? (srcPage?.cleanTitle || hostOf(src)) : t('add.source.direct')}
                   </span>
                   <span className="tnum text-right text-muted">{formatBytes(r.link.size)}</span>
-                  <span className="flex flex-wrap gap-1">
+                  <span className="flex flex-nowrap gap-1">
                     {off ? (
                       <span className="badge bg-err-bg text-err">
                         <Icon name="x" size={11} />

@@ -2,8 +2,9 @@
 //! here; only the optional archive password of a package is.
 
 use crate::error::Result;
-use crate::types::{ExtractState, ItemState};
+use crate::types::{AiState, ExtractState, ItemState};
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -31,6 +32,10 @@ pub struct NewItem {
     pub relative_dir: String,
     pub size: u64,
     pub hash: String,
+    pub source_url: Option<String>,
+    /// Folder the file goes to when it is not the package's; '' = the package's.
+    pub dest_dir: String,
+    pub ai_state: AiState,
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +55,27 @@ pub struct ItemRow {
     pub final_path: Option<String>,
     pub single_conn: bool,
     pub verified: bool,
+    pub dest_dir: String,
+    pub ai_state: AiState,
+    pub ai_error: Option<String>,
+    pub source_url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WatchRow {
+    pub id: i64,
+    pub url: String,
+    pub title: String,
+    pub interval_minutes: u32,
+    pub dest_dir: String,
+    pub enabled: bool,
+    pub last_checked_at: Option<i64>,
+    pub last_added_at: Option<i64>,
+    pub last_error: Option<String>,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub next_check_at: i64,
+    pub added_links: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,7 +87,7 @@ pub struct SegRow {
     pub pos: u64,
 }
 
-const ITEM_COLS: &str = "id, package_id, file_id, url, name, relative_dir, size, downloaded, state, error, hash, info_done, final_path, single_conn, verified";
+const ITEM_COLS: &str = "id, package_id, file_id, url, name, relative_dir, size, downloaded, state, error, hash, info_done, final_path, single_conn, verified, dest_dir, ai_state, ai_error, source_url";
 
 fn item_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ItemRow> {
     Ok(ItemRow {
@@ -80,6 +106,30 @@ fn item_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ItemRow> {
         final_path: r.get(12)?,
         single_conn: r.get::<_, i64>(13)? != 0,
         verified: r.get::<_, i64>(14)? != 0,
+        dest_dir: r.get(15)?,
+        ai_state: AiState::parse(&r.get::<_, String>(16)?),
+        ai_error: r.get(17)?,
+        source_url: r.get(18)?,
+    })
+}
+
+const WATCH_COLS: &str = "id, url, title, interval_minutes, dest_dir, enabled, last_checked_at, last_added_at, last_error, etag, last_modified, next_check_at, added_links";
+
+fn watch_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WatchRow> {
+    Ok(WatchRow {
+        id: r.get(0)?,
+        url: r.get(1)?,
+        title: r.get(2)?,
+        interval_minutes: r.get::<_, i64>(3)?.max(0) as u32,
+        dest_dir: r.get(4)?,
+        enabled: r.get::<_, i64>(5)? != 0,
+        last_checked_at: r.get(6)?,
+        last_added_at: r.get(7)?,
+        last_error: r.get(8)?,
+        etag: r.get(9)?,
+        last_modified: r.get(10)?,
+        next_check_at: r.get(11)?,
+        added_links: r.get::<_, i64>(12)?.max(0) as u32,
     })
 }
 
@@ -151,7 +201,27 @@ impl Db {
                 end INTEGER NOT NULL,
                 pos INTEGER NOT NULL,
                 PRIMARY KEY(item_id, idx));
-             CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+             CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS watches(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                url TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                interval_minutes INTEGER NOT NULL,
+                dest_dir TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_checked_at INTEGER,
+                last_added_at INTEGER,
+                last_error TEXT,
+                etag TEXT,
+                last_modified TEXT,
+                next_check_at INTEGER NOT NULL DEFAULT 0,
+                added_links INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS watch_links(
+                watch_id INTEGER NOT NULL REFERENCES watches(id) ON DELETE CASCADE,
+                key TEXT NOT NULL,
+                status TEXT NOT NULL,
+                checked_at INTEGER NOT NULL,
+                PRIMARY KEY(watch_id, key));",
         )?;
         // Columns added after the first release.
         let has_verified: bool = conn
@@ -162,6 +232,19 @@ impl Db {
                 "ALTER TABLE items ADD COLUMN verified INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
+        }
+        for (col, def) in [
+            ("dest_dir", "TEXT NOT NULL DEFAULT ''"),
+            ("ai_state", "TEXT NOT NULL DEFAULT 'none'"),
+            ("ai_error", "TEXT"),
+            ("source_url", "TEXT"),
+        ] {
+            let has: bool = conn
+                .prepare("SELECT 1 FROM pragma_table_info('items') WHERE name=?1")?
+                .exists([col])?;
+            if !has {
+                conn.execute(&format!("ALTER TABLE items ADD COLUMN {col} {def}"), [])?;
+            }
         }
         Ok(Db {
             conn: Mutex::new(conn),
@@ -212,8 +295,8 @@ impl Db {
             let pid = tx.last_insert_rowid();
             {
                 let mut st = tx.prepare(
-                    "INSERT INTO items(package_id,file_id,url,name,relative_dir,size,state,hash)
-                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                    "INSERT INTO items(package_id,file_id,url,name,relative_dir,size,state,hash,source_url,dest_dir,ai_state)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
                 )?;
                 for it in items {
                     st.execute(params![
@@ -224,7 +307,10 @@ impl Db {
                         it.relative_dir,
                         it.size as i64,
                         state.as_str(),
-                        it.hash
+                        it.hash,
+                        it.source_url,
+                        it.dest_dir,
+                        it.ai_state.as_str()
                     ])?;
                 }
             }
@@ -489,6 +575,199 @@ impl Db {
                 [],
             )
             .map(|_| ())
+        })
+    }
+
+    // ----------------------------------------------------- AI / planning
+
+    /// Where an item goes and whether it is subject to AI renaming; only
+    /// valid before its file path is fixed.
+    pub fn set_plan(&self, id: i64, dest_dir: &str, relative_dir: &str, ai: AiState) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE items SET dest_dir=?2, relative_dir=?3, ai_state=?4 WHERE id=?1",
+                params![id, dest_dir, relative_dir, ai.as_str()],
+            )
+            .map(|_| ())
+        })
+    }
+
+    pub fn set_ai(&self, id: i64, state: AiState, error: Option<&str>) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE items SET ai_state=?2, ai_error=?3 WHERE id=?1",
+                params![id, state.as_str(), error],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// After a rename/move: new name, folder and file path.
+    pub fn set_location(
+        &self,
+        id: i64,
+        name: &str,
+        dest_dir: &str,
+        final_path: &str,
+    ) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE items SET name=?2, dest_dir=?3, final_path=?4, relative_dir='' WHERE id=?1",
+                params![id, name, dest_dir, final_path],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// An interrupted AI step starts over.
+    pub fn reset_stale_ai(&self) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE items SET ai_state='pending' WHERE ai_state='processing'",
+                [],
+            )
+            .map(|_| ())
+        })
+    }
+
+    // -------------------------------------------------------- watches
+
+    pub fn insert_watch(
+        &self,
+        url: &str,
+        title: &str,
+        interval: u32,
+        dest_dir: &str,
+        next_check_at: i64,
+    ) -> Result<i64> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO watches(url,title,interval_minutes,dest_dir,next_check_at) VALUES(?1,?2,?3,?4,?5)",
+                params![url, title, interval, dest_dir, next_check_at],
+            )?;
+            Ok(c.last_insert_rowid())
+        })
+    }
+
+    pub fn list_watches(&self) -> Result<Vec<WatchRow>> {
+        self.with(|c| {
+            let mut st = c.prepare(&format!("SELECT {WATCH_COLS} FROM watches ORDER BY id"))?;
+            let rows = st.query_map([], watch_from_row)?;
+            rows.collect()
+        })
+    }
+
+    pub fn get_watch(&self, id: i64) -> Result<Option<WatchRow>> {
+        self.with(|c| {
+            c.query_row(
+                &format!("SELECT {WATCH_COLS} FROM watches WHERE id=?1"),
+                [id],
+                watch_from_row,
+            )
+            .optional()
+        })
+    }
+
+    pub fn update_watch_settings(
+        &self,
+        id: i64,
+        dest_dir: &str,
+        interval: u32,
+        enabled: bool,
+        next_check_at: i64,
+    ) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE watches SET dest_dir=?2, interval_minutes=?3, enabled=?4, next_check_at=?5 WHERE id=?1",
+                params![id, dest_dir, interval, enabled as i64, next_check_at],
+            )
+            .map(|_| ())
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_watch_checked(
+        &self,
+        id: i64,
+        now: i64,
+        title: Option<&str>,
+        error: Option<&str>,
+        validators: Option<(Option<&str>, Option<&str>)>,
+        next_check_at: i64,
+    ) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE watches SET last_checked_at=?2, last_error=?3, next_check_at=?4 WHERE id=?1",
+                params![id, now, error, next_check_at],
+            )?;
+            if let Some(t) = title.filter(|t| !t.is_empty()) {
+                c.execute("UPDATE watches SET title=?2 WHERE id=?1", params![id, t])?;
+            }
+            if let Some((e, m)) = validators {
+                c.execute(
+                    "UPDATE watches SET etag=?2, last_modified=?3 WHERE id=?1",
+                    params![id, e, m],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn clear_watch_validators(&self, id: i64) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE watches SET etag=NULL, last_modified=NULL WHERE id=?1",
+                [id],
+            )
+            .map(|_| ())
+        })
+    }
+
+    pub fn add_watch_added(&self, id: i64, count: u32, now: i64) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE watches SET added_links=added_links+?2, last_added_at=?3 WHERE id=?1",
+                params![id, count, now],
+            )
+            .map(|_| ())
+        })
+    }
+
+    pub fn delete_watch(&self, id: i64) -> Result<()> {
+        self.with(|c| {
+            c.execute("DELETE FROM watches WHERE id=?1", [id])
+                .map(|_| ())
+        })
+    }
+
+    /// key -> (status, checked_at)
+    pub fn watch_links(&self, id: i64) -> Result<HashMap<String, (String, i64)>> {
+        self.with(|c| {
+            let mut st =
+                c.prepare("SELECT key, status, checked_at FROM watch_links WHERE watch_id=?1")?;
+            let rows = st.query_map([id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (r.get::<_, String>(1)?, r.get::<_, i64>(2)?),
+                ))
+            })?;
+            rows.collect()
+        })
+    }
+
+    pub fn upsert_watch_links(&self, id: i64, entries: &[(String, &str)], now: i64) -> Result<()> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            {
+                let mut st = tx.prepare(
+                    "INSERT INTO watch_links(watch_id,key,status,checked_at) VALUES(?1,?2,?3,?4)
+                     ON CONFLICT(watch_id,key) DO UPDATE SET status=?3, checked_at=?4",
+                )?;
+                for (k, status) in entries {
+                    st.execute(params![id, k, status, now])?;
+                }
+            }
+            tx.commit()
         })
     }
 

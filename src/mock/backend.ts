@@ -4,11 +4,22 @@
  *   ?loggedin=1   start logged in        ?lang=en     start in English
  *   ?speed=20     simulation speed       ?stress=2000 seed N extra items
  *   ?empty=1      no packages   ?apihold=1 start with the API on hold
+ *   ?aikey=1      start with a Claude API key already saved
+ *   ?watchtimer=N  a new volume appears on a watched page every N seconds (default 40, 0 = never)
  * Log in with any e-mail/password; an e-mail containing "2fa" needs code 123456,
  * password "wrong" is rejected. `window.__mock` exposes helpers for tests.
  */
+import { isAbsolutePath, unknownPlaceholder, validateCondition, DEST_PLACEHOLDERS, NAME_PLACEHOLDERS } from '../lib/rules';
+import { previewTemplate } from '../lib/template';
 import type {
   AccountState,
+  AiKeyStatus,
+  AiState,
+  BookInfo,
+  LinkCheckResult,
+  PageInfo,
+  TitleKey,
+  WatchPage,
   ApiStatus,
   AuthRequiredEvent,
   CheckedLink,
@@ -52,7 +63,7 @@ const MB = 1024 ** 2;
 let account: AccountState = loggedOutState();
 let settings: Settings = {
   defaultDestDir: '/home/user/Downloads',
-  recentDestDirs: ['/home/user/Downloads', '/mnt/nas/backups', '/home/user/Videos/Archive'],
+  recentDestDirs: ['/home/user/Downloads', '/mnt/nas/books', '/mnt/nas/backups', '/home/user/Videos/Archive'],
   maxConcurrentDownloads: 3,
   connectionsPerFile: 1,
   speedLimitEnabled: false,
@@ -67,7 +78,47 @@ let settings: Settings = {
   notifyOnComplete: true,
   apiLog: false,
   language: params.get('lang') === 'en' ? 'en' : 'ja',
+  skipExisting: true,
+  packageNameFromPageTitle: true,
+  groupByWorkTitle: false,
+  folderRules: [
+    {
+      id: 'rule-seed-1',
+      name: '図書館シリーズ',
+      enabled: true,
+      conditions: [{ field: 'workTitle', op: 'contains', value: '図書館' }],
+      destDir: '/mnt/nas/books/{title}',
+    },
+    {
+      id: 'rule-seed-2',
+      name: 'ダミー書房 (zip)',
+      enabled: true,
+      conditions: [
+        { field: 'publisher', op: 'equals', value: 'ダミー書房' },
+        { field: 'extension', op: 'equals', value: 'zip' },
+      ],
+      destDir: '/mnt/nas/books/{publisher}/{title}',
+    },
+    {
+      id: 'rule-seed-3',
+      name: '巻数つきの出所不明',
+      enabled: false,
+      conditions: [{ field: 'fileName', op: 'regex', value: '^scan_\\d+' }],
+      destDir: '/home/user/Books/未分類',
+    },
+  ],
+  ai: {
+    enabled: true,
+    provider: 'anthropic',
+    anthropicModel: 'claude-sonnet-5-5',
+    openaiBaseUrl: 'http://localhost:11434/v1',
+    openaiModel: 'llava',
+    stagingDir: '/home/user/Downloads/AI未処理',
+    renameTemplate: '[{publisher}] {title} 第{volume2}巻',
+    renameTemplateNoVolume: '[{publisher}] {title}',
+  },
 };
+let aiKeys: AiKeyStatus = { anthropic: params.get('aikey') === '1', openaiCompatible: false };
 let packages: DownloadPackage[] = [];
 let nextPkg = 100;
 let nextItem = 1000;
@@ -110,7 +161,7 @@ function mkItem(
   name: string,
   size: number,
   state: ItemState,
-  opts: { frac?: number; error?: string; dir?: string; unverified?: boolean } = {},
+  opts: { frac?: number; error?: string; dir?: string; unverified?: boolean; ai?: AiState; aiError?: string } = {},
 ): DownloadItem {
   const id = nextItem++;
   const fileId = (1000000 + id * 7919).toString(36);
@@ -129,6 +180,8 @@ function mkItem(
     error: opts.error ?? null,
     speed: 0,
     verified: state === 'completed' && !opts.unverified,
+    aiState: opts.ai ?? 'none',
+    aiError: opts.aiError ?? null,
   };
 }
 
@@ -190,7 +243,22 @@ function seed() {
   completedNotified.add(p5.id);
   const p6 = mkPkg('Resolving.Example', '/home/user/Downloads', 0.1);
   p6.items = [mkItem(p6.id, 'Resolving.Example.bin', 0, 'resolving')];
-  packages = [p1, p2, p3, p4, p5, p6];
+  const p7 = mkPkg('星降る図書館の司書 (スキャン)', '/home/user/Downloads/AI未処理', 0.5);
+  p7.items = [
+    mkItem(p7.id, '[ダミー書房] 星降る図書館の司書 第01巻.zip', 310 * MB, 'completed', { ai: 'done' }),
+    mkItem(p7.id, 'scan_0017.zip', 288 * MB, 'completed', {
+      ai: 'failed',
+      aiError: L('Claude API が 429 を返しました (リクエスト過多)', 'Claude API returned 429 (rate limited)'),
+    }),
+    mkItem(p7.id, 'scan_0018.zip', 301 * MB, 'completed', { ai: 'processing' }),
+    mkItem(p7.id, 'scan_0019.zip', 295 * MB, 'completed', { ai: 'pending' }),
+    mkItem(p7.id, 'scan_0023_unreadable.zip', 270 * MB, 'completed', {
+      ai: 'failed',
+      aiError: L('表紙を判別できませんでした (信頼度 0.18)', 'The cover could not be identified (confidence 0.18)'),
+    }),
+  ];
+  completedNotified.add(p7.id);
+  packages = [p1, p2, p3, p4, p5, p6, p7];
 
   const stress = Number(params.get('stress')) || 0;
   if (stress > 0) {
@@ -272,6 +340,7 @@ function tick() {
       it.speed = sp;
       if (it.downloaded >= it.size) {
         it.speed = 0;
+        if (it.aiState === 'pending') aiRt.set(it.id, { ticks: 6 });
         rt.ticks = 4;
         it.state = settings.verifyMd5 ? 'verifying' : 'completed';
         // While verifying, `downloaded` is the progress of the join / MD5 pass.
@@ -294,6 +363,8 @@ function tick() {
     runtime.set(it.id, rt);
   }
 
+  if (stepAi()) structural = true;
+
   emit('downloads:progress', {
     totalSpeed: total,
     items: [...changed.values()].map((i) => ({ id: i.id, downloaded: i.downloaded, speed: i.speed, state: i.state })),
@@ -304,7 +375,7 @@ function tick() {
       completedNotified.add(p.id);
       structural = true;
       emit('downloads:package-completed', { packageId: p.id, name: p.name, destDir: p.destDir });
-      if (settings.autoExtract && p.items.some((i) => /\.(rar|7z|zip|\d{3})$/i.test(i.name))) {
+      if (settings.autoExtract && p.items.every((i) => i.aiState === 'none') && p.items.some((i) => /\.(rar|7z|zip|\d{3})$/i.test(i.name))) {
         p.extractState = 'extracting';
         p.extractProgress = 0;
       }
@@ -324,6 +395,7 @@ function tick() {
     }
   }
   if (structural) emit('downloads:changed', null);
+  watchTick();
 }
 
 setInterval(tick, 250);
@@ -358,6 +430,9 @@ function checkLinks(text: string): CheckedLink[] {
           status: 'online',
           relativeDir: `Shared_${id.slice(0, 5)}`,
           error: null,
+          sourceUrl: null,
+          titleKey: parseKey(name),
+          existsLocally: false,
         });
       }
       continue;
@@ -375,9 +450,329 @@ function checkLinks(text: string): CheckedLink[] {
       status: dead ? 'offline' : 'online',
       relativeDir: '',
       error: dead ? L('ファイルが見つかりません', 'File not found') : null,
+      sourceUrl: null,
+      titleKey: name ? parseKey(name) : null,
+      existsLocally: false,
     });
   }
   return out;
+}
+
+// ------------------------------------------------- link-list pages, existing files
+
+/** Parses `[tag] Title 第3巻 Raw.zip` style names into a work title and volume ('' when none). */
+export function parseKey(name: string): TitleKey | null {
+  let n = name.replace(/\.(zip|rar|7z|cbz|pdf)$/i, '');
+  n = n.replace(/[\[【(（][^\]】)）]*[\]】)）]/g, ' ');
+  n = n.replace(/\b(raw|zip|jpg|jpeg|pdf)\b/gi, ' ').replace(/\s+/g, ' ').trim();
+  const m = /(?:^|[\s_\-第])(\d+(?:\s*-\s*\d+)?)\s*巻?$/.exec(n);
+  let title = n;
+  let volume = '';
+  if (m) {
+    volume = m[1]!.replace(/\s+/g, '').replace(/\b0+(?=\d)/g, '');
+    title = n.slice(0, m.index).replace(/第$/, '').trim();
+  }
+  title = title.replace(/[\s_\-]+$/g, '').replace(/第$/, '').trim();
+  return title ? { title, volume } : null;
+}
+
+interface PageDef {
+  title: string;
+  cleanTitle: string;
+  error: string | null;
+  links: { id: string; name: string; size: number }[];
+}
+const SCAN_HOST = 'https://scans.example.test/list/';
+const mkLinks = (slug: string, names: string[]) =>
+  names.map((name, i) => ({ id: `${slug}${i + 1}x${(hash(slug + name) % 90000) + 10000}`, name, size: (240 + (hash(name) % 160)) * MB }));
+const PAGES: Record<string, PageDef> = {
+  [`${SCAN_HOST}hoshifuru`]: {
+    title: '星降る図書館の司書 全5巻 [zip] | 蔵書スキャン',
+    cleanTitle: '星降る図書館の司書',
+    error: null,
+    links: mkLinks('hosh', [1, 2, 3, 4, 5].map((n) => `星降る図書館の司書 ${String(n).padStart(2, '0')} Raw.zip`)),
+  },
+  [`${SCAN_HOST}mixed`]: {
+    title: '新着スキャン 月影の旅人 / 海辺の天文台 | 蔵書スキャン',
+    cleanTitle: '新着スキャン',
+    error: null,
+    links: mkLinks('mix', ['月影の旅人 1-3巻 合本.zip', '海辺の天文台 第1巻.zip', '海辺の天文台 第2巻.zip']),
+  },
+  [`${SCAN_HOST}kaihen`]: {
+    title: '海辺の天文台 全2巻 | 蔵書スキャン',
+    cleanTitle: '海辺の天文台',
+    error: null,
+    links: mkLinks('kai', ['海辺の天文台 第1巻.zip', '海辺の天文台 第2巻.zip']),
+  },
+  [`${SCAN_HOST}tsukikage`]: {
+    title: '月影の旅人 [zip] | 蔵書スキャン',
+    cleanTitle: '月影の旅人',
+    error: null,
+    links: mkLinks('tsuki', ['月影の旅人 01.zip', '月影の旅人 02.zip', '月影の旅人 03.zip']),
+  },
+};
+const ERR_PAGE = `${SCAN_HOST}broken`;
+
+function fetchPage(url: string): { info: PageInfo; links: CheckedLink[] } {
+  const key = url.replace(/[.,;)]+$/, '');
+  const def = PAGES[key];
+  if (key === ERR_PAGE || (def?.error ?? null) !== null) {
+    return {
+      info: { url: key, title: '', cleanTitle: '', linkCount: 0, error: def?.error ?? L('ページを取得できませんでした (HTTP 503)', 'The page could not be fetched (HTTP 503)') },
+      links: [],
+    };
+  }
+  if (!def) {
+    return {
+      info: { url: key, title: '', cleanTitle: '', linkCount: 0, error: L('ページを取得できませんでした (HTTP 404)', 'The page could not be fetched (HTTP 404)') },
+      links: [],
+    };
+  }
+  const links: CheckedLink[] = def.links.map((l) => ({
+    url: `https://rapidgator.net/file/${l.id}/${encodeURIComponent(l.name)}.html`,
+    fileId: l.id,
+    name: l.name,
+    size: l.size,
+    status: 'online',
+    relativeDir: '',
+    error: null,
+    sourceUrl: key,
+    titleKey: parseKey(l.name),
+    existsLocally: false,
+  }));
+  return { info: { url: key, title: def.title, cleanTitle: def.cleanTitle, linkCount: links.length, error: null }, links };
+}
+
+/** What each folder already holds: work title + volume per folder. */
+const INVENTORY: { dir: string; key: TitleKey }[] = [
+  { dir: '/home/user/Downloads/星降る図書館の司書', key: { title: '星降る図書館の司書', volume: '1' } },
+  { dir: '/mnt/nas/books/星降る図書館の司書', key: { title: '星降る図書館の司書', volume: '1' } },
+  { dir: '/mnt/nas/books/星降る図書館の司書', key: { title: '星降る図書館の司書', volume: '2' } },
+  { dir: '/mnt/nas/books/星降る図書館の司書', key: { title: '星降る図書館の司書', volume: '3' } },
+  { dir: '/mnt/nas/books/月影の旅人', key: { title: '月影の旅人', volume: '1-3' } },
+];
+
+function existsIn(destDir: string, key: TitleKey): boolean {
+  const d = destDir.replace(/[\\/]+$/, '');
+  return INVENTORY.some((e) => (e.dir === d || e.dir.startsWith(d + '/')) && e.key.title === key.title && e.key.volume === key.volume);
+}
+
+const URL_RE = /https?:\/\/[^\s"'<>]+/gi;
+
+async function checkLinksFull(text: string, destDir: string | null): Promise<LinkCheckResult> {
+  const pageUrls: string[] = [];
+  for (const m of text.matchAll(URL_RE)) {
+    if (/^https?:\/\/(?:www\.)?(?:rapidgator\.net|rg\.to)\//i.test(m[0])) continue;
+    const u = m[0].replace(/[.,;)]+$/, '');
+    if (!pageUrls.includes(u)) pageUrls.push(u);
+  }
+  const pages: PageInfo[] = [];
+  const links: CheckedLink[] = [];
+  const seen = new Set<string>();
+  for (const u of pageUrls) {
+    await sleep(300);
+    const r = fetchPage(u);
+    pages.push(r.info);
+    for (const l of r.links) if (!seen.has(l.fileId)) (seen.add(l.fileId), links.push(l));
+  }
+  for (const l of checkLinks(text)) if (!seen.has(l.fileId)) (seen.add(l.fileId), links.push(l));
+  const d = destDir?.trim();
+  if (d) for (const l of links) l.existsLocally = !!l.titleKey && existsIn(d, l.titleKey);
+  return { links, pages };
+}
+
+// ---------------------------------------------------------------- watches
+
+let watches: WatchPage[] = [];
+let nextWatch = 1;
+/** File ids each watch has already seen. */
+const watchSeen = new Map<number, Set<string>>();
+
+function seedWatches() {
+  const mk = (url: string, dest: string, interval: number, o: Partial<WatchPage>): WatchPage => {
+    const def = PAGES[url];
+    const w: WatchPage = {
+      id: nextWatch++,
+      url,
+      title: def?.title ?? '',
+      intervalMinutes: interval,
+      destDir: dest,
+      enabled: true,
+      lastCheckedAt: null,
+      lastAddedAt: null,
+      lastError: null,
+      knownLinks: def?.links.length ?? 0,
+      addedLinks: 0,
+      ...o,
+    };
+    watchSeen.set(w.id, new Set((def?.links ?? []).map((l) => l.id)));
+    return w;
+  };
+  watches = [
+    mk(`${SCAN_HOST}hoshifuru`, '/mnt/nas/books', 60, { lastCheckedAt: now() - 1500, lastAddedAt: now() - 2 * 86400, addedLinks: 3 }),
+    mk(`${SCAN_HOST}kaihen`, '/home/user/Books', 180, {
+      lastCheckedAt: now() - 3000,
+      lastAddedAt: now() - 6 * 86400,
+      addedLinks: 2,
+      lastError: L('ページを取得できませんでした (HTTP 503)', 'The page could not be fetched (HTTP 503)'),
+    }),
+    mk(`${SCAN_HOST}tsukikage`, '/mnt/nas/books', 1440, { enabled: false, lastCheckedAt: now() - 3 * 86400, addedLinks: 3 }),
+  ];
+  if (params.get('empty') === '1') watches = [];
+}
+seedWatches();
+
+/** Reads a watch's page, queues what is new. Returns the number of links queued. */
+function runWatchCheck(w: WatchPage): number {
+  w.lastCheckedAt = now();
+  const def = PAGES[w.url];
+  if (!def) {
+    w.lastError = L('ページを取得できませんでした (HTTP 404)', 'The page could not be fetched (HTTP 404)');
+    emit('watches:changed', null);
+    return 0;
+  }
+  if (def.error) {
+    w.lastError = def.error;
+    emit('watches:changed', null);
+    return 0;
+  }
+  w.lastError = null;
+  w.title = def.title;
+  const seen = watchSeen.get(w.id) ?? new Set<string>();
+  watchSeen.set(w.id, seen);
+  const fresh = def.links.filter((l) => !seen.has(l.id));
+  fresh.forEach((l) => seen.add(l.id));
+  w.knownLinks = seen.size;
+  let queued = 0;
+  if (fresh.length && w.enabled) {
+    const take = fresh.filter((l) => {
+      const k = parseKey(l.name);
+      return !(settings.skipExisting && k && existsIn(w.destDir, k));
+    });
+    if (take.length) {
+      addPackage(
+        def.cleanTitle || def.title,
+        w.destDir,
+        null,
+        take.map((l) => ({
+          url: `https://rapidgator.net/file/${l.id}/${encodeURIComponent(l.name)}.html`,
+          fileId: l.id,
+          name: l.name,
+          size: l.size,
+          relativeDir: '',
+          sourceUrl: w.url,
+        })),
+        true,
+      );
+      queued = take.length;
+      w.addedLinks += queued;
+      w.lastAddedAt = now();
+      emit('watches:added', { watchId: w.id, title: def.cleanTitle || def.title, count: queued });
+    }
+  }
+  emit('watches:changed', null);
+  return queued;
+}
+
+let simulated = 0;
+/** A new volume shows up on the first watched, readable page. */
+function appearNewVolume(urlOrId?: number, n = 1) {
+  const w = (urlOrId != null ? watches.find((x) => x.id === urlOrId) : watches.find((x) => x.enabled && !x.lastError)) ?? null;
+  const def = w ? PAGES[w.url] : null;
+  if (!w || !def) return null;
+  for (let i = 0; i < n; i++) {
+    const vol = def.links.length + 1;
+    const name = `${def.cleanTitle === '新着スキャン' ? '星降る図書館の司書' : def.cleanTitle} ${String(vol).padStart(2, '0')} Raw.zip`;
+    def.links.push({ id: `${w.id}new${vol}x${hash(name) % 90000}`, name, size: (260 + (hash(name) % 90)) * MB });
+  }
+  return w;
+}
+const watchTimerSec = params.get('watchtimer') === null ? 40 : Number(params.get('watchtimer'));
+let lastSim = Date.now();
+function watchTick() {
+  const nowMs = Date.now();
+  if (watchTimerSec > 0 && simulated < 3 && nowMs - lastSim >= (watchTimerSec * 1000) / Math.max(1, speedMul)) {
+    lastSim = nowMs;
+    const w = appearNewVolume();
+    if (w) {
+      simulated++;
+      runWatchCheck(w);
+    }
+  }
+  for (const w of watches) {
+    if (w.enabled && w.lastCheckedAt != null && w.lastCheckedAt + w.intervalMinutes * 60 <= now()) runWatchCheck(w);
+  }
+}
+
+function checkInterval(m: number) {
+  if (!Number.isInteger(m) || m < 15) throw L('確認間隔は 15 分以上にしてください', 'The check interval must be at least 15 minutes');
+}
+
+// ------------------------------------------------------------------- AI
+
+const aiRt = new Map<number, { ticks: number }>();
+const aiFailedOnce = new Set<number>();
+
+function aiBookFor(name: string): BookInfo {
+  const k = parseKey(name);
+  const generic = !k || /^(scan|img|file)\b/i.test(k.title);
+  return {
+    title: generic ? '星降る図書館の司書' : k.title,
+    volume: generic ? '4' : k.volume,
+    author: '架空 太郎',
+    publisher: 'ダミー書房',
+    confidence: 0.93,
+  };
+}
+
+function aiFileName(info: BookInfo, oldName: string): string {
+  const ext = /\.[A-Za-z0-9]+$/.exec(oldName)?.[0] ?? '';
+  const tpl = info.volume ? settings.ai.renameTemplate : settings.ai.renameTemplateNoVolume;
+  return previewTemplate(tpl, info) + ext;
+}
+
+function hasKey(): boolean {
+  return settings.ai.provider === 'anthropic' ? aiKeys.anthropic : aiKeys.openaiCompatible || /localhost|127\./.test(settings.ai.openaiBaseUrl);
+}
+
+/** Advances the AI step of items that finished downloading. Returns true when anything changed. */
+function stepAi(): boolean {
+  let changed = false;
+  for (const p of packages)
+    for (const it of p.items) {
+      const rt = aiRt.get(it.id);
+      if (!rt || it.state !== 'completed') continue;
+      rt.ticks--;
+      if (rt.ticks > 3) continue;
+      if (it.aiState === 'pending') {
+        it.aiState = 'processing';
+        changed = true;
+      } else if (rt.ticks <= 0) {
+        aiRt.delete(it.id);
+        const transient = /blur|ぼやけ/i.test(it.name) && !aiFailedOnce.has(it.id);
+        if (!hasKey()) {
+          it.aiState = 'failed';
+          it.aiError = L('API キーが設定されていません', 'No API key is set');
+        } else if (/unreadable/i.test(it.name)) {
+          it.aiState = 'failed';
+          it.aiError = L('表紙を判別できませんでした (信頼度 0.18)', 'The cover could not be identified (confidence 0.18)');
+        } else if (transient) {
+          aiFailedOnce.add(it.id);
+          it.aiState = 'failed';
+          it.aiError = L('Claude API が 429 を返しました (リクエスト過多)', 'Claude API returned 429 (rate limited)');
+        } else {
+          it.aiState = 'done';
+          it.aiError = null;
+          it.name = aiFileName(aiBookFor(it.name), it.name);
+        }
+        changed = true;
+      }
+    }
+  return changed;
+}
+
+function isImageArchive(name: string): boolean {
+  return /\.(zip|cbz|rar|7z)$/i.test(name) && !/\.part\d+\.rar$/i.test(name);
 }
 
 // ----------------------------------------------------------------- my files
@@ -467,9 +862,13 @@ function pushRecent(dir: string) {
 
 function addPackage(name: string, destDir: string, password: string | null, links: NewLink[], autoStart: boolean) {
   const p = mkPkg(name, destDir, 0, { hasPassword: !!password });
-  p.items = links.map((l) =>
-    mkItem(p.id, l.name ?? `${l.fileId}.bin`, l.size ?? 0, autoStart ? 'queued' : 'paused', { dir: l.relativeDir }),
-  );
+  p.items = links.map((l) => {
+    const nm = l.name ?? `${l.fileId}.bin`;
+    return mkItem(p.id, nm, l.size ?? 0, autoStart ? 'queued' : 'paused', {
+      dir: l.relativeDir,
+      ai: settings.ai.enabled && isImageArchive(nm) ? 'pending' : 'none',
+    });
+  });
   packages.unshift(p);
   pushRecent(destDir);
   emit('downloads:changed', null);
@@ -521,10 +920,110 @@ const impl: Impl = {
     return null;
   },
 
-  check_links: async ({ text }) => {
+  check_links: async ({ text, destDir }) => {
     await sleep(800);
     requireLogin();
-    return checkLinks(text);
+    return checkLinksFull(text, destDir);
+  },
+  find_existing: ({ destDir, keys }) => keys.map((k) => existsIn(destDir, k)),
+
+  list_watches: () => clone(watches),
+  add_watch: async ({ url, destDir, intervalMinutes, downloadExisting }) => {
+    requireLogin();
+    checkInterval(intervalMinutes);
+    if (!/^https?:\/\//i.test(url)) throw L('http(s) の URL を指定してください', 'Enter an http(s) URL');
+    if (!isAbsolutePath(destDir)) throw L('保存先は絶対パスで指定してください', 'The destination must be an absolute path');
+    if (watches.some((w) => w.url === url)) throw L('このページはすでに監視しています', 'This page is already being watched');
+    await sleep(300);
+    const def = PAGES[url];
+    const w: WatchPage = {
+      id: nextWatch++,
+      url,
+      title: def?.title ?? '',
+      intervalMinutes,
+      destDir,
+      enabled: true,
+      lastCheckedAt: now(),
+      lastAddedAt: null,
+      lastError: !def || def.error ? (def?.error ?? L('ページを取得できませんでした (HTTP 404)', 'The page could not be fetched (HTTP 404)')) : null,
+      knownLinks: def && !def.error ? def.links.length : 0,
+      addedLinks: 0,
+    };
+    watches.push(w);
+    // links already on the page: remembered, or queued now when asked
+    watchSeen.set(w.id, new Set(downloadExisting ? [] : (def?.links ?? []).map((l) => l.id)));
+    pushRecent(destDir);
+    if (downloadExisting && def && !def.error) runWatchCheck(w);
+    emit('watches:changed', null);
+    return clone(w);
+  },
+  update_watch: ({ id, destDir, intervalMinutes, enabled }) => {
+    const w = watches.find((x) => x.id === id);
+    if (!w) throw L('監視が見つかりません', 'Watch not found');
+    checkInterval(intervalMinutes);
+    if (!isAbsolutePath(destDir)) throw L('保存先は絶対パスで指定してください', 'The destination must be an absolute path');
+    Object.assign(w, { destDir, intervalMinutes, enabled });
+    emit('watches:changed', null);
+    return clone(w);
+  },
+  remove_watch: ({ id }) => {
+    watches = watches.filter((w) => w.id !== id);
+    watchSeen.delete(id);
+    emit('watches:changed', null);
+    return null;
+  },
+  check_watch_now: async ({ id }) => {
+    const w = watches.find((x) => x.id === id);
+    if (!w) throw L('監視が見つかりません', 'Watch not found');
+    await sleep(500);
+    runWatchCheck(w);
+    return clone(w);
+  },
+
+  get_ai_key_status: () => ({ ...aiKeys }),
+  set_ai_key: ({ provider, key }) => {
+    if (provider === 'anthropic') aiKeys = { ...aiKeys, anthropic: key.trim() !== '' };
+    else aiKeys = { ...aiKeys, openaiCompatible: key.trim() !== '' };
+    return { ...aiKeys };
+  },
+  test_ai: async () => {
+    await sleep(900);
+    const a = settings.ai;
+    if (a.provider === 'anthropic') {
+      if (!aiKeys.anthropic) throw L('Claude API: 401 認証エラー (API キーが設定されていません)', 'Claude API: 401 authentication_error (no API key is set)');
+      if (!/^claude-/.test(a.anthropicModel)) throw L(`Claude API: 404 モデル「${a.anthropicModel}」が見つかりません`, `Claude API: 404 model "${a.anthropicModel}" not found`);
+      return null;
+    }
+    if (!a.openaiBaseUrl.trim()) throw L('ベース URL が空です', 'The base URL is empty');
+    if (/bad|unreachable/i.test(a.openaiBaseUrl)) throw L(`${a.openaiBaseUrl} に接続できません (connection refused)`, `Cannot connect to ${a.openaiBaseUrl} (connection refused)`);
+    if (/api\.openai\.com/.test(a.openaiBaseUrl) && !aiKeys.openaiCompatible) throw L('OpenAI: 401 Incorrect API key provided', 'OpenAI: 401 Incorrect API key provided');
+    if (!a.openaiModel.trim()) throw L('モデル名が空です', 'The model name is empty');
+    return null;
+  },
+  ai_retry_items: ({ ids }) => {
+    for (const p of packages)
+      for (const it of p.items)
+        if (ids.includes(it.id) && it.aiState === 'failed') {
+          it.aiState = 'pending';
+          it.aiError = null;
+          aiRt.set(it.id, { ticks: 6 });
+        }
+    emit('downloads:changed', null);
+    return null;
+  },
+  ai_resolve_item: ({ id, info }) => {
+    for (const p of packages)
+      for (const it of p.items)
+        if (it.id === id) {
+          if (!info.title.trim()) throw L('作品名が空です', 'The title is empty');
+          it.aiState = 'done';
+          it.aiError = null;
+          it.name = aiFileName(info, it.name);
+          aiRt.delete(id);
+          emit('downloads:changed', null);
+          return null;
+        }
+    throw L('ファイルが見つかりません', 'Item not found');
   },
   add_package: ({ name, destDir, password, links, autoStart }) => {
     requireLogin();
@@ -599,18 +1098,39 @@ const impl: Impl = {
   },
   add_remote: ({ name, destDir, password, files, folderIds, autoStart }) => {
     requireLogin();
-    const links: NewLink[] = files.map((f) => ({ url: f.url, fileId: f.fileId, name: f.name, size: f.size, relativeDir: '' }));
+    const links: NewLink[] = files.map((f) => ({ url: f.url, fileId: f.fileId, name: f.name, size: f.size, relativeDir: '', sourceUrl: null }));
     for (const fid of folderIds) {
       const def = FOLDERS.find((f) => f.id === fid);
       if (!def) continue;
       for (const f of filesOf({ ...def, files: Math.min(def.files, 4) }))
-        links.push({ url: f.url, fileId: f.fileId, name: f.name, size: f.size, relativeDir: def.name });
+        links.push({ url: f.url, fileId: f.fileId, name: f.name, size: f.size, relativeDir: def.name, sourceUrl: null });
     }
     return addPackage(name, destDir, password, links, autoStart);
   },
 
   get_settings: () => clone(settings),
   set_settings: ({ settings: s }) => {
+    if (rejectSave) {
+      const m = rejectSave;
+      rejectSave = null;
+      throw m;
+    }
+    for (const r of s.folderRules) {
+      const label = L(`ルール「${r.name || '(名前なし)'}」`, `Rule "${r.name || '(unnamed)'}"`);
+      for (const c of r.conditions) {
+        if (c.value.trim() === '') throw L(`${label}: 条件の値が空です`, `${label}: a condition value is empty`);
+        if (validateCondition(c) === 'regex') throw L(`${label}: 正規表現が正しくありません (${c.value})`, `${label}: invalid regular expression (${c.value})`);
+      }
+      if (!isAbsolutePath(r.destDir)) throw L(`${label}: 保存先が絶対パスではありません (${r.destDir})`, `${label}: the destination is not an absolute path (${r.destDir})`);
+      const bad = unknownPlaceholder(r.destDir, DEST_PLACEHOLDERS);
+      if (bad) throw L(`${label}: 不明なプレースホルダ ${bad}`, `${label}: unknown placeholder ${bad}`);
+    }
+    if (s.ai.stagingDir.trim() !== '' && !isAbsolutePath(s.ai.stagingDir))
+      throw L(`AI 未処理フォルダが絶対パスではありません (${s.ai.stagingDir})`, `The AI unprocessed folder is not an absolute path (${s.ai.stagingDir})`);
+    for (const t of [s.ai.renameTemplate, s.ai.renameTemplateNoVolume]) {
+      const bad = unknownPlaceholder(t, NAME_PLACEHOLDERS);
+      if (bad) throw L(`AI のファイル名テンプレートに不明なプレースホルダ ${bad} があります`, `The AI file name template has an unknown placeholder ${bad}`);
+    }
     settings = clone(s);
     return clone(settings);
   },
@@ -620,8 +1140,12 @@ const impl: Impl = {
   },
 };
 
+const calls: Record<string, number> = {};
+let rejectSave: string | null = null;
+
 export async function mockInvoke<K extends keyof Commands>(cmd: K, args: Commands[K]['args']): Promise<Commands[K]['result']> {
   await sleep(40);
+  calls[cmd] = (calls[cmd] ?? 0) + 1;
   const fn = impl[cmd] as (a: Commands[K]['args']) => Commands[K]['result'] | Promise<Commands[K]['result']>;
   if (!fn) throw `unknown command ${String(cmd)}`;
   return fn(args);
@@ -642,6 +1166,17 @@ declare global {
       /** Puts the queue on API hold (default: 90 s, localised message). */
       apiHold: (opts?: { message?: string; seconds?: number | null }) => void;
       apiClear: () => void;
+      /** A new volume appears on a watched page and the watch checks it now. */
+      watchFound: (watchId?: number, n?: number) => number;
+      watches: () => WatchPage[];
+      /** Number of times each command was invoked. */
+      calls: Record<string, number>;
+      /** The next `set_settings` rejects with this text (nothing is saved). */
+      rejectNextSave: (message: string) => void;
+      /** A new volume appears on a watched page without the watch checking it yet. */
+      pageGrow: (watchId: number, n?: number) => void;
+      /** Forces an item's AI state (for tests). */
+      aiSet: (id: number, state: AiState, error?: string | null) => void;
     };
   }
 }
@@ -658,5 +1193,19 @@ if (typeof window !== 'undefined') {
         retryAt: o.seconds === null ? null : now() + (o.seconds ?? 90),
       }),
     apiClear: () => setApi({ available: true, message: null, retryAt: null }),
+    watchFound: (id, n = 1) => {
+      const w = appearNewVolume(id, n);
+      return w ? runWatchCheck(w) : 0;
+    },
+    watches: () => watches,
+    calls,
+    rejectNextSave: (m) => {
+      rejectSave = m;
+    },
+    pageGrow: (id, n = 1) => void appearNewVolume(id, n),
+    aiSet: (id, state, error = null) => {
+      for (const p of packages) for (const it of p.items) if (it.id === id) ((it.aiState = state), (it.aiError = error));
+      emit('downloads:changed', null);
+    },
   };
 }

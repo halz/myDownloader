@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 //! Local mock of the Rapidgator API v2 plus a Range-capable file server.
 
+pub mod web;
+
 use axum::body::{Body, Bytes};
 use axum::extract::{Form, Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -423,6 +425,16 @@ async fn ctl_count(State(st): State<Arc<MockState>>, Path(ep): Path<String>) -> 
     st.count(&ep).to_string()
 }
 
+/// `POST /ctl/addfile/<id>/<name>` with the bytes as body: serves a new file.
+async fn ctl_add_file(
+    State(st): State<Arc<MockState>>,
+    Path((id, name)): Path<(String, String)>,
+    body: Bytes,
+) -> String {
+    st.add_file(&id, &name, body.to_vec());
+    "ok".into()
+}
+
 pub async fn start_mock() -> Mock {
     let state = Arc::new(MockState::default());
     state.drop_after.store(-1, Ordering::SeqCst);
@@ -431,6 +443,7 @@ pub async fn start_mock() -> Mock {
         .route("/dl/{nonce}/{id}", get(dl))
         .route("/ctl/fail/{code}/{times}/{*ep}", get(ctl_fail))
         .route("/ctl/count/{*ep}", get(ctl_count))
+        .route("/ctl/addfile/{id}/{name}", post(ctl_add_file))
         .route("/ctl/failfile/{code}/{id}/{*ep}", get(ctl_fail_file))
         .route("/ctl/filecount/{id}/{*ep}", get(ctl_file_count))
         .with_state(state.clone());
@@ -490,6 +503,7 @@ impl Env {
             name: Some(name.into()),
             size,
             relative_dir: String::new(),
+            source_url: None,
         }
     }
     pub async fn add(&self, links: Vec<NewLink>, auto: bool) -> i64 {
@@ -532,12 +546,16 @@ impl Env {
 }
 
 pub type Tweak = Box<dyn Fn(&mut Settings)>;
+pub type TuningTweak = Box<dyn Fn(&mut Tuning)>;
 
 pub struct Opts {
     pub min_segment: u64,
     pub extractor: Option<Arc<dyn Extractor>>,
     pub tweak: Option<Tweak>,
     pub login: bool,
+    /// Keys and endpoints of the AI providers.
+    pub ai: Option<(Arc<MemoryKeyStore>, AiEndpoints)>,
+    pub tuning: Option<TuningTweak>,
 }
 
 impl Default for Opts {
@@ -547,6 +565,8 @@ impl Default for Opts {
             extractor: None,
             tweak: None,
             login: true,
+            ai: None,
+            tuning: None,
         }
     }
 }
@@ -561,6 +581,10 @@ pub fn tuning(min_segment: u64) -> Tuning {
         min_segment_size: min_segment,
         max_download_delay: Duration::from_secs(2),
         hold_backoff: vec![Duration::from_millis(400), Duration::from_millis(800)],
+        ai_retry_base: Duration::from_millis(10),
+        ai_max_retry_wait: Duration::from_millis(200),
+        watch_tick: Duration::from_millis(50),
+        ai_force_copy: false,
     }
 }
 
@@ -574,6 +598,13 @@ pub fn config(
     cfg.api_base = Some(mock_api.to_string());
     cfg.extractor = o.extractor.clone();
     cfg.tuning = tuning(o.min_segment);
+    if let Some(t) = &o.tuning {
+        t(&mut cfg.tuning);
+    }
+    if let Some((keys, eps)) = &o.ai {
+        cfg.ai_keys = keys.clone();
+        cfg.ai_endpoints = eps.clone();
+    }
     cfg
 }
 

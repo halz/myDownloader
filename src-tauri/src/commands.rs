@@ -5,8 +5,9 @@
 //! rejected promise instead of leaving the UI waiting forever.
 
 use mydownloader_core::{
-    AccountState, ApiStatus, CheckedLink, Core, DownloadPackage, FolderListing, NewLink,
-    RemoteFile, RevealTarget, Settings, SortColumn, SortDirection,
+    AccountState, AiKeyStatus, AiProvider, ApiStatus, BookInfo, Core, DownloadPackage,
+    FolderListing, LinkCheckResult, NewLink, RemoteFile, RevealTarget, Settings, SortColumn,
+    SortDirection, TitleKey, WatchPage,
 };
 use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -64,9 +65,99 @@ pub fn logout(core: State<'_, Core>) {
 }
 
 #[tauri::command]
-pub async fn check_links(core: State<'_, Core>, text: String) -> R<Vec<CheckedLink>> {
+pub async fn check_links(
+    core: State<'_, Core>,
+    text: String,
+    dest_dir: Option<String>,
+) -> R<LinkCheckResult> {
     let core = core.inner().clone();
-    guarded(async move { core.check_links(&text).await }).await
+    guarded(async move { core.check_links(&text, dest_dir.as_deref()).await }).await
+}
+
+#[tauri::command]
+pub async fn find_existing(
+    core: State<'_, Core>,
+    dest_dir: String,
+    keys: Vec<TitleKey>,
+) -> R<Vec<bool>> {
+    let core = core.inner().clone();
+    guarded(async move { core.find_existing(&dest_dir, keys).await }).await
+}
+
+#[tauri::command]
+pub fn list_watches(core: State<'_, Core>) -> R<Vec<WatchPage>> {
+    caught(|| core.list_watches())
+}
+
+#[tauri::command]
+pub async fn add_watch(
+    core: State<'_, Core>,
+    url: String,
+    dest_dir: String,
+    interval_minutes: u32,
+    download_existing: bool,
+) -> R<WatchPage> {
+    let core = core.inner().clone();
+    guarded(async move {
+        core.add_watch(&url, &dest_dir, interval_minutes, download_existing)
+            .await
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn update_watch(
+    core: State<'_, Core>,
+    id: i64,
+    dest_dir: String,
+    interval_minutes: u32,
+    enabled: bool,
+) -> R<WatchPage> {
+    let core = core.inner().clone();
+    guarded(async move {
+        core.update_watch(id, &dest_dir, interval_minutes, enabled)
+            .await
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn remove_watch(core: State<'_, Core>, id: i64) -> R<()> {
+    let core = core.inner().clone();
+    guarded(async move { core.remove_watch(id).await }).await
+}
+
+#[tauri::command]
+pub async fn check_watch_now(core: State<'_, Core>, id: i64) -> R<WatchPage> {
+    let core = core.inner().clone();
+    guarded(async move { core.check_watch_now(id).await }).await
+}
+
+#[tauri::command]
+pub fn get_ai_key_status(core: State<'_, Core>) -> AiKeyStatus {
+    core.get_ai_key_status()
+}
+
+#[tauri::command]
+pub fn set_ai_key(core: State<'_, Core>, provider: AiProvider, key: String) -> R<AiKeyStatus> {
+    caught(|| core.set_ai_key(provider, &key))
+}
+
+#[tauri::command]
+pub async fn test_ai(core: State<'_, Core>) -> R<()> {
+    let core = core.inner().clone();
+    guarded(async move { core.test_ai().await }).await
+}
+
+#[tauri::command]
+pub fn ai_retry_items(core: State<'_, Core>, ids: Vec<i64>) -> R<()> {
+    caught(|| core.ai_retry_items(&ids))
+}
+
+#[tauri::command]
+pub async fn ai_resolve_item(core: State<'_, Core>, id: i64, info: BookInfo) -> R<()> {
+    let core = core.inner().clone();
+    guarded(async move { core.ai_resolve_item(id, info).await }).await
 }
 
 #[tauri::command]

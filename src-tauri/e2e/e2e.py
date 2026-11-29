@@ -2,8 +2,13 @@
 """End-to-end drive of the built myDownloader app (debug build with embedded UI)
 against the local mock Rapidgator, under Xvfb + openbox, via WebKitWebDriver.
 
-usage: e2e.py <mode> where mode = keyring | nokeyring | clip | api
+usage: e2e.py <mode> where mode = keyring | nokeyring | clip | api | pages
 (api: backend commands, outage hold, Japanese text, opener permissions; no keychain)
+(pages: link-list pages, page watches and AI renaming against the local mock page server and
+ mock AI providers (mock_server example prints MOCK_PAGES= and MOCK_AI=); commands are driven
+ through the webview, no keychain. Needs the app built with
+ `cargo build -p mydownloader --features tauri/custom-protocol` and the example built with
+ `cargo build -p mydownloader-core --example mock_server`)
 """
 import hashlib, json, os, re, shutil, signal, sqlite3, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(__file__))
@@ -39,7 +44,7 @@ def spawn(cmd, **kw):
 env = dict(os.environ, DISPLAY=DISPLAY, HOME=HOME, TAURI_WEBVIEW_AUTOMATION="true",
            PATH=BASE + "/bin:" + os.environ["PATH"], WEBKIT_DISABLE_COMPOSITING_MODE="1")
 env.pop("XDG_DATA_HOME", None)
-if MODE in ("nokeyring", "clip", "api"):
+if MODE in ("nokeyring", "clip", "api", "pages"):
     env.pop("DBUS_SESSION_BUS_ADDRESS", None)
 
 # fake xdg-open (records what the opener plugin asks for) and an app wrapper capturing stderr
@@ -56,8 +61,11 @@ time.sleep(1)
 spawn(["openbox"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 mock = spawn([MOCK, BASE + "/mock", "60"], stdout=subprocess.PIPE, text=True)
 api = mock.stdout.readline().strip().split("=", 1)[1]
-print("mock api:", api)
+pages_root = mock.stdout.readline().strip().split("=", 1)[1]
+ai_root = mock.stdout.readline().strip().split("=", 1)[1]
+print("mock api:", api, "pages:", pages_root, "ai:", ai_root)
 env["MYDOWNLOADER_API_BASE"] = api
+env["MYDOWNLOADER_AI_ANTHROPIC_BASE"] = ai_root
 manifest = {m["id"]: m for m in json.load(open(BASE + "/mock/manifest.json"))}
 spawn(["WebKitWebDriver", "--port=4444"], env=env, stdout=open(BASE + "/driver.log", "w"), stderr=subprocess.STDOUT)
 time.sleep(1)
@@ -218,12 +226,12 @@ def run_api_mode(a, w):
     xshot("20-japanese-links")
     w.js("document.querySelector('[role=dialog] button[aria-label=Close]')?.click()")
     time.sleep(0.5)
-    direct = w.invoke("check_links", text=jp)
+    direct = w.invoke("check_links", text=jp, destDir=None)["links"]
     ok(len(direct) == 3 and direct[0]["name"] == "backup-small.bin", f"check_links via IPC returns names without the Japanese tail: {[d['name'] for d in direct]}")
     for bad in ("relative/dir", "~nobody/x"):
         try:
             w.invoke("add_package", name="x", destDir=bad, password=None, autoStart=False,
-                     links=[{"url": "u", "fileId": "44444444444444444444444444444444", "name": "n", "size": 1, "relativeDir": ""}])
+                     links=[{"url": "u", "fileId": "44444444444444444444444444444444", "name": "n", "size": 1, "relativeDir": "", "sourceUrl": None}])
             ok(False, f"relative destination {bad!r} must be rejected")
         except RuntimeError as e:
             ok("full path" in str(e), f"relative destination rejected: {str(e)[:80]}")
@@ -323,6 +331,160 @@ def run_api_mode(a, w):
     ctl(f"failfile/0/{bad}/file/download")
     print("page-side IPC errors:", a.errs())
 
+
+def png_bytes(w=64, h=96):
+    import struct, zlib
+    raw = b"".join(b"\x00" + bytes(v for x in range(w) for v in ((x * 4) % 256, (y * 2) % 256, 128)) for y in range(h))
+    def chunk(t, d):
+        c = struct.pack(">I", len(d)) + t + d
+        return c + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+def zip_with_cover(path):
+    import zipfile
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as z:
+        z.writestr("002.png", png_bytes(48, 64))
+        z.writestr("001.png", png_bytes(64, 96))
+    return open(path, "rb").read()
+
+def http(method, url, body=None):
+    import urllib.request
+    r = urllib.request.Request(url, data=body, method=method)
+    return urllib.request.urlopen(r, timeout=20).read().decode()
+
+def page_html(title, ids):
+    links = "\n".join(f'<a href="https://rapidgator.net/file/{i}/x.zip.html?a=1&amp;b=2">{i}</a>' for i in ids)
+    return f'<html><head><meta charset="Shift_JIS"><title>{title}</title></head><body>{links}</body></html>'
+
+def run_pages_mode(a, w):
+    import urllib.parse
+    api_root = api.rsplit("/api/v2", 1)[0]
+    w.invoke("login", email="test@example.com", password="secret", code=None, remember=False)
+    ev_log = "window.__ev=[]; for (const n of ['watches:added','watches:changed','downloads:changed']) { const cb=window.__TAURI_INTERNALS__.transformCallback(e=>window.__ev.push([n,e.payload])); window.__TAURI_INTERNALS__.invoke('plugin:event|listen',{event:n,target:{kind:'Any'},handler:cb}); }"
+    w.js(ev_log)
+    dest = BASE + "/dest/pages"
+    os.makedirs(dest + "/Shelf", exist_ok=True)
+    open(dest + "/Shelf/[Author] Sample Saga v01 [Raw].zip", "wb").write(b"x")   # already owned: volume 1
+
+    def add_file(fid, name, data):
+        http("POST", f"{api_root}/ctl/addfile/{fid}/{urllib.parse.quote(name)}", data)
+    def set_page(name, html, enc="shift_jis"):
+        http("POST", f"{pages_root}/ctl/pageset/{name}?enc={enc}", html.encode())
+
+    # ---------------------------------------------------- 1. links from a page
+    for i, vol in (("4101", 1), ("4102", 2)):
+        add_file(i, f"Sample Saga 第{vol:02d}巻.zip", b"book-%s" % i.encode() * 300)
+    title = "Sample Saga 第1-2巻 [Raw] - スキャンまとめ"
+    set_page("list1", page_html(title, ["4101", "4102"]))
+    url1 = f"{pages_root}/p/list1"
+    res = w.invoke("check_links", text="読んでください " + url1, destDir=dest)
+    pg = res["pages"][0]
+    ok(pg["url"] == url1 and pg["error"] is None and pg["linkCount"] == 2, f"page read (Shift_JIS decoded): {pg}")
+    ok("スキャンまとめ" in pg["title"] and "[Raw]" in pg["title"] and "[Raw]" not in pg["cleanTitle"] and "第1-2巻" not in pg["cleanTitle"], f"title and clean title: {pg['title']!r} -> {pg['cleanTitle']!r}")
+    ls = res["links"]
+    ok(len(ls) == 2 and all(l["sourceUrl"] == url1 and l["status"] == "online" for l in ls), f"links carry sourceUrl: {[(l['fileId'], l['name']) for l in ls]}")
+    ok([l["titleKey"]["volume"] for l in ls] == ["1", "2"] and ls[0]["titleKey"]["title"] == "Sample Saga", f"title keys: {[l['titleKey'] for l in ls]}")
+    ok([l["existsLocally"] for l in ls] == [True, False], f"existsLocally (volume 1 exists under another name in a sub-folder): {[l['existsLocally'] for l in ls]}")
+    fe = w.invoke("find_existing", destDir=dest, keys=[l["titleKey"] for l in ls])
+    ok(fe == [True, False], f"find_existing agrees: {fe}")
+    bad = w.invoke("check_links", text=f"{pages_root}/p/missing", destDir=None)
+    ok(bad["links"] == [] and "404" in bad["pages"][0]["error"], f"unreadable page reported: {bad['pages'][0]['error']}")
+    pid = w.invoke("add_package", name=pg["cleanTitle"], destDir=dest + "/take", password=None, autoStart=True,
+                   links=[{"url": l["url"], "fileId": l["fileId"], "name": l["name"], "size": l["size"], "relativeDir": "", "sourceUrl": l["sourceUrl"]} for l in ls[1:]])
+    wait_done(w, ["Sample Saga 第02巻.zip"], 60)
+    ok(os.path.exists(dest + "/take/Sample Saga 第02巻.zip"), "download queued from a page link completed")
+
+    # ---------------------------------------------------- 2. a watch picks up an addition
+    set_page("list2", page_html("Tale of Pages 第1巻", ["4101"]))
+    url2 = f"{pages_root}/p/list2"
+    for call, kw in (("add_watch", dict(url=url2, destDir=dest + "/watched", intervalMinutes=5, downloadExisting=False)),):
+        try:
+            w.invoke(call, **kw); ok(False, "interval below 15 minutes must be rejected")
+        except RuntimeError as e:
+            ok("15 minutes" in str(e), f"minimum interval enforced by the backend: {e}")
+    wp = w.invoke("add_watch", url=url2, destDir=dest + "/watched", intervalMinutes=15, downloadExisting=False)
+    ok(wp["knownLinks"] == 1 and wp["addedLinks"] == 0 and wp["title"].startswith("Tale of Pages"), f"watch added, existing link only remembered: {wp}")
+    ok(len(packages(w)) == 1, "no download from the first read")
+    add_file("4103", "Tale of Pages 第02巻.zip", b"tale2" * 500)
+    set_page("list2", page_html("Tale of Pages 第1-2巻", ["4101", "4103"]))
+    wp = w.invoke("check_watch_now", id=wp["id"])
+    ok(wp["addedLinks"] == 1 and wp["knownLinks"] == 2 and wp["lastError"] is None, f"addition picked up: {wp}")
+    pk = packages(w)[-1]
+    ok(pk["name"] == "Tale of Pages" and [i["fileId"] for i in pk["items"]] == ["4103"], f"one package named from the clean title: {pk['name']!r}")
+    wait_done(w, ["Tale of Pages 第02巻.zip"], 60)
+    ok(os.path.exists(dest + "/watched/Tale of Pages 第02巻.zip"), "watched download auto-started and finished")
+    evs = w.js("return window.__ev")
+    added = [e[1] for e in evs if e[0] == "watches:added"]
+    ok(added and added[-1]["count"] == 1 and added[-1]["watchId"] == wp["id"], f"watches:added event: {added}")
+    ok(any(e[0] == "watches:changed" for e in evs), "watches:changed event")
+    wl = w.invoke("list_watches")
+    ok(len(wl) == 1 and wl[0]["id"] == wp["id"], "list_watches")
+    wp2 = w.invoke("update_watch", id=wp["id"], destDir=dest + "/watched", intervalMinutes=30, enabled=False)
+    ok(wp2["enabled"] is False and wp2["intervalMinutes"] == 30, "update_watch")
+    try:
+        w.invoke("check_watch_now", id=wp["id"]); ok(False, "a switched-off watch is not checked")
+    except RuntimeError as e:
+        ok("switched off" in str(e), f"disabled watch is not read: {e}")
+    hits = http("GET", f"{pages_root}/ctl/pagehits/list2")
+    w.invoke("remove_watch", id=wp["id"])
+    ok(w.invoke("list_watches") == [] and len(packages(w)) == 2, "remove_watch keeps the downloads")
+
+    # ---------------------------------------------------- 3. AI renaming through the mock providers
+    key = "sk-ant-E2E-SECRET-0123456789"
+    s = w.invoke("get_settings")
+    s["ai"].update(enabled=True, provider="anthropic", stagingDir=dest + "/_AI未処理")
+    w.invoke("set_settings", settings=s)
+    ok(w.invoke("get_ai_key_status") == {"anthropic": False, "openaiCompatible": False}, "no AI key at first")
+    try:
+        w.invoke("test_ai"); ok(False, "test_ai without a key must fail")
+    except RuntimeError as e:
+        ok("API key" in str(e), f"test_ai without key: {e}")
+    st = w.invoke("set_ai_key", provider="anthropic", key=key)
+    ok(st == {"anthropic": True, "openaiCompatible": False}, f"set_ai_key (session-only without a keychain): {st}")
+    w.invoke("test_ai"); ok(True, "test_ai reached the mock Anthropic endpoint")
+    log = json.loads(http("GET", f"{ai_root}/ctl/ai/log"))
+    ok(log and log[-1]["path"] == "/v1/messages" and log[-1]["headers"]["x-api-key"] == key and log[-1]["headers"]["anthropic-version"] == "2026-10-21", f"test request: {log[-1]['path']} (headers as specified)")
+    http("POST", f"{ai_root}/ctl/ai/book", json.dumps({"title": "Sample Saga", "volume": "3", "author": "Some Author", "publisher": "Sample Press", "confidence": 0.95}).encode())
+    zpath = BASE + "/scan_0042.zip"
+    add_file("4201", "scan_0042.zip", zip_with_cover(zpath))
+    w.invoke("add_package", name="scans", destDir=dest + "/ai", password=None, autoStart=True,
+             links=[{"url": "u", "fileId": "4201", "name": "scan_0042.zip", "size": os.path.getsize(zpath), "relativeDir": "", "sourceUrl": None}])
+    w.wait(lambda: item(w, "scan_0042.zip")["aiState"] in ("pending", "processing", "done", "failed") , 30, "ai state set")
+    w.wait(lambda: any(i["fileId"] == "4201" and i["aiState"] in ("done", "failed") for i in items(w)), 60, "AI step finished")
+    it = next(i for i in items(w) if i["fileId"] == "4201")
+    ok(it["aiState"] == "done" and it["name"] == "Sample Saga 第03巻.zip", f"renamed from the cover: {it['name']!r} state={it['aiState']} err={it['aiError']}")
+    ok(os.path.exists(dest + "/ai/Sample Saga 第03巻.zip") and not os.path.exists(dest + "/_AI未処理/scan_0042.zip"), "moved out of the staging folder to the final folder")
+    log = json.loads(http("GET", f"{ai_root}/ctl/ai/log"))
+    ok(log[-1]["hasImage"] and log[-1]["headers"]["x-api-key"] == key, "the cover image was sent with the key header")
+    # a low-confidence reading stays in staging with a readable error, then resolved by hand
+    http("POST", f"{ai_root}/ctl/ai/book", json.dumps({"title": "Blurry", "volume": "", "author": "", "publisher": "", "confidence": 0.1}).encode())
+    add_file("4202", "scan_0043.zip", zip_with_cover(BASE + "/scan_0043.zip"))
+    w.invoke("add_package", name="scans2", destDir=dest + "/ai", password=None, autoStart=True,
+             links=[{"url": "u", "fileId": "4202", "name": "scan_0043.zip", "size": os.path.getsize(BASE + "/scan_0043.zip"), "relativeDir": "", "sourceUrl": None}])
+    w.wait(lambda: any(i["fileId"] == "4202" and i["aiState"] == "failed" for i in items(w)), 60, "low confidence fails")
+    it = next(i for i in items(w) if i["fileId"] == "4202")
+    ok("not sure" in it["aiError"] and os.path.exists(dest + "/_AI未処理/scan_0043.zip"), f"left in staging with a readable error: {it['aiError'][:90]!r}")
+    w.invoke("ai_resolve_item", id=it["id"], info={"title": "Typed Title", "volume": "7", "author": "", "publisher": "", "confidence": 1})
+    it = next(i for i in items(w) if i["fileId"] == "4202")
+    ok(it["aiState"] == "done" and os.path.exists(dest + "/ai/Typed Title 第07巻.zip"), f"ai_resolve_item finished it by hand: {it['name']}")
+    # the other protocol
+    s = w.invoke("get_settings"); s["ai"].update(provider="openai_compatible", openaiBaseUrl=ai_root + "/v1", openaiModel="local-model")
+    w.invoke("set_settings", settings=s)
+    http("POST", f"{ai_root}/ctl/ai/book", json.dumps({"title": "Local Model Tale", "volume": "", "author": "", "publisher": "", "confidence": 0.9}).encode())
+    add_file("4203", "scan_0044.zip", zip_with_cover(BASE + "/scan_0044.zip"))
+    w.invoke("add_package", name="scans3", destDir=dest + "/ai", password=None, autoStart=True,
+             links=[{"url": "u", "fileId": "4203", "name": "scan_0044.zip", "size": os.path.getsize(BASE + "/scan_0044.zip"), "relativeDir": "", "sourceUrl": None}])
+    w.wait(lambda: any(i["fileId"] == "4203" and i["aiState"] in ("done", "failed") for i in items(w)), 60, "openai-compatible step finished")
+    it = next(i for i in items(w) if i["fileId"] == "4203")
+    ok(it["aiState"] == "done" and os.path.exists(dest + "/ai/Local Model Tale.zip"), f"OpenAI-compatible provider (no key): {it['name']} {it['aiError']}")
+    log = json.loads(http("GET", f"{ai_root}/ctl/ai/log"))
+    ok(log[-1]["path"] == "/v1/chat/completions" and "authorization" not in log[-1]["headers"], "no Authorization header without a stored key")
+    # nothing secret on disk or in the app log
+    hits = subprocess.run(f"grep -rIl -e {key} -e E2E-SECRET {DATA} || true", shell=True, capture_output=True, text=True).stdout
+    ok(hits.strip() == "", "the AI key is not in the data directory")
+    ok(key not in open(APPLOG).read(), "the AI key is not in the app's stderr log")
+    print("page-side IPC errors:", a.errs())
+
 # ===================================================================== run
 try:
     a = App(); w = a.start()
@@ -336,6 +498,9 @@ try:
         packages = lambda w: w.invoke("list_packages")
         clip_phase(a, w); print("CLIP PASS"); raise SystemExit(0)
 
+    if MODE == "pages":
+        run_pages_mode(a, w)
+        print("PAGES PASS", sum(1 for r in results if r[0]), "checks"); raise SystemExit(0)
     if MODE == "api":
         run_api_mode(a, w)
         print("API PASS", sum(1 for r in results if r[0]), "checks"); raise SystemExit(0)
@@ -365,7 +530,7 @@ try:
 
     if MODE == "nokeyring":
         # the session works without a keychain, and nothing secret was written to disk
-        res = w.invoke("check_links", text="https://rapidgator.net/file/11111111111111111111111111111111/backup-small.bin.html")
+        res = w.invoke("check_links", text="https://rapidgator.net/file/11111111111111111111111111111111/backup-small.bin.html", destDir=None)["links"]
         ok(res[0]["status"] == "online", "API calls work in the keychain-less session")
         hits = subprocess.run(f"grep -rIl -e secret -e tok0 {DATA} || true", shell=True, capture_output=True, text=True).stdout
         ok(hits.strip() == "", "password/token string not found anywhere in the data directory")

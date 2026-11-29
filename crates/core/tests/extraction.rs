@@ -30,6 +30,14 @@ impl Extractor for Fake {
             })
             .collect()
     }
+    fn read_cover(
+        &self,
+        _set: &ArchiveSet,
+        _passwords: &[String],
+        _max_bytes: u64,
+    ) -> Result<Option<CoverImage>, ExtractError> {
+        Ok(None)
+    }
     fn extract(
         &self,
         set: &ArchiveSet,

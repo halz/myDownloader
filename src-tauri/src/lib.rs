@@ -35,6 +35,19 @@ fn apply_debug_overrides(cfg: &mut CoreConfig) {
             cfg.api_base = Some(base);
         }
     }
+    // Local mocks of the AI providers, for tests of the running app.
+    if let Ok(base) = std::env::var("MYDOWNLOADER_AI_ANTHROPIC_BASE") {
+        if !base.trim().is_empty() {
+            eprintln!("myDownloader (debug build): Anthropic base overridden to {base}");
+            cfg.ai_endpoints.anthropic_base = Some(base);
+        }
+    }
+    if let Ok(base) = std::env::var("MYDOWNLOADER_AI_OPENAI_BASE") {
+        if !base.trim().is_empty() {
+            eprintln!("myDownloader (debug build): OpenAI-compatible base overridden to {base}");
+            cfg.ai_endpoints.openai_base = Some(base);
+        }
+    }
 }
 
 #[cfg(not(debug_assertions))]
@@ -108,12 +121,14 @@ pub fn run() {
             let data_dir = path.app_data_dir()?;
             let log_dir = path.app_log_dir()?;
             let credentials = Arc::new(secrets::KeychainStore::system());
+            let ai_keys = Arc::new(secrets::AiKeychain::system());
             let mut cfg = CoreConfig::new(
                 data_dir,
                 log_dir,
                 credentials,
                 default_download_dir(&handle),
             );
+            cfg.ai_keys = ai_keys;
             apply_debug_overrides(&mut cfg);
             let core = match tauri::async_runtime::block_on(Core::open(cfg)) {
                 Ok(core) => core,
@@ -148,6 +163,17 @@ pub fn run() {
             commands::login,
             commands::logout,
             commands::check_links,
+            commands::find_existing,
+            commands::list_watches,
+            commands::add_watch,
+            commands::update_watch,
+            commands::remove_watch,
+            commands::check_watch_now,
+            commands::get_ai_key_status,
+            commands::set_ai_key,
+            commands::test_ai,
+            commands::ai_retry_items,
+            commands::ai_resolve_item,
             commands::add_package,
             commands::list_packages,
             commands::start_items,

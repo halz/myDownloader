@@ -4,18 +4,26 @@
 //! call the async command methods and consume [`CoreEvent`]s from
 //! [`Core::subscribe`].
 
+pub mod ai;
 pub mod api;
 mod core;
 mod db;
 mod engine;
 pub mod error;
+mod existing;
 pub mod extract;
 pub mod links;
+mod pages;
+mod plan;
+mod rules;
 pub mod session;
+pub mod titlekey;
 mod transfer;
 pub mod types;
 pub mod util;
+mod watch;
 
+pub use crate::ai::{AiEndpoints, KeyStore, MemoryKeyStore};
 pub use crate::core::{Core, CoreConfig, RevealTarget, Tuning};
 pub use crate::extract::{Extractor, RealExtractor};
 pub use crate::session::{CredentialStore, MemoryCredentialStore, StoredCredentials};

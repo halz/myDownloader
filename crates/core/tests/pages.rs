@@ -1,0 +1,412 @@
+mod common;
+use common::web::*;
+use common::*;
+use mydownloader_core::*;
+
+fn rg(id: &str, name: &str) -> String {
+    format!("https://rapidgator.net/file/{id}/{name}.html")
+}
+
+fn add_files(env: &Env, files: &[(&str, &str)]) {
+    for (id, name) in files {
+        env.mock.state.add_file(id, name, payload(2000, 1));
+    }
+}
+
+#[tokio::test]
+async fn page_in_shift_jis_with_entities_yields_links_and_titles() {
+    let env = setup(Opts::default()).await;
+    let pages = start_pages().await;
+    add_files(
+        &env,
+        &[
+            ("5001", "サンプル物語 第01巻.zip"),
+            ("5002", "サンプル物語 第02巻.zip"),
+            ("5003", "サンプル物語 第03巻.zip"),
+        ],
+    );
+    let html = format!(
+        "<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=Shift_JIS\">\
+         <title>サンプル物語 第1-3巻 &amp; おまけ [Raw]</title></head><body>\
+         <a href=\"{}?ref=a&amp;b=1\">v1</a>\n<p>{}</p>\
+         <a href='https://rapidgator.net/file/5003/x.zip.html&quot;>x'>3</a></body></html>",
+        rg("5001", "a.zip"),
+        "https://rapidgator.net/file/5002/b.zip.html",
+    );
+    let (bytes, _, _) = encoding_rs::SHIFT_JIS.encode(&html);
+    // no charset in the header: the <meta> decides
+    pages.set("sjis", PageSpec::bytes("text/html", bytes.into_owned()));
+    let url = pages.url("sjis");
+    let res = env.core.check_links(&url, None).await.unwrap();
+    assert_eq!(res.pages.len(), 1);
+    let p = &res.pages[0];
+    assert_eq!(p.url, url);
+    assert_eq!(p.title, "サンプル物語 第1-3巻 & おまけ [Raw]");
+    assert_eq!(p.clean_title, "サンプル物語 & おまけ");
+    assert_eq!(p.link_count, 3);
+    assert!(p.error.is_none());
+    assert_eq!(res.links.len(), 3);
+    for l in &res.links {
+        assert_eq!(l.source_url.as_deref(), Some(url.as_str()));
+        assert_eq!(l.status, LinkStatus::Online);
+        let k = l.title_key.as_ref().expect("title key");
+        assert_eq!(k.title, "サンプル物語");
+    }
+    assert_eq!(
+        res.links
+            .iter()
+            .map(|l| l.title_key.clone().unwrap().volume)
+            .collect::<Vec<_>>(),
+        vec!["1", "2", "3"]
+    );
+    // the request was a plain GET with our user agent and no cookies
+    let uas = pages.state.user_agents.lock().unwrap().clone();
+    assert_eq!(uas.len(), 1);
+    assert!(uas[0].starts_with("myDownloader/"), "{uas:?}");
+    assert_eq!(*pages.state.cookies.lock().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn euc_jp_header_charset_and_numeric_entities() {
+    let env = setup(Opts::default()).await;
+    let pages = start_pages().await;
+    add_files(&env, &[("5101", "a.zip")]);
+    let html = "<title>日本語のページ</title><a href=\"https://rapidgator.net/&#102;ile/5101/a.zip.html\">x</a>\
+                https&#58;//rapidgator.net/file/5101";
+    let (bytes, _, _) = encoding_rs::EUC_JP.encode(html);
+    pages.set(
+        "euc",
+        PageSpec::bytes("text/html; charset=EUC-JP", bytes.into_owned()),
+    );
+    let res = env.core.check_links(&pages.url("euc"), None).await.unwrap();
+    assert_eq!(res.pages[0].title, "日本語のページ");
+    assert_eq!(res.links.len(), 1, "{:?}", res.links);
+    assert_eq!(res.pages[0].link_count, 1);
+}
+
+#[tokio::test]
+async fn no_links_and_error_pages() {
+    let env = setup(Opts::default()).await;
+    let pages = start_pages().await;
+    pages.set(
+        "empty",
+        PageSpec::html("<title>Nothing here</title><p>hi</p>"),
+    );
+    pages.set("gone", PageSpec::status(404));
+    pages.set("forbidden", PageSpec::status(403));
+    pages.set("boom", PageSpec::status(500));
+    pages.set(
+        "pdf",
+        PageSpec::bytes(
+            "application/pdf",
+            b"%PDF-1.4 https://rapidgator.net/file/5201".to_vec(),
+        ),
+    );
+    pages.set(
+        "img",
+        PageSpec::bytes("image/png", vec![0x89, b'P', b'N', b'G']),
+    );
+    let text = ["empty", "gone", "forbidden", "boom", "pdf", "img"]
+        .iter()
+        .map(|n| pages.url(n))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let res = env.core.check_links(&text, None).await.unwrap();
+    assert!(res.links.is_empty());
+    assert_eq!(res.pages.len(), 6);
+    assert_eq!(res.pages[0].error, None);
+    assert_eq!(res.pages[0].link_count, 0);
+    assert_eq!(res.pages[0].title, "Nothing here");
+    assert!(res.pages[1].error.as_deref().unwrap().contains("404"));
+    assert!(res.pages[2].error.as_deref().unwrap().contains("403"));
+    assert!(res.pages[2].error.as_deref().unwrap().contains("login"));
+    assert!(res.pages[3].error.as_deref().unwrap().contains("500"));
+    assert!(res.pages[4]
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("not a web page"));
+    assert!(res.pages[5]
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("not a web page"));
+}
+
+#[tokio::test]
+async fn unreachable_page_reports_an_error_and_other_pages_still_work() {
+    let env = setup(Opts::default()).await;
+    let pages = start_pages().await;
+    add_files(&env, &[("5301", "a.zip")]);
+    pages.set(
+        "ok",
+        PageSpec::html(&format!("<a href=\"{}\">x</a>", rg("5301", "a.zip"))),
+    );
+    let text = format!("http://127.0.0.1:1/nothing {}", pages.url("ok"));
+    let res = env.core.check_links(&text, None).await.unwrap();
+    assert!(res.pages[0].error.as_deref().unwrap().contains("connect"));
+    assert_eq!(res.pages[1].link_count, 1);
+    assert_eq!(res.links.len(), 1);
+}
+
+#[tokio::test]
+async fn body_size_cap() {
+    let env = setup(Opts::default()).await;
+    let pages = start_pages().await;
+    let mut big = b"<title>big</title>".to_vec();
+    big.resize(5 * 1024 * 1024, b' ');
+    big.extend_from_slice(b"https://rapidgator.net/file/5401");
+    pages.set("big", PageSpec::bytes("text/html", big));
+    let mut ok = b"<title>just fits</title>".to_vec();
+    ok.resize(3 * 1024 * 1024, b' ');
+    pages.set("fits", PageSpec::bytes("text/html", ok));
+    let res = env
+        .core
+        .check_links(&format!("{} {}", pages.url("big"), pages.url("fits")), None)
+        .await
+        .unwrap();
+    assert!(res.pages[0]
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("larger than 4 MiB"));
+    assert_eq!(res.pages[1].error, None);
+    assert_eq!(res.pages[1].title, "just fits");
+}
+
+#[tokio::test]
+async fn redirects_are_followed_up_to_a_limit() {
+    let env = setup(Opts::default()).await;
+    let pages = start_pages().await;
+    add_files(&env, &[("5501", "a.zip")]);
+    pages.set(
+        "final",
+        PageSpec::html(&format!("<title>T</title>{}", rg("5501", "a.zip"))),
+    );
+    pages.set("r3", PageSpec::redirect(&pages.url("final")));
+    pages.set("r2", PageSpec::redirect(&pages.url("r3")));
+    pages.set("r1", PageSpec::redirect(&pages.url("r2")));
+    let res = env.core.check_links(&pages.url("r1"), None).await.unwrap();
+    assert_eq!(res.pages[0].link_count, 1, "{:?}", res.pages[0]);
+    // a loop never ends: the limit stops it
+    pages.set("loop-a", PageSpec::redirect(&pages.url("loop-b")));
+    pages.set("loop-b", PageSpec::redirect(&pages.url("loop-a")));
+    let res = env
+        .core
+        .check_links(&pages.url("loop-a"), None)
+        .await
+        .unwrap();
+    assert!(
+        res.pages[0].error.as_deref().unwrap().contains("redirect"),
+        "{:?}",
+        res.pages[0]
+    );
+    assert!(pages.hits("loop-a") + pages.hits("loop-b") <= 8);
+    // a redirect to a non-http scheme is not followed
+    pages.set("ftp", PageSpec::redirect("ftp://example.invalid/x"));
+    let res = env.core.check_links(&pages.url("ftp"), None).await.unwrap();
+    assert!(res.pages[0].error.is_some());
+}
+
+#[tokio::test]
+async fn shorteners_are_not_followed_and_pasted_links_come_first() {
+    let env = setup(Opts::default()).await;
+    let pages = start_pages().await;
+    let other = start_pages().await;
+    add_files(
+        &env,
+        &[("5601", "a.zip"), ("5602", "b.zip"), ("5603", "c.zip")],
+    );
+    other.set("short", PageSpec::html(&rg("5699", "never.zip")));
+    pages.set(
+        "list",
+        PageSpec::html(&format!(
+            "<a href=\"{}\">protected</a> {} {}",
+            other.url("short"),
+            rg("5602", "b.zip"),
+            rg("5601", "a.zip"),
+        )),
+    );
+    let text = format!(
+        "{}\n{}",
+        pages.url("list"),
+        "https://rapidgator.net/file/5601"
+    );
+    let res = env.core.check_links(&text, None).await.unwrap();
+    assert_eq!(
+        other.hits("short"),
+        0,
+        "the protector link must not be followed"
+    );
+    assert_eq!(res.pages[0].link_count, 2);
+    let ids: Vec<&str> = res.links.iter().map(|l| l.file_id.as_str()).collect();
+    assert_eq!(ids, vec!["5601", "5602"]);
+    // pasted first, so it has no source; the page's other link has
+    assert_eq!(res.links[0].source_url, None);
+    assert_eq!(
+        res.links[1].source_url.as_deref(),
+        Some(pages.url("list").as_str())
+    );
+}
+
+#[tokio::test]
+async fn only_a_few_pages_are_read_per_call() {
+    let env = setup(Opts::default()).await;
+    let pages = start_pages().await;
+    for i in 0..10 {
+        pages.set(&format!("n{i}"), PageSpec::html("<title>x</title>"));
+    }
+    let text = (0..10)
+        .map(|i| pages.url(&format!("n{i}")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let res = env.core.check_links(&text, None).await.unwrap();
+    assert_eq!(res.pages.len(), 10);
+    assert!((0..8).all(|i| res.pages[i].error.is_none()));
+    assert!(res.pages[8].error.as_deref().unwrap().contains("first 8"));
+    assert_eq!(pages.hits("n9"), 0);
+}
+
+#[tokio::test]
+async fn exists_locally_and_find_existing() {
+    let env = setup(Opts::default()).await;
+    let pages = start_pages().await;
+    add_files(
+        &env,
+        &[
+            ("5701", "Sample Saga 第01巻.zip"),
+            ("5702", "Sample Saga 第02巻.zip"),
+            ("5703", "Sample Saga Gaiden 第02巻.zip"),
+            ("5704", "Other Tale v10.cbz"),
+        ],
+    );
+    pages.set(
+        "l",
+        PageSpec::html(&format!(
+            "{} {} {} {}",
+            rg("5701", "x.zip"),
+            rg("5702", "x.zip"),
+            rg("5703", "x.zip"),
+            rg("5704", "x.zip")
+        )),
+    );
+    // the destination already holds volume 1 (renamed) and a folder for volume 10
+    let dest = env.dest();
+    std::fs::create_dir_all(dest.join("Manga/Other Tale 第10巻")).unwrap();
+    std::fs::write(dest.join("Manga/[Author] Sample Saga v01 [Raw].rar"), b"x").unwrap();
+    let res = env
+        .core
+        .check_links(&pages.url("l"), Some(&env.dest_str()))
+        .await
+        .unwrap();
+    let got: Vec<(String, bool)> = res
+        .links
+        .iter()
+        .map(|l| (l.file_id.clone(), l.exists_locally))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("5701".into(), true),
+            ("5702".into(), false),
+            ("5703".into(), false),
+            ("5704".into(), true)
+        ]
+    );
+    // without a destination nothing is known to exist
+    let res = env.core.check_links(&pages.url("l"), None).await.unwrap();
+    assert!(res.links.iter().all(|l| !l.exists_locally));
+    // find_existing is the same local check
+    let keys = vec![
+        TitleKey {
+            title: "sample saga".into(),
+            volume: "1".into(),
+        },
+        TitleKey {
+            title: "Sample Saga".into(),
+            volume: "2".into(),
+        },
+        TitleKey {
+            title: "Other Tale".into(),
+            volume: "10".into(),
+        },
+    ];
+    assert_eq!(
+        env.core.find_existing(&env.dest_str(), keys).await.unwrap(),
+        vec![true, false, true]
+    );
+    // another destination: nothing there
+    let other = env.dir.path().join("elsewhere");
+    assert_eq!(
+        env.core
+            .find_existing(
+                &other.to_string_lossy(),
+                vec![TitleKey {
+                    title: "Sample Saga".into(),
+                    volume: "1".into()
+                }]
+            )
+            .await
+            .unwrap(),
+        vec![false]
+    );
+}
+
+#[tokio::test]
+async fn skip_existing_also_looks_at_the_download_list_and_staging() {
+    let env = setup(Opts {
+        tweak: Some(Box::new(|s| {
+            s.ai.staging_dir = "/nonexistent-root-for-test/staging".into();
+        })),
+        ..Default::default()
+    })
+    .await;
+    add_files(
+        &env,
+        &[
+            ("5801", "Listed Book 第05巻.zip"),
+            ("5802", "Unlisted Book 第01巻.zip"),
+        ],
+    );
+    // an item with that key is already in the list (paused, not started)
+    env.add(
+        vec![env.link("5801", "[x] Listed Book v5 [Raw].zip", Some(2000))],
+        false,
+    )
+    .await;
+    let text = "https://rapidgator.net/file/5801 https://rapidgator.net/file/5802";
+    let res = env
+        .core
+        .check_links(text, Some(&env.dest_str()))
+        .await
+        .unwrap();
+    assert!(res.links[0].exists_locally, "{:?}", res.links[0]);
+    assert!(!res.links[1].exists_locally);
+    // switched off: the list is not consulted
+    let mut s = env.core.get_settings();
+    s.skip_existing = false;
+    env.core.set_settings(s).unwrap();
+    let res = env
+        .core
+        .check_links(text, Some(&env.dest_str()))
+        .await
+        .unwrap();
+    assert!(!res.links[0].exists_locally);
+    // staging folder counts when AI renaming is on
+    let staging = env.dir.path().join("staging");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::write(staging.join("Unlisted Book 第01巻.zip"), b"x").unwrap();
+    let mut s = env.core.get_settings();
+    s.skip_existing = true;
+    s.ai.enabled = true;
+    s.ai.provider = AiProvider::OpenaiCompatible;
+    s.ai.openai_model = "m".into();
+    s.ai.staging_dir = staging.to_string_lossy().into_owned();
+    env.core.set_settings(s).unwrap();
+    let res = env
+        .core
+        .check_links(text, Some(&env.dest_str()))
+        .await
+        .unwrap();
+    assert!(res.links[1].exists_locally);
+}

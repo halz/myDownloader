@@ -29,7 +29,8 @@ function WatchCard({ w, onRemove }: { w: WatchPage; onRemove: (w: WatchPage) => 
   const toast = useUi((s) => s.toast);
   const openWatchDialog = useUi((s) => s.openWatchDialog);
   const [checking, setChecking] = useState(false);
-  const [toggling, setToggling] = useState(false);
+  /** The value being saved, shown at once until the list refreshes. */
+  const [pendingEnabled, setPendingEnabled] = useState<boolean | null>(null);
 
   const checkNow = async () => {
     setChecking(true);
@@ -39,10 +40,10 @@ function WatchCard({ w, onRemove }: { w: WatchPage; onRemove: (w: WatchPage) => 
     void refreshWatches();
   };
   const toggle = async (enabled: boolean) => {
-    setToggling(true);
+    setPendingEnabled(enabled);
     await run(() => invoke('update_watch', { id: w.id, destDir: w.destDir, intervalMinutes: w.intervalMinutes, enabled }));
-    setToggling(false);
-    void refreshWatches();
+    await refreshWatches();
+    setPendingEnabled(null);
   };
 
   return (
@@ -60,7 +61,7 @@ function WatchCard({ w, onRemove }: { w: WatchPage; onRemove: (w: WatchPage) => 
           </div>
         </div>
         <label className="flex shrink-0 items-center gap-1.5">
-          <input type="checkbox" role="switch" checked={w.enabled} disabled={toggling} onChange={(e) => void toggle(e.target.checked)} aria-label={`${t('watch.field.enabled')}: ${w.title || w.url}`} />
+          <input type="checkbox" role="switch" checked={pendingEnabled ?? w.enabled} onChange={(e) => void toggle(e.target.checked)} aria-label={`${t('watch.field.enabled')}: ${w.title || w.url}`} />
           {t('watch.field.enabled')}
         </label>
       </div>
@@ -70,8 +71,8 @@ function WatchCard({ w, onRemove }: { w: WatchPage; onRemove: (w: WatchPage) => 
           <span className="min-w-0 break-words">{t('watch.lastError', { error: w.lastError })}</span>
         </div>
       )}
-      <dl className="m-0 grid grid-cols-[repeat(auto-fit,minmax(150px,1fr))] gap-x-4 gap-y-1 border-t border-line/60 px-4 py-2 text-[12px]">
-        <div className="min-w-0 [grid-column:span_2]">
+      <dl className="m-0 grid grid-cols-[minmax(0,2fr)_repeat(4,minmax(0,1fr))] gap-x-4 gap-y-1 border-t border-line/60 px-4 py-2 text-[12px]">
+        <div className="min-w-0">
           <dt className="text-muted">{t('dest.label')}</dt>
           <dd className="selectable m-0 truncate" title={w.destDir}>
             {w.destDir}

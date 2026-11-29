@@ -1,12 +1,15 @@
 //! The facade the Tauri shell talks to.
 
+use crate::ai::{AiEndpoints, AiHub, KeyStore, MemoryKeyStore};
 use crate::api::*;
 use crate::db::{Db, NewItem};
 use crate::engine::Engine;
 pub use crate::engine::Tuning;
 use crate::extract::{Extractor, RealExtractor};
 use crate::links::{extract_links, ParsedLink};
+use crate::pages::{fetch_page, page_urls, PageClient, PageOutcome};
 use crate::session::{CredentialStore, Session};
+use crate::titlekey::{key_id, title_key};
 use crate::types::*;
 use crate::util::now_secs;
 use std::collections::{HashSet, VecDeque};
@@ -28,6 +31,10 @@ pub struct CoreConfig {
     /// `None` = the real extractor crate.
     pub extractor: Option<Arc<dyn Extractor>>,
     pub tuning: Tuning,
+    /// API keys for the AI providers (the shell uses the OS keychain).
+    pub ai_keys: Arc<dyn KeyStore>,
+    /// Endpoint overrides for tests and debug builds.
+    pub ai_endpoints: AiEndpoints,
 }
 
 impl CoreConfig {
@@ -45,6 +52,8 @@ impl CoreConfig {
             default_dest_dir: default_dest_dir.into(),
             extractor: None,
             tuning: Tuning::default(),
+            ai_keys: Arc::new(MemoryKeyStore::new()),
+            ai_endpoints: AiEndpoints::default(),
         }
     }
 }
@@ -56,12 +65,15 @@ impl Drop for Guard {
     }
 }
 
-struct Inner {
-    engine: Arc<Engine>,
-    session: Arc<Session>,
-    db: Arc<Db>,
+pub(crate) struct Inner {
+    pub(crate) engine: Arc<Engine>,
+    pub(crate) session: Arc<Session>,
+    pub(crate) db: Arc<Db>,
     api_log: ApiLog,
     log_dir: PathBuf,
+    pub(crate) pages: PageClient,
+    /// One watch check at a time.
+    pub(crate) watch_lock: tokio::sync::Mutex<()>,
     _guard: Guard,
 }
 
@@ -69,7 +81,7 @@ struct Inner {
 /// losing resumable progress); [`Core::shutdown`] does so gracefully.
 #[derive(Clone)]
 pub struct Core {
-    inner: Arc<Inner>,
+    pub(crate) inner: Arc<Inner>,
 }
 
 type R<T> = std::result::Result<T, String>;
@@ -133,11 +145,11 @@ fn clean_path(p: &Path) -> PathBuf {
     out
 }
 
-fn norm_dest(dest: &str) -> R<String> {
+pub(crate) fn norm_dest(dest: &str) -> R<String> {
     expand_dest(dest, home_dir().as_deref())
 }
 
-fn file_url(id: &str) -> String {
+pub(crate) fn file_url(id: &str) -> String {
     format!("https://rapidgator.net/file/{id}")
 }
 
@@ -246,6 +258,13 @@ impl Core {
             .extractor
             .clone()
             .unwrap_or_else(|| Arc::new(RealExtractor));
+        let ai = AiHub::new(
+            cfg.ai_keys.clone(),
+            &cfg.ai_endpoints,
+            cfg.tuning.ai_retry_base,
+            cfg.tuning.ai_max_retry_wait,
+            cfg.tuning.ai_force_copy,
+        );
         let engine = Engine::new(
             db.clone(),
             session.clone(),
@@ -254,19 +273,23 @@ impl Core {
             settings,
             extractor,
             cfg.tuning.clone(),
+            ai,
         );
         engine.start();
+        engine.ai_resume();
         let guard = Guard(engine.root.clone());
-        Ok(Core {
-            inner: Arc::new(Inner {
-                engine,
-                session,
-                db,
-                api_log,
-                log_dir: cfg.log_dir,
-                _guard: guard,
-            }),
-        })
+        let inner = Arc::new(Inner {
+            engine,
+            session,
+            db,
+            api_log,
+            log_dir: cfg.log_dir,
+            pages: PageClient::new(std::time::Duration::from_secs(20)),
+            watch_lock: tokio::sync::Mutex::new(()),
+            _guard: guard,
+        });
+        crate::watch::start(&inner, cfg.tuning.watch_tick);
+        Ok(Core { inner })
     }
 
     /// Events as `{event, payload}` values; see [`CoreEvent`].
@@ -342,7 +365,8 @@ impl Core {
 
     // ------------------------------------------------------ link grabber
 
-    pub async fn check_links(&self, text: &str) -> R<Vec<CheckedLink>> {
+    pub async fn check_links(&self, text: &str, dest_dir: Option<&str>) -> R<LinkCheckResult> {
+        #[allow(clippy::large_enum_variant)]
         enum Slot {
             Pending(usize),
             Done(CheckedLink),
@@ -351,11 +375,51 @@ impl Core {
             id: String,
             url: String,
             hint: Option<String>,
+            source: Option<String>,
+        }
+        // Pasted links first, then the links found on pages.
+        let mut found: Vec<(ParsedLink, Option<String>)> =
+            extract_links(text).into_iter().map(|l| (l, None)).collect();
+        let mut pages: Vec<PageInfo> = vec![];
+        for (n, url) in page_urls(text).into_iter().enumerate() {
+            if n >= crate::pages::MAX_PAGES_PER_CALL {
+                pages.push(PageInfo {
+                    url,
+                    title: String::new(),
+                    clean_title: String::new(),
+                    link_count: 0,
+                    error: Some(format!(
+                        "Only the first {} pages are read at once",
+                        crate::pages::MAX_PAGES_PER_CALL
+                    )),
+                });
+                continue;
+            }
+            match fetch_page(&self.inner.pages, &url, None).await {
+                Ok(PageOutcome::Page(p)) => {
+                    pages.push(PageInfo {
+                        url: url.clone(),
+                        title: p.title.clone(),
+                        clean_title: p.clean_title.clone(),
+                        link_count: p.links.len() as u32,
+                        error: None,
+                    });
+                    found.extend(p.links.into_iter().map(|l| (l, Some(url.clone()))));
+                }
+                Ok(PageOutcome::NotModified) => unreachable!("no validators were sent"),
+                Err(e) => pages.push(PageInfo {
+                    url,
+                    title: String::new(),
+                    clean_title: String::new(),
+                    link_count: 0,
+                    error: Some(e),
+                }),
+            }
         }
         let mut seen: HashSet<String> = HashSet::new();
         let mut slots: Vec<Slot> = vec![];
         let mut pend: Vec<Pend> = vec![];
-        for l in extract_links(text) {
+        for (l, source) in found {
             match l {
                 ParsedLink::File { id, url, name } => {
                     if seen.insert(id.clone()) {
@@ -364,6 +428,7 @@ impl Core {
                             id,
                             url,
                             hint: name,
+                            source,
                         });
                     }
                 }
@@ -385,6 +450,9 @@ impl Core {
                                 status: LinkStatus::Online,
                                 relative_dir: f.rel_dir,
                                 error: None,
+                                source_url: source.clone(),
+                                title_key: None,
+                                exists_locally: false,
                             }));
                         }
                     }
@@ -397,6 +465,9 @@ impl Core {
                         status: LinkStatus::Unknown,
                         relative_dir: String::new(),
                         error: Some(e.details),
+                        source_url: source,
+                        title_key: None,
+                        exists_locally: false,
                     })),
                 },
             }
@@ -428,6 +499,9 @@ impl Core {
                     status: LinkStatus::Unknown,
                     relative_dir: String::new(),
                     error: None,
+                    source_url: p.source.clone(),
+                    title_key: None,
+                    exists_locally: false,
                 };
                 match &res {
                     Err(e) if e.is_session_error() => return Err(e.details.clone()),
@@ -456,11 +530,125 @@ impl Core {
                 results[b * 25 + i] = Some(link);
             }
         }
-        Ok(slots
+        let mut links: Vec<CheckedLink> = slots
             .into_iter()
             .map(|s| match s {
                 Slot::Done(l) => l,
                 Slot::Pending(i) => results[i].take().expect("checked"),
+            })
+            .collect();
+        self.annotate(&mut links, dest_dir).await;
+        Ok(LinkCheckResult { links, pages })
+    }
+
+    /// Fills `titleKey` and `existsLocally`.
+    pub(crate) async fn annotate(&self, links: &mut [CheckedLink], dest_dir: Option<&str>) {
+        let settings = self.eng().settings();
+        let base = dest_dir
+            .filter(|d| !d.trim().is_empty())
+            .and_then(|d| norm_dest(d).ok());
+        for l in links.iter_mut() {
+            l.title_key = l.name.as_deref().and_then(title_key);
+        }
+        // The folders each link would go to (rules may redirect).
+        let mut dirs_of: Vec<Vec<PathBuf>> = vec![];
+        let mut all_dirs: HashSet<PathBuf> = HashSet::new();
+        for l in links.iter() {
+            let mut dirs: Vec<PathBuf> = vec![];
+            if let (Some(b), Some(name)) = (&base, &l.name) {
+                dirs.push(PathBuf::from(b));
+                let plan = crate::plan::plan_item(
+                    &settings,
+                    "",
+                    Path::new(b),
+                    name,
+                    "",
+                    l.source_url.as_deref(),
+                );
+                if plan.ai_state == AiState::None && !plan.dest_dir.is_empty() {
+                    let p = PathBuf::from(&plan.dest_dir);
+                    // Rules decide the base; the grouping folder is below it.
+                    let p = if settings.group_by_work_title {
+                        p.parent().map(Path::to_path_buf).unwrap_or(p)
+                    } else {
+                        p
+                    };
+                    if !dirs.contains(&p) {
+                        dirs.push(p);
+                    }
+                }
+            }
+            all_dirs.extend(dirs.iter().cloned());
+            dirs_of.push(dirs);
+        }
+        let mut trees: std::collections::HashMap<PathBuf, HashSet<(String, String)>> =
+            std::collections::HashMap::new();
+        let list: Vec<PathBuf> = all_dirs.into_iter().collect();
+        if !list.is_empty() {
+            let got = tokio::task::spawn_blocking(move || {
+                list.into_iter()
+                    .map(|d| {
+                        let k = crate::existing::collect_keys(&d);
+                        (d, k)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            trees.extend(got);
+        }
+        let extra = self.extra_known_keys(&settings).await;
+        for (l, dirs) in links.iter_mut().zip(dirs_of) {
+            let Some(k) = &l.title_key else { continue };
+            let id = key_id(k);
+            l.exists_locally = dirs
+                .iter()
+                .any(|d| trees.get(d).is_some_and(|t| t.contains(&id)))
+                || extra.contains(&id);
+        }
+    }
+
+    /// With `skipExisting`: keys of the download list and, with AI renaming,
+    /// of the staging folder.
+    async fn extra_known_keys(&self, settings: &Settings) -> HashSet<(String, String)> {
+        let mut out = HashSet::new();
+        if !settings.skip_existing {
+            return out;
+        }
+        if let Ok(items) = self.inner.db.all_items() {
+            for i in items {
+                if let Some(k) = title_key(&i.name) {
+                    out.insert(key_id(&k));
+                }
+            }
+        }
+        if settings.ai.enabled && !settings.ai.staging_dir.trim().is_empty() {
+            let d = PathBuf::from(&settings.ai.staging_dir);
+            if let Ok(k) =
+                tokio::task::spawn_blocking(move || crate::existing::collect_keys(&d)).await
+            {
+                out.extend(k);
+            }
+        }
+        out
+    }
+
+    /// Local check only: does `dest_dir` (or below) hold a file or folder
+    /// with the key; with `skipExisting` the download list and the staging
+    /// folder count too.
+    pub async fn find_existing(&self, dest_dir: &str, keys: Vec<TitleKey>) -> R<Vec<bool>> {
+        let dest = norm_dest(dest_dir)?;
+        let settings = self.eng().settings();
+        let extra = self.extra_known_keys(&settings).await;
+        let d = PathBuf::from(dest);
+        let have = tokio::task::spawn_blocking(move || crate::existing::collect_keys(&d))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(keys
+            .iter()
+            .map(|k| {
+                let id = key_id(k);
+                have.contains(&id) || extra.contains(&id)
             })
             .collect())
     }
@@ -562,17 +750,20 @@ impl Core {
                 relative_dir: l.relative_dir,
                 size: l.size.unwrap_or(0),
                 hash: String::new(),
+                source_url: l.source_url,
+                dest_dir: String::new(),
+                ai_state: AiState::None,
             })
             .collect();
         self.create_package(name, dest_dir, password, items, auto_start)
     }
 
-    fn create_package(
+    pub(crate) fn create_package(
         &self,
         name: String,
         dest_dir: String,
         password: Option<String>,
-        items: Vec<NewItem>,
+        mut items: Vec<NewItem>,
         auto_start: bool,
     ) -> R<i64> {
         if items.is_empty() {
@@ -584,6 +775,21 @@ impl Core {
         } else {
             name.trim().to_string()
         };
+        // Folder rules and AI staging, decided with what is known now.
+        let settings = self.eng().settings();
+        for it in items.iter_mut() {
+            let plan = crate::plan::plan_item(
+                &settings,
+                &name,
+                Path::new(&dest),
+                &it.name,
+                &it.relative_dir,
+                it.source_url.as_deref(),
+            );
+            it.dest_dir = plan.dest_dir;
+            it.relative_dir = plan.relative_dir;
+            it.ai_state = plan.ai_state;
+        }
         let state = if auto_start {
             ItemState::Queued
         } else {
@@ -667,7 +873,12 @@ impl Core {
         let path = match &item.final_path {
             Some(p) => PathBuf::from(p),
             None => {
-                crate::util::safe_join(Path::new(&pkg.dest_dir), &item.relative_dir, &item.name)
+                let base = if item.dest_dir.is_empty() {
+                    &pkg.dest_dir
+                } else {
+                    &item.dest_dir
+                };
+                crate::util::safe_join(Path::new(base), &item.relative_dir, &item.name)
             }
         };
         if item.state == ItemState::Completed && path.is_file() {
@@ -685,7 +896,25 @@ impl Core {
             .db
             .get_package(package_id)?
             .ok_or("This package no longer exists")?;
-        existing_dir(Path::new(&pkg.dest_dir))
+        let dest = Path::new(&pkg.dest_dir);
+        if dest.is_dir() {
+            return existing_dir(dest);
+        }
+        // Files that were moved elsewhere (folder rules, AI renaming): show
+        // where the first of them lives.
+        let moved = self
+            .inner
+            .db
+            .items_of_package(package_id)?
+            .into_iter()
+            .filter(|i| i.state == ItemState::Completed)
+            .filter_map(|i| i.final_path)
+            .filter_map(|p| Path::new(&p).parent().map(Path::to_path_buf))
+            .find(|d| d.is_dir());
+        match moved {
+            Some(d) => Ok(d),
+            None => existing_dir(dest),
+        }
     }
 
     /// Starts extraction in the background; progress arrives as
@@ -767,6 +996,9 @@ impl Core {
                 },
                 name: f.name.clone(),
                 relative_dir: rel,
+                source_url: None,
+                dest_dir: String::new(),
+                ai_state: AiState::None,
                 size: f.size,
                 hash: f.hash.trim().to_ascii_lowercase(),
             });
@@ -793,6 +1025,36 @@ impl Core {
         self.create_package(name, dest_dir, password, items, auto_start)
     }
 
+    // ---------------------------------------------------------- AI rename
+
+    pub fn get_ai_key_status(&self) -> AiKeyStatus {
+        self.eng().ai.keys().status()
+    }
+
+    /// Stores (or, when empty, removes) an API key.
+    pub fn set_ai_key(&self, provider: AiProvider, key: &str) -> R<AiKeyStatus> {
+        let k = key.trim();
+        if k.chars().any(|c| c.is_control()) {
+            return Err("The key must not contain line breaks or control characters".into());
+        }
+        let keys = self.eng().ai.keys();
+        keys.set(provider, if k.is_empty() { None } else { Some(k) })?;
+        Ok(keys.status())
+    }
+
+    /// One tiny request with the saved AI settings.
+    pub async fn test_ai(&self) -> R<()> {
+        self.eng().ai_test().await
+    }
+
+    pub fn ai_retry_items(&self, ids: &[i64]) -> R<()> {
+        self.eng().ai_retry(ids)
+    }
+
+    pub async fn ai_resolve_item(&self, id: i64, info: BookInfo) -> R<()> {
+        self.eng().ai_resolve(id, info).await
+    }
+
     // ---------------------------------------------------------- settings
 
     pub fn get_settings(&self) -> Settings {
@@ -806,6 +1068,7 @@ impl Core {
         } else {
             s.default_dest_dir = norm_dest(&s.default_dest_dir)?;
         }
+        validate_settings(&mut s)?;
         self.persist_settings(&s)?;
         self.inner.api_log.set_enabled(s.api_log);
         self.eng().apply_settings(s.clone());
@@ -818,16 +1081,89 @@ impl Core {
     }
 }
 
+/// Rejects settings that cannot work, naming the culprit; nothing is stored
+/// then. Normalises the folders.
+fn validate_settings(s: &mut Settings) -> R<()> {
+    crate::rules::validate_rules(&mut s.folder_rules, &|d| norm_dest(d))?;
+    let ai = &mut s.ai;
+    let active = ai.enabled;
+    ai.anthropic_model = ai.anthropic_model.trim().to_string();
+    if ai.anthropic_model.is_empty() {
+        if active && ai.provider == AiProvider::Anthropic {
+            return Err("AI: please enter a Claude model name".into());
+        }
+        ai.anthropic_model = "claude-opus-5-5".into();
+    }
+    ai.openai_model = ai.openai_model.trim().to_string();
+    if active && ai.provider == AiProvider::OpenaiCompatible && ai.openai_model.is_empty() {
+        return Err("AI: please enter a model name for the OpenAI-compatible service".into());
+    }
+    let base = ai.openai_base_url.trim().trim_end_matches('/').to_string();
+    if base.is_empty() {
+        if active && ai.provider == AiProvider::OpenaiCompatible {
+            return Err("AI: please enter the address of the OpenAI-compatible service".into());
+        }
+        ai.openai_base_url = "https://api.openai.com/v1".into();
+    } else {
+        let ok = url::Url::parse(&base)
+            .map(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+            .unwrap_or(false);
+        if !ok {
+            return Err("AI: the service address must start with http:// or https://".into());
+        }
+        ai.openai_base_url = base;
+    }
+    if ai.staging_dir.trim().is_empty() {
+        if active {
+            return Err("AI: please choose the folder for unprocessed files".into());
+        }
+        ai.staging_dir = Path::new(&s.default_dest_dir)
+            .join("_AI未処理")
+            .to_string_lossy()
+            .into_owned();
+    } else {
+        ai.staging_dir =
+            norm_dest(&ai.staging_dir).map_err(|e| format!("AI unprocessed folder: {e}"))?;
+    }
+    for (label, t) in [
+        ("rename template", &mut ai.rename_template),
+        (
+            "rename template without volume",
+            &mut ai.rename_template_no_volume,
+        ),
+    ] {
+        *t = t.trim().to_string();
+        if t.is_empty() {
+            return Err(format!("AI {label}: please enter a template"));
+        }
+        crate::ai::check_template(t).map_err(|e| format!("AI {label}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn merge_json(base: &mut serde_json::Value, over: serde_json::Value) {
+    match (base, over) {
+        (serde_json::Value::Object(b), serde_json::Value::Object(o)) => {
+            for (k, v) in o {
+                match b.get_mut(&k) {
+                    Some(slot) if slot.is_object() && v.is_object() => merge_json(slot, v),
+                    _ => {
+                        b.insert(k, v);
+                    }
+                }
+            }
+        }
+        (b, o) => *b = o,
+    }
+}
+
 fn load_settings(db: &Db, defaults: &Settings) -> Settings {
     let mut v = serde_json::to_value(defaults).unwrap_or_default();
     if let Ok(Some(j)) = db.kv_get("settings") {
-        if let (Ok(serde_json::Value::Object(stored)), Some(base)) = (
-            serde_json::from_str::<serde_json::Value>(&j),
-            v.as_object_mut(),
-        ) {
-            for (k, val) in stored {
-                base.insert(k, val);
-            }
+        if let Ok(stored @ serde_json::Value::Object(_)) =
+            serde_json::from_str::<serde_json::Value>(&j)
+        {
+            merge_json(&mut v, stored);
         }
     }
     serde_json::from_value::<Settings>(v)

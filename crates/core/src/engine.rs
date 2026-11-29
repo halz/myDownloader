@@ -1,5 +1,6 @@
 //! Download engine: scheduler, per-item workers, progress, extraction.
 
+use crate::ai::AiHub;
 use crate::api::ApiError;
 use crate::db::{Db, ItemRow, SegRow};
 use crate::error::{CoreError, Result};
@@ -38,6 +39,14 @@ pub struct Tuning {
     /// How long the whole queue stays on hold after the API failed, per
     /// consecutive failure (the last entry repeats).
     pub hold_backoff: Vec<Duration>,
+    /// Base delay between tries of a failed AI request (doubles).
+    pub ai_retry_base: Duration,
+    /// Longest wait honoured from an AI provider's `retry-after`.
+    pub ai_max_retry_wait: Duration,
+    /// How often the watch scheduler looks for due watches.
+    pub watch_tick: Duration,
+    /// Move AI-renamed files by copy even on the same file system (tests).
+    pub ai_force_copy: bool,
 }
 
 impl Default for Tuning {
@@ -56,6 +65,10 @@ impl Default for Tuning {
                 Duration::from_secs(300),
                 Duration::from_secs(600),
             ],
+            ai_retry_base: Duration::from_secs(2),
+            ai_max_retry_wait: Duration::from_secs(60),
+            watch_tick: Duration::from_secs(30),
+            ai_force_copy: false,
         }
     }
 }
@@ -195,12 +208,13 @@ pub struct Engine {
     pub extract_cancel: Arc<AtomicBool>,
     http: reqwest::Client,
     settings: RwLock<Settings>,
-    extractor: Arc<dyn Extractor>,
+    pub(crate) extractor: Arc<dyn Extractor>,
+    pub(crate) ai: AiHub,
     running: Mutex<HashMap<i64, Arc<Running>>>,
     notify: Notify,
     dirty: Mutex<HashSet<i64>>,
     extracting: Mutex<HashSet<i64>>,
-    path_lock: Mutex<()>,
+    pub(crate) path_lock: Mutex<()>,
     gate: Mutex<Gate>,
 }
 
@@ -229,7 +243,7 @@ fn compound_suffix() -> &'static regex::Regex {
 }
 
 /// `("x", ".part1.rar")`, `("x", ".7z.001")`, or stem and last extension.
-fn split_name(name: &str) -> (String, String) {
+pub(crate) fn split_name(name: &str) -> (String, String) {
     if let Some(m) = compound_suffix().find(name) {
         if m.start() > 0 {
             return (name[..m.start()].to_string(), name[m.start()..].to_string());
@@ -252,7 +266,7 @@ fn is_volume_suffix(suffix: &str) -> bool {
 }
 
 /// The counter in `base (n)suffix`, if `name` has that shape.
-fn counter_of(name: &str, base: &str, suffix: &str) -> Option<u32> {
+pub(crate) fn counter_of(name: &str, base: &str, suffix: &str) -> Option<u32> {
     let rest = name.strip_prefix(base)?.strip_prefix(" (")?;
     let n = rest.strip_suffix(suffix)?.strip_suffix(')')?;
     n.parse().ok()
@@ -337,6 +351,7 @@ impl Engine {
         settings: Settings,
         extractor: Arc<dyn Extractor>,
         tuning: Tuning,
+        ai: AiHub,
     ) -> Arc<Engine> {
         let limiter = Arc::new(Limiter::new());
         let e = Arc::new(Engine {
@@ -350,6 +365,7 @@ impl Engine {
             http,
             settings: RwLock::new(settings.clone()),
             extractor,
+            ai,
             running: Mutex::new(HashMap::new()),
             notify: Notify::new(),
             dirty: Mutex::new(HashSet::new()),
@@ -431,7 +447,7 @@ impl Engine {
     }
 
     /// No API request may be made right now.
-    fn hold_blocks(&self) -> bool {
+    pub(crate) fn hold_blocks(&self) -> bool {
         let g = self.gate.lock().unwrap();
         g.held && Instant::now() < g.until
     }
@@ -752,6 +768,16 @@ impl Engine {
                 .map(|i| i.state == ItemState::Completed)
                 .unwrap_or(false);
             if completed {
+                let ai_pending = self
+                    .db
+                    .get_item(id)
+                    .ok()
+                    .flatten()
+                    .map(|i| i.ai_state == AiState::Pending)
+                    .unwrap_or(false);
+                if ai_pending {
+                    self.ai_kick(id);
+                }
                 self.after_completed(item.package_id);
             }
         }
@@ -777,7 +803,7 @@ impl Engine {
         if self.settings().auto_extract {
             let e = self.clone();
             tokio::spawn(async move {
-                let _ = e.start_extraction(pid).await;
+                let _ = e.start_extraction_inner(pid, true).await;
             });
         }
     }
@@ -929,7 +955,34 @@ impl Engine {
         }
 
         // ---- 2. target path, disk space
-        let dest = PathBuf::from(&pkg.dest_dir);
+        // The real name may differ from the hint the item was added with:
+        // decide again, as long as nothing was written yet.
+        if item.final_path.is_none() {
+            let plan = crate::plan::plan_item(
+                &self.settings(),
+                &pkg.name,
+                Path::new(&pkg.dest_dir),
+                &item.name,
+                &item.relative_dir,
+                item.source_url.as_deref(),
+            );
+            if plan.dest_dir != item.dest_dir
+                || plan.ai_state != item.ai_state
+                || plan.relative_dir != item.relative_dir
+            {
+                tri!(self
+                    .db
+                    .set_plan(id, &plan.dest_dir, &plan.relative_dir, plan.ai_state));
+                item.dest_dir = plan.dest_dir;
+                item.relative_dir = plan.relative_dir;
+                item.ai_state = plan.ai_state;
+            }
+        }
+        let dest = if item.dest_dir.is_empty() {
+            PathBuf::from(&pkg.dest_dir)
+        } else {
+            PathBuf::from(&item.dest_dir)
+        };
         let final_path = match &item.final_path {
             Some(p) => PathBuf::from(p),
             None => {
@@ -1472,6 +1525,8 @@ impl Engine {
                 error: r.error,
                 speed,
                 verified: r.verified,
+                ai_state: r.ai_state,
+                ai_error: r.ai_error,
             });
         }
         Ok(self
@@ -1616,12 +1671,15 @@ impl Engine {
     fn delete_item_files(&self, item: &ItemRow, delete_finished: bool) {
         let Some(fp) = &item.final_path else { return };
         let fp = PathBuf::from(fp);
-        let dest = self
-            .db
-            .get_package(item.package_id)
-            .ok()
-            .flatten()
-            .map(|p| PathBuf::from(p.dest_dir));
+        let dest = if item.dest_dir.is_empty() {
+            self.db
+                .get_package(item.package_id)
+                .ok()
+                .flatten()
+                .map(|p| PathBuf::from(p.dest_dir))
+        } else {
+            Some(PathBuf::from(&item.dest_dir))
+        };
         let Some(dest) = dest else { return };
         if !is_within(&fp, &dest) {
             return;
@@ -1648,6 +1706,11 @@ impl Engine {
     /// Detects archives among the package's downloaded files and extracts
     /// them in the background. Returns an error when nothing can be done.
     pub async fn start_extraction(self: &Arc<Self>, pid: i64) -> Result<()> {
+        self.start_extraction_inner(pid, false).await
+    }
+
+    /// `auto`: files held for AI renaming are left alone.
+    async fn start_extraction_inner(self: &Arc<Self>, pid: i64, auto: bool) -> Result<()> {
         let Some(pkg) = self.db.get_package(pid)? else {
             return Err("Package not found".into());
         };
@@ -1656,6 +1719,7 @@ impl Engine {
             .items_of_package(pid)?
             .into_iter()
             .filter(|i| i.state == ItemState::Completed)
+            .filter(|i| !auto || i.ai_state == AiState::None)
             .filter_map(|i| i.final_path.map(PathBuf::from))
             .filter(|p| p.exists())
             .collect();
@@ -1893,6 +1957,9 @@ mod tests {
                     relative_dir: String::new(),
                     size: lens.iter().sum(),
                     hash: String::new(),
+                    source_url: None,
+                    dest_dir: String::new(),
+                    ai_state: AiState::None,
                 }],
                 ItemState::Queued,
             )

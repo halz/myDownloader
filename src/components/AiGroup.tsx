@@ -121,29 +121,29 @@ export function AiGroup({
       </Row>
 
       {isAnthropic ? (
-        <Row label={t('ai.anthropicModel')} hint={t('ai.anthropicModelHint')} htmlFor={`${id}-am`}>
-          <input
-            id={`${id}-am`}
-            className="input selectable w-full font-mono text-[12px]"
-            list={`${id}-models`}
-            value={ai.anthropicModel}
-            onChange={(e) => set('anthropicModel', e.target.value)}
-            spellCheck={false}
-            autoComplete="off"
-          />
-          <datalist id={`${id}-models`}>
+        <WideRow label={t('ai.anthropicModel')} hint={t('ai.anthropicModelHint')} htmlFor={`${id}-am`}>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              id={`${id}-am`}
+              className="input selectable w-[260px] font-mono text-[12px]"
+              list={`${id}-models`}
+              value={ai.anthropicModel}
+              onChange={(e) => set('anthropicModel', e.target.value)}
+              spellCheck={false}
+              autoComplete="off"
+            />
+            <datalist id={`${id}-models`}>
+              {CLAUDE_MODEL_SUGGESTIONS.map((m) => (
+                <option key={m} value={m} />
+              ))}
+            </datalist>
             {CLAUDE_MODEL_SUGGESTIONS.map((m) => (
-              <option key={m} value={m} />
-            ))}
-          </datalist>
-          <div className="mt-1 flex flex-wrap gap-1">
-            {CLAUDE_MODEL_SUGGESTIONS.map((m) => (
-              <button key={m} type="button" className={`btn btn-sm font-mono text-[11px] ${ai.anthropicModel === m ? 'btn-primary' : ''}`} onClick={() => set('anthropicModel', m)}>
+              <button key={m} type="button" aria-pressed={ai.anthropicModel === m} className={`btn btn-sm font-mono text-[11px] ${ai.anthropicModel === m ? 'btn-primary' : ''}`} onClick={() => set('anthropicModel', m)}>
                 {m}
               </button>
             ))}
           </div>
-        </Row>
+        </WideRow>
       ) : (
         <>
           <Row label={t('ai.baseUrlPreset')} htmlFor={`${id}-preset`}>

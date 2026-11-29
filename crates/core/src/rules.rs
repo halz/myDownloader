@@ -145,7 +145,13 @@ pub fn validate_rules(
 }
 
 /// Template placeholders that name a path component.
-pub fn fill_path(template: &str, title: &str, volume: &str, author: &str, publisher: &str) -> String {
+pub fn fill_path(
+    template: &str,
+    title: &str,
+    volume: &str,
+    author: &str,
+    publisher: &str,
+) -> String {
     let comp = |v: &str| {
         if v.trim().is_empty() {
             "_".to_string()
@@ -242,14 +248,38 @@ mod tests {
         let c = ctx();
         use RuleField::*;
         use RuleOp::*;
-        assert!(rule_matches(&rule(vec![cond(FileName, Contains, "ｓａｍｐｌｅ")], "/a"), &c));
-        assert!(rule_matches(&rule(vec![cond(WorkTitle, Equals, "SAMPLE SAGA")], "/a"), &c));
-        assert!(!rule_matches(&rule(vec![cond(WorkTitle, Equals, "Sample")], "/a"), &c));
-        assert!(rule_matches(&rule(vec![cond(FileName, StartsWith, "sample")], "/a"), &c));
-        assert!(rule_matches(&rule(vec![cond(Extension, EndsWith, "ZIP")], "/a"), &c));
-        assert!(rule_matches(&rule(vec![cond(SourceUrl, Contains, "scans.example.net")], "/a"), &c));
-        assert!(rule_matches(&rule(vec![cond(PackageName, Regex, r"^scans of the \w+$")], "/a"), &c));
-        assert!(rule_matches(&rule(vec![cond(FileName, Regex, r"第\d巻")], "/a"), &c));
+        assert!(rule_matches(
+            &rule(vec![cond(FileName, Contains, "ｓａｍｐｌｅ")], "/a"),
+            &c
+        ));
+        assert!(rule_matches(
+            &rule(vec![cond(WorkTitle, Equals, "SAMPLE SAGA")], "/a"),
+            &c
+        ));
+        assert!(!rule_matches(
+            &rule(vec![cond(WorkTitle, Equals, "Sample")], "/a"),
+            &c
+        ));
+        assert!(rule_matches(
+            &rule(vec![cond(FileName, StartsWith, "sample")], "/a"),
+            &c
+        ));
+        assert!(rule_matches(
+            &rule(vec![cond(Extension, EndsWith, "ZIP")], "/a"),
+            &c
+        ));
+        assert!(rule_matches(
+            &rule(vec![cond(SourceUrl, Contains, "scans.example.net")], "/a"),
+            &c
+        ));
+        assert!(rule_matches(
+            &rule(vec![cond(PackageName, Regex, r"^scans of the \w+$")], "/a"),
+            &c
+        ));
+        assert!(rule_matches(
+            &rule(vec![cond(FileName, Regex, r"第\d巻")], "/a"),
+            &c
+        ));
     }
 
     #[test]
@@ -257,9 +287,21 @@ mod tests {
         let c = ctx();
         use RuleField::*;
         use RuleOp::*;
-        let both = rule(vec![cond(Extension, Equals, "zip"), cond(WorkTitle, Contains, "saga")], "/a");
+        let both = rule(
+            vec![
+                cond(Extension, Equals, "zip"),
+                cond(WorkTitle, Contains, "saga"),
+            ],
+            "/a",
+        );
         assert!(rule_matches(&both, &c));
-        let one_fails = rule(vec![cond(Extension, Equals, "zip"), cond(WorkTitle, Contains, "other")], "/a");
+        let one_fails = rule(
+            vec![
+                cond(Extension, Equals, "zip"),
+                cond(WorkTitle, Contains, "other"),
+            ],
+            "/a",
+        );
         assert!(!rule_matches(&one_fails, &c));
         let mut off = both.clone();
         off.enabled = false;
@@ -279,7 +321,10 @@ mod tests {
     #[test]
     fn invalid_regex_never_matches_and_is_rejected_on_validate() {
         let c = ctx();
-        let r = rule(vec![cond(RuleField::FileName, RuleOp::Regex, "(unclosed")], "/a");
+        let r = rule(
+            vec![cond(RuleField::FileName, RuleOp::Regex, "(unclosed")],
+            "/a",
+        );
         assert!(!rule_matches(&r, &c));
         let mut rs = vec![r];
         let e = validate_rules(&mut rs, &|d| Ok(d.to_string())).unwrap_err();
@@ -299,18 +344,31 @@ mod tests {
         let mut ok = vec![rule(vec![], "/books/{author}/{title}")];
         validate_rules(&mut ok, &norm).unwrap();
         let mut bad = vec![rule(vec![], "/books/{genre}")];
-        assert!(validate_rules(&mut bad, &norm).unwrap_err().contains("{genre}"));
+        assert!(validate_rules(&mut bad, &norm)
+            .unwrap_err()
+            .contains("{genre}"));
         let mut rel = vec![rule(vec![], "books/x")];
-        assert!(validate_rules(&mut rel, &norm).unwrap_err().contains("full path"));
+        assert!(validate_rules(&mut rel, &norm)
+            .unwrap_err()
+            .contains("full path"));
         let mut unbalanced = vec![rule(vec![], "/books/{title")];
         assert!(validate_rules(&mut unbalanced, &norm).is_err());
     }
 
     #[test]
     fn first_matching_rule_wins_and_placeholders_are_filled() {
-        let r1 = rule(vec![cond(RuleField::Extension, RuleOp::Equals, "rar")], "/rar");
-        let r2 = rule(vec![cond(RuleField::Extension, RuleOp::Equals, "zip")], "/books/{title}/v{volume}/{author}");
-        let r3 = rule(vec![cond(RuleField::Extension, RuleOp::Equals, "zip")], "/never");
+        let r1 = rule(
+            vec![cond(RuleField::Extension, RuleOp::Equals, "rar")],
+            "/rar",
+        );
+        let r2 = rule(
+            vec![cond(RuleField::Extension, RuleOp::Equals, "zip")],
+            "/books/{title}/v{volume}/{author}",
+        );
+        let r3 = rule(
+            vec![cond(RuleField::Extension, RuleOp::Equals, "zip")],
+            "/never",
+        );
         let s = settings(vec![r1, r2, r3], false);
         assert_eq!(
             resolve_dest(&s, &ctx(), Path::new("/pkg")),
@@ -318,7 +376,10 @@ mod tests {
         );
         let mut c = ctx();
         c.extension = "pdf";
-        assert_eq!(resolve_dest(&s, &c, Path::new("/pkg")), PathBuf::from("/pkg"));
+        assert_eq!(
+            resolve_dest(&s, &c, Path::new("/pkg")),
+            PathBuf::from("/pkg")
+        );
     }
 
     #[test]
@@ -330,30 +391,50 @@ mod tests {
         );
         let mut c = ctx();
         c.work_title = "";
-        assert_eq!(resolve_dest(&s, &c, Path::new("/pkg")), PathBuf::from("/pkg"));
+        assert_eq!(
+            resolve_dest(&s, &c, Path::new("/pkg")),
+            PathBuf::from("/pkg")
+        );
     }
 
     #[test]
     fn hostile_titles_and_ai_output_cannot_leave_the_base() {
         let s = settings(
-            vec![rule(vec![cond(RuleField::Extension, RuleOp::Equals, "zip")], "/books/{author}/{title}")],
+            vec![rule(
+                vec![cond(RuleField::Extension, RuleOp::Equals, "zip")],
+                "/books/{author}/{title}",
+            )],
             true,
         );
-        for evil in ["../../etc", "..", ".", "/abs/olute", "..\\..\\win", "a/../../b", "C:\\x", "\0nul", "...."] {
+        for evil in [
+            "../../etc",
+            "..",
+            ".",
+            "/abs/olute",
+            "..\\..\\win",
+            "a/../../b",
+            "C:\\x",
+            "\0nul",
+            "....",
+        ] {
             let mut c = ctx();
             c.work_title = evil;
             c.author = Some(evil);
             let out = resolve_dest(&s, &c, Path::new("/pkg"));
             assert!(out.starts_with("/books"), "{evil}: {out:?}");
             assert!(
-                !out.components().any(|x| matches!(x, std::path::Component::ParentDir)),
+                !out.components()
+                    .any(|x| matches!(x, std::path::Component::ParentDir)),
                 "{evil}: {out:?}"
             );
             // exactly /books/<author>/<title>/<title>
             assert_eq!(out.components().count(), 5, "{evil}: {out:?}");
             let plain = settings(vec![], true);
             let out = resolve_dest(&plain, &c, Path::new("/pkg"));
-            assert!(out.starts_with("/pkg") && out.components().count() == 3, "{evil}: {out:?}");
+            assert!(
+                out.starts_with("/pkg") && out.components().count() == 3,
+                "{evil}: {out:?}"
+            );
         }
     }
 }
