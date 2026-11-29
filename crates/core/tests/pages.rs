@@ -477,3 +477,40 @@ async fn read_pages_off_fetches_nothing() {
     assert_eq!(res.pages.len(), 2);
     assert_eq!(res.links.len(), 1, "the same link, once");
 }
+
+/// A 4 MiB title of unmatched brackets took 20 s to parse (quadratic) inside
+/// the watch lock; now the title is cut and the scan is linear.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_huge_hostile_page_title_is_cheap_and_bounded() {
+    let env = setup(Opts::default()).await;
+    let pages = start_pages().await;
+    add_files(&env, &[("5951", "Sample Saga 第01巻.zip")]);
+    let title = "[(".repeat(1_900_000);
+    pages.set(
+        "t",
+        PageSpec::html(&format!(
+            "<html><head><title>{title}</title></head><body>{}</body></html>",
+            rg("5951", "x.zip")
+        )),
+    );
+    let t = std::time::Instant::now();
+    let res = env
+        .core
+        .check_links(&pages.url("t"), None, true)
+        .await
+        .unwrap();
+    assert!(res.pages[0].error.is_none(), "{:?}", res.pages[0]);
+    assert!(res.pages[0].title.chars().count() <= 300);
+    assert_eq!(res.links.len(), 1);
+    let w = env
+        .core
+        .add_watch(&pages.url("t"), &env.dest_str(), 15, true)
+        .await
+        .unwrap();
+    assert_eq!(w.added_links, 1);
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(5),
+        "took {:?}",
+        t.elapsed()
+    );
+}

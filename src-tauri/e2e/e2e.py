@@ -226,7 +226,7 @@ def run_api_mode(a, w):
     xshot("20-japanese-links")
     w.js("document.querySelector('[role=dialog] button[aria-label=Close]')?.click()")
     time.sleep(0.5)
-    direct = w.invoke("check_links", text=jp, destDir=None)["links"]
+    direct = w.invoke("check_links", text=jp, destDir=None, readPages=True)["links"]
     ok(len(direct) == 3 and direct[0]["name"] == "backup-small.bin", f"check_links via IPC returns names without the Japanese tail: {[d['name'] for d in direct]}")
     for bad in ("relative/dir", "~nobody/x"):
         try:
@@ -269,6 +269,21 @@ def run_api_mode(a, w):
     w.invoke("open_log_dir"); time.sleep(0.7)
     ok("logs" in open(OPENLOG).read(), "open_log_dir still works from Rust")
 
+    # ---- the synchronous commands run on the shell's main thread, outside any runtime
+    ids_now = [i["id"] for i in items(w)]
+    for cmd, kw in (("start_items", dict(ids=ids_now)), ("retry_items", dict(ids=ids_now)), ("start_all", {}),
+                    ("clear_completed", {}), ("ai_retry_items", dict(ids=ids_now)), ("get_ai_key_status", {}),
+                    ("list_watches", {}), ("list_packages", {}), ("get_api_status", {}), ("resume_api", {}),
+                    ("get_account", {}), ("get_settings", {})):
+        try:
+            w.invoke(cmd, **kw); ok(True, f"synchronous command {cmd} answered")
+        except RuntimeError as e:
+            ok(False, f"synchronous command {cmd} failed: {e}")
+    s0 = w.invoke("get_settings")
+    ok(w.invoke("set_settings", settings=s0)["maxConcurrentDownloads"] == s0["maxConcurrentDownloads"], "set_settings (synchronous) round trip")
+    st = w.invoke("set_ai_key", provider="openai_compatible", key="e2e-temp")
+    ok(st["openaiCompatible"] is True, "set_ai_key (synchronous)")
+    ok(w.invoke("set_ai_key", provider="openai_compatible", key="")["openaiCompatible"] is False, "set_ai_key removes the key")
     # ---- API outage: the queue is held, nothing hammers the API, resume ends it
     ctl("fail/503/100000/file/download")
     d0 = int(ctl("count/file/download"))
@@ -377,7 +392,7 @@ def run_pages_mode(a, w):
     title = "Sample Saga 第1-2巻 [Raw] - スキャンまとめ"
     set_page("list1", page_html(title, ["4101", "4102"]))
     url1 = f"{pages_root}/p/list1"
-    res = w.invoke("check_links", text="読んでください " + url1, destDir=dest)
+    res = w.invoke("check_links", text="読んでください " + url1, destDir=dest, readPages=True)
     pg = res["pages"][0]
     ok(pg["url"] == url1 and pg["error"] is None and pg["linkCount"] == 2, f"page read (Shift_JIS decoded): {pg}")
     ok("スキャンまとめ" in pg["title"] and "[Raw]" in pg["title"] and "[Raw]" not in pg["cleanTitle"] and "第1-2巻" not in pg["cleanTitle"], f"title and clean title: {pg['title']!r} -> {pg['cleanTitle']!r}")
@@ -387,8 +402,13 @@ def run_pages_mode(a, w):
     ok([l["existsLocally"] for l in ls] == [True, False], f"existsLocally (volume 1 exists under another name in a sub-folder): {[l['existsLocally'] for l in ls]}")
     fe = w.invoke("find_existing", destDir=dest, keys=[l["titleKey"] for l in ls])
     ok(fe == [True, False], f"find_existing agrees: {fe}")
-    bad = w.invoke("check_links", text=f"{pages_root}/p/missing", destDir=None)
+    bad = w.invoke("check_links", text=f"{pages_root}/p/missing", destDir=None, readPages=True)
     ok(bad["links"] == [] and "404" in bad["pages"][0]["error"], f"unreadable page reported: {bad['pages'][0]['error']}")
+    # text from the clipboard monitor is never read as a page: nothing is fetched
+    h0 = int(http("GET", f"{pages_root}/ctl/pagehits/list1"))
+    nr = w.invoke("check_links", text=f"{url1} https://rapidgator.net/file/4101", destDir=dest, readPages=False)
+    ok(nr["pages"] == [] and [l["fileId"] for l in nr["links"]] == ["4101"], f"readPages=false: no page, only the link written in the text: {nr['pages']} {[l['fileId'] for l in nr['links']]}")
+    ok(int(http("GET", f"{pages_root}/ctl/pagehits/list1")) == h0, "readPages=false: the page server saw no request")
     pid = w.invoke("add_package", name=pg["cleanTitle"], destDir=dest + "/take", password=None, autoStart=True,
                    links=[{"url": l["url"], "fileId": l["fileId"], "name": l["name"], "size": l["size"], "relativeDir": "", "sourceUrl": l["sourceUrl"]} for l in ls[1:]])
     wait_done(w, ["Sample Saga 第02巻.zip"], 60)
@@ -456,7 +476,7 @@ def run_pages_mode(a, w):
     ok(os.path.exists(dest + "/ai/Sample Saga 第03巻.zip") and not os.path.exists(dest + "/_AI未処理/scan_0042.zip"), "moved out of the staging folder to the final folder")
     log = json.loads(http("GET", f"{ai_root}/ctl/ai/log"))
     ok(log[-1]["hasImage"] and log[-1]["headers"]["x-api-key"] == key, "the cover image was sent with the key header")
-    # a low-confidence reading stays in staging with a readable error, then resolved by hand
+    # a low-confidence reading stays in staging with a readable error
     http("POST", f"{ai_root}/ctl/ai/book", json.dumps({"title": "Blurry", "volume": "", "author": "", "publisher": "", "confidence": 0.1}).encode())
     add_file("4202", "scan_0043.zip", zip_with_cover(BASE + "/scan_0043.zip"))
     w.invoke("add_package", name="scans2", destDir=dest + "/ai", password=None, autoStart=True,
@@ -464,9 +484,38 @@ def run_pages_mode(a, w):
     w.wait(lambda: any(i["fileId"] == "4202" and i["aiState"] == "failed" for i in items(w)), 60, "low confidence fails")
     it = next(i for i in items(w) if i["fileId"] == "4202")
     ok("not sure" in it["aiError"] and os.path.exists(dest + "/_AI未処理/scan_0043.zip"), f"left in staging with a readable error: {it['aiError'][:90]!r}")
+    # "Retry AI" is a synchronous command: through the real shell it runs on a thread with no runtime
+    n0 = int(http("GET", f"{ai_root}/ctl/ai/count"))
+    w.invoke("ai_retry_items", ids=[it["id"]])
+    w.wait(lambda: int(http("GET", f"{ai_root}/ctl/ai/count")) == n0 + 1 and next(i for i in items(w) if i["fileId"] == "4202")["aiState"] == "failed", 30, "ai_retry_items ran (one more request, failed again)")
+    ok(True, "ai_retry_items through the shell started the step again (no panic, one request)")
+    # clearing the list keeps a package whose file waits in the AI folder
+    w.invoke("clear_completed")
+    ok(any(i["fileId"] == "4202" for i in items(w)) and os.path.exists(dest + "/_AI未処理/scan_0043.zip"), "clear_completed keeps the AI-failed file in the list")
+    # the cover is read clearly now: retry finishes, the name is the one chosen
+    http("POST", f"{ai_root}/ctl/ai/book", json.dumps({"title": "Retry Tale", "volume": "2", "author": "", "publisher": "", "confidence": 0.9}).encode())
+    w.invoke("ai_retry_items", ids=[it["id"]])
+    w.wait(lambda: next(i for i in items(w) if i["fileId"] == "4202")["aiState"] == "done", 30, "retry finishes")
+    ok(os.path.exists(dest + "/ai/Retry Tale 第02巻.zip") and not os.path.exists(dest + "/_AI未処理/scan_0043.zip"), "retried item moved under the new name")
+    # and the manual route
+    http("POST", f"{ai_root}/ctl/ai/book", json.dumps({"title": "Blurry", "volume": "", "author": "", "publisher": "", "confidence": 0.1}).encode())
+    add_file("4205", "scan_0045.zip", zip_with_cover(BASE + "/scan_0045.zip"))
+    w.invoke("add_package", name="scans4", destDir=dest + "/ai", password=None, autoStart=True,
+             links=[{"url": "u", "fileId": "4205", "name": "scan_0045.zip", "size": os.path.getsize(BASE + "/scan_0045.zip"), "relativeDir": "", "sourceUrl": None}])
+    w.wait(lambda: any(i["fileId"] == "4205" and i["aiState"] == "failed" for i in items(w)), 60, "second low confidence fails")
+    it = next(i for i in items(w) if i["fileId"] == "4205")
     w.invoke("ai_resolve_item", id=it["id"], info={"title": "Typed Title", "volume": "7", "author": "", "publisher": "", "confidence": 1})
-    it = next(i for i in items(w) if i["fileId"] == "4202")
+    it = next(i for i in items(w) if i["fileId"] == "4205")
     ok(it["aiState"] == "done" and os.path.exists(dest + "/ai/Typed Title 第07巻.zip"), f"ai_resolve_item finished it by hand: {it['name']}")
+    w.invoke("clear_completed")
+    ok(not any(i["fileId"] in ("4202", "4205") for i in items(w)), "finished AI items leave the list with the next clear_completed")
+    # settings: plain http to a public host is refused, to the local network it is not
+    s = w.invoke("get_settings")
+    s2 = json.loads(json.dumps(s)); s2["ai"]["openaiBaseUrl"] = "http://api.example.com/v1"
+    try:
+        w.invoke("set_settings", settings=s2); ok(False, "plain http to a public host must be refused")
+    except RuntimeError as e:
+        ok("https://" in str(e), f"plain http to a public host refused: {str(e)[:90]}")
     # the other protocol
     s = w.invoke("get_settings"); s["ai"].update(provider="openai_compatible", openaiBaseUrl=ai_root + "/v1", openaiModel="local-model")
     w.invoke("set_settings", settings=s)
@@ -479,6 +528,19 @@ def run_pages_mode(a, w):
     ok(it["aiState"] == "done" and os.path.exists(dest + "/ai/Local Model Tale.zip"), f"OpenAI-compatible provider (no key): {it['name']} {it['aiError']}")
     log = json.loads(http("GET", f"{ai_root}/ctl/ai/log"))
     ok(log[-1]["path"] == "/v1/chat/completions" and "authorization" not in log[-1]["headers"], "no Authorization header without a stored key")
+    # a saved key stays with the address it was saved for
+    s = w.invoke("get_settings"); s["ai"].update(openaiBaseUrl="http://10.255.255.1:9/v1")
+    w.invoke("set_settings", settings=s)
+    w.invoke("set_ai_key", provider="openai_compatible", key="E2E-SECRET-OPENAI")
+    s["ai"].update(openaiBaseUrl="http://10.255.255.2:9/v1"); w.invoke("set_settings", settings=s)
+    try:
+        w.invoke("test_ai"); ok(False, "the key must not be sent to another address")
+    except RuntimeError as e:
+        ok("save the API key again" in str(e) and "E2E-SECRET-OPENAI" not in str(e), f"key refused for another address: {str(e)[:100]}")
+    w.invoke("set_ai_key", provider="openai_compatible", key="")
+    # AI off: through the shell, a synchronous command that spawns background work
+    s["ai"].update(enabled=False, openaiBaseUrl=ai_root + "/v1"); w.invoke("set_settings", settings=s)
+    ok(w.invoke("get_settings")["ai"]["enabled"] is False, "set_settings with AI off works through the shell")
     # nothing secret on disk or in the app log
     hits = subprocess.run(f"grep -rIl -e {key} -e E2E-SECRET {DATA} || true", shell=True, capture_output=True, text=True).stdout
     ok(hits.strip() == "", "the AI key is not in the data directory")
@@ -530,7 +592,7 @@ try:
 
     if MODE == "nokeyring":
         # the session works without a keychain, and nothing secret was written to disk
-        res = w.invoke("check_links", text="https://rapidgator.net/file/11111111111111111111111111111111/backup-small.bin.html", destDir=None)["links"]
+        res = w.invoke("check_links", text="https://rapidgator.net/file/11111111111111111111111111111111/backup-small.bin.html", destDir=None, readPages=True)["links"]
         ok(res[0]["status"] == "online", "API calls work in the keychain-less session")
         hits = subprocess.run(f"grep -rIl -e secret -e tok0 {DATA} || true", shell=True, capture_output=True, text=True).stdout
         ok(hits.strip() == "", "password/token string not found anywhere in the data directory")

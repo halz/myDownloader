@@ -117,6 +117,11 @@ mod tests {
         assert_eq!((img.width(), img.height()), (100, 150));
     }
 
+    // the limits keep the memory of one decode bounded
+    const _: () = assert!(MAX_ALLOC <= 256 * 1024 * 1024);
+    const _: () = assert!(MAX_PIXELS * 4 <= 256 * 1024 * 1024);
+    const _: () = assert!(MAX_SIDE <= 20_000);
+
     #[test]
     fn oversized_images_are_refused_before_they_are_decoded() {
         // 20001 x 1 pixels: tiny to build, over the side limit
@@ -131,10 +136,6 @@ mod tests {
         );
         let e = prepare_cover(&out).unwrap_err();
         assert!(e.contains("too large"), "{e}");
-        // the limits are what the doc says: bounded memory per image
-        assert!(MAX_ALLOC <= 256 * 1024 * 1024);
-        assert!(MAX_PIXELS * 4 <= 256 * 1024 * 1024);
-        assert!(MAX_SIDE <= 20_000);
     }
 
     #[test]
