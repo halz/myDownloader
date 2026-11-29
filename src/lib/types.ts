@@ -51,6 +51,12 @@ export interface DownloadItem {
   error: string | null;
   /** Bytes per second, 0 unless downloading. */
   speed: number;
+  /**
+   * True once the finished file's MD5 matched the hash from the API. False
+   * while unfinished, and for a completed file that could not be verified
+   * (verification off, or the API gave no hash).
+   */
+  verified: boolean;
 }
 
 export interface DownloadPackage {
@@ -187,18 +193,31 @@ export interface Commands {
   };
 
   list_packages: { args: Record<string, never>; result: DownloadPackage[] };
+  /** Queues paused and failed items; other states are left alone. */
   start_items: { args: { ids: number[] }; result: null };
   pause_items: { args: { ids: number[] }; result: null };
   /** Re-queues failed items. */
   retry_items: { args: { ids: number[] }; result: null };
   remove_items: { args: { ids: number[]; deleteFiles: boolean }; result: null };
   remove_packages: { args: { ids: number[]; deleteFiles: boolean }; result: null };
+  /** Queues every paused and failed item. Also lifts an API hold. */
   start_all: { args: Record<string, never>; result: null };
   pause_all: { args: Record<string, never>; result: null };
   /** Removes fully completed packages from the list (files stay on disk). */
   clear_completed: { args: Record<string, never>; result: null };
   /** Runs (or re-runs) archive extraction for a completed package. */
   extract_package: { args: { packageId: number }; result: null };
+  /**
+   * Shows an item in the OS file manager: selects the finished file when it
+   * exists, otherwise opens the folder it is (or will be) downloaded into.
+   */
+  reveal_item: { args: { id: number }; result: null };
+  /** Opens a package's destination folder in the OS file manager. */
+  open_package_dir: { args: { packageId: number }; result: null };
+
+  get_api_status: { args: Record<string, never>; result: ApiStatus };
+  /** Ends an API hold now and lets the queue try again. */
+  resume_api: { args: Record<string, never>; result: ApiStatus };
 
   /** `folderId: null` lists the root folder. `page` starts at 1. */
   browse_folder: {
@@ -242,6 +261,19 @@ export interface ProgressEvent {
   totalSpeed: number;
 }
 
+/**
+ * While the Rapidgator API keeps failing, the queue is put on hold instead of
+ * every item retrying on its own: items stay queued and nothing is requested
+ * until `retryAt` or until the user resumes.
+ */
+export interface ApiStatus {
+  available: boolean;
+  /** Why the queue is on hold (API or network error text). */
+  message: string | null;
+  /** When the next automatic attempt is made, unix seconds. */
+  retryAt: number | null;
+}
+
 export interface ExtractEvent {
   packageId: number;
   state: ExtractState;
@@ -273,5 +305,6 @@ export interface Events {
   /** Clipboard text that contains at least one Rapidgator link. */
   'clipboard:links': { text: string };
   'account:changed': AccountState;
+  'api:status': ApiStatus;
   'auth:required': AuthRequiredEvent;
 }
