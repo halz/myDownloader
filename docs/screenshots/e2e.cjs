@@ -39,7 +39,7 @@ const ok = (c, m) => { if (!c) throw new Error('FAIL: ' + m); console.log('ok  '
   const rows = page.locator('[role=table] label');
   ok((await rows.count()) === 3, 'three links checked');
   ok(await rows.nth(2).locator('input').isDisabled() && !(await rows.nth(2).locator('input').isChecked()), 'offline row is unchecked and disabled');
-  ok((await page.getByLabel('パッケージ名').inputValue()) === 'Trip.Video', 'package name derived from the first file');
+  ok((await page.getByLabel('パッケージ名', { exact: true }).inputValue()) === 'Trip.Video', 'package name derived from the first file');
   ok((await page.getByText('2 / 3 件を選択').count()) === 1, 'totals show 2 of 3 selected');
   await page.getByRole('button', { name: 'ダウンロードに追加' }).click();
   await page.getByRole('dialog').waitFor({ state: 'detached' });
@@ -407,7 +407,7 @@ const ok = (c, m) => { if (!c) throw new Error('FAIL: ' + m); console.log('ok  '
   ok((await addRows.first().textContent()).includes('既存'), 'the link that exists locally carries the 既存 mark');
   ok(!(await addRows.first().locator('input').isChecked()), 'existing row starts unchecked (skipExisting)');
   ok((await totals()).includes('4 / 5'), 'totals: 4 of 5 selected: ' + (await totals()).trim());
-  ok((await page3.getByLabel('パッケージ名').inputValue()) === '星降る図書館の司書', 'package name prefilled from the page clean title');
+  ok((await page3.getByLabel('パッケージ名', { exact: true }).inputValue()) === '星降る図書館の司書', 'package name prefilled from the page clean title');
   ok((await addRows.first().textContent()).includes('星降る図書館の司書'), 'rows show where the link came from');
   const checksBefore = await page3.evaluate(() => window.__mock.calls.check_links);
   await destInput.fill('/mnt/nas/books');
