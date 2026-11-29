@@ -37,7 +37,11 @@ async fn env_with_pages() -> (Env, MockPages) {
     // (these tests are about what a watch queues, not where it saves: the
     // package folder has its own tests)
     let env = setup(Opts {
-        tweak: Some(Box::new(|s| s.package_subfolder = false)),
+        tweak: Some(Box::new(|s| {
+            s.package_subfolder = false;
+            // (a package is "being extracted" for a moment after it finishes)
+            s.auto_extract = false;
+        })),
         ..Default::default()
     })
     .await;

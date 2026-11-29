@@ -748,6 +748,10 @@ impl Engine {
             Err(Fail::Crash) => Ok(Run::Skipped),
             Err(Fail::Msg(msg)) => {
                 let msg = self.ai_redact(&msg);
+                // Free the files before they are shown as failed: a Retry
+                // that follows at once must find them idle.
+                drop(_guard);
+                drop(_permit);
                 let _ = self.db.ai_fail_unfinished(&ids, &msg);
                 self.changed();
                 if matches!(self.db.get_item(id), Ok(Some(_))) {

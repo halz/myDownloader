@@ -262,7 +262,14 @@ async fn transient_info_failures_do_not_disable_md5_for_one_item() {
     env.add(vec![env.link("700", "a.bin", Some(30_000))], true)
         .await;
     until("hold", || !env.core.get_api_status().available).await;
-    assert_eq!(env.item_by_file("700").state, ItemState::Queued);
+    // The outage holds the item back; it does not fail it. The hold is
+    // announced an instant before the item is put back to queued, so both
+    // states are right here; anything else is not.
+    let held = env.item_by_file("700").state;
+    assert!(
+        matches!(held, ItemState::Queued | ItemState::Resolving),
+        "held, not failed: {held:?}"
+    );
     // The next try (after the backoff) gets the real info: corrupt data is caught.
     let it = env.wait_state("700", ItemState::Failed).await;
     assert!(it.error.unwrap().contains("MD5 mismatch"));
