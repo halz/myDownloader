@@ -45,6 +45,10 @@ export interface DownloadItem {
   relativeDir: string;
   /** 0 when not yet known. */
   size: number;
+  /**
+   * Bytes downloaded. While `verifying` it instead reports the progress of
+   * joining segments and checking the MD5, scaled onto `size`.
+   */
   downloaded: number;
   state: ItemState;
   /** Human readable failure reason (API `details` text when available). */

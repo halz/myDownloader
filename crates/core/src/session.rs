@@ -70,6 +70,10 @@ const FRESH_LOGIN: Duration = Duration::from_secs(30);
 const MAX_AUTO_LOGINS: usize = 3;
 const AUTO_LOGIN_WINDOW: Duration = Duration::from_secs(600);
 
+/// A retryable login failure is reported to every caller for this long
+/// without a new request (the queue's hold takes over after that).
+const LOGIN_FAILURE_MEMORY: Duration = Duration::from_secs(5);
+
 const KV_BLOCK: &str = "auth_block";
 const KV_2FA: &str = "needs_2fa";
 const KV_IGNORE_STORE: &str = "creds_ignored";
@@ -89,7 +93,7 @@ struct Inner {
     /// Number of automatic login requests sent so far (for single-flight).
     login_attempts: u64,
     /// Result of the latest failed automatic login request (network/5xx).
-    last_login_failure: Option<ApiError>,
+    last_login_failure: Option<(ApiError, Instant)>,
     /// When the current token came from an automatic login.
     auto_login_at: Option<Instant>,
     /// Successful automatic logins within the rate-limit window.
@@ -275,6 +279,11 @@ impl Session {
         Ok(st)
     }
 
+    /// The queue's hold is over: the next caller may try a login again.
+    pub fn forget_login_failure(&self) {
+        self.inner.lock().unwrap().last_login_failure = None;
+    }
+
     /// Ends the session. Works even when the keychain cannot be cleared: the
     /// stored credentials are then ignored from now on.
     pub fn logout(&self) {
@@ -364,9 +373,14 @@ impl Session {
                     return Ok(t.clone());
                 }
             }
-            if g.blocked.is_none() && g.login_attempts != seen_attempts {
-                if let Some(e) = &g.last_login_failure {
-                    return Err(e.clone());
+            // A caller that saw the session die only after the failed
+            // login was already over (it read `login_attempts` late) must
+            // not send another login either: honour a fresh failure too.
+            if g.blocked.is_none() {
+                if let Some((e, at)) = &g.last_login_failure {
+                    if g.login_attempts != seen_attempts || at.elapsed() < LOGIN_FAILURE_MEMORY {
+                        return Err(e.clone());
+                    }
                 }
             }
             g.blocked.clone()
@@ -444,7 +458,7 @@ impl Session {
             Err(e) if e.retryable() => {
                 // Network trouble is not an authentication verdict. Remember
                 // it so parallel waiters do not each send their own login.
-                self.inner.lock().unwrap().last_login_failure = Some(e.clone());
+                self.inner.lock().unwrap().last_login_failure = Some((e.clone(), Instant::now()));
                 Err(e)
             }
             Err(e) => {

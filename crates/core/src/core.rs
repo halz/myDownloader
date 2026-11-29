@@ -110,7 +110,27 @@ fn expand_dest(dest: &str, home: Option<&Path>) -> R<String> {
             }
         ));
     }
-    Ok(expanded.to_string_lossy().into_owned())
+    Ok(clean_path(&expanded).to_string_lossy().into_owned())
+}
+
+/// Resolves `.` and `..` lexically (an absolute path stays absolute; `..`
+/// at the root stays at the root). The download code refuses paths that
+/// contain `..`, so they must be gone before a folder is stored.
+fn clean_path(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 fn norm_dest(dest: &str) -> R<String> {
@@ -382,9 +402,23 @@ impl Core {
             }
         }
         let mut results: Vec<Option<CheckedLink>> = vec![None; pend.len()];
+        // After a retryable failure (outage, 5xx) the remaining batches are
+        // not tried: each would cost three more requests for nothing.
+        let mut retryable_failure: Option<ApiError> = None;
         for (b, chunk) in pend.chunks(25).enumerate() {
-            let urls: Vec<String> = chunk.iter().map(|p| p.url.clone()).collect();
-            let res = self.inner.session.check_link(&urls).await;
+            let res = match &retryable_failure {
+                Some(e) => Err(e.clone()),
+                None => {
+                    let urls: Vec<String> = chunk.iter().map(|p| p.url.clone()).collect();
+                    let r = self.inner.session.check_link(&urls).await;
+                    if let Err(e) = &r {
+                        if e.retryable() {
+                            retryable_failure = Some(e.clone());
+                        }
+                    }
+                    r
+                }
+            };
             for (i, p) in chunk.iter().enumerate() {
                 let mut link = CheckedLink {
                     url: p.url.clone(),
@@ -822,5 +856,14 @@ mod tests {
         assert!(expand_dest("~other/dl", Some(home)).is_err());
         assert!(expand_dest("~/dl", None).unwrap_err().contains("home"));
         assert!(expand_dest("  ", Some(home)).is_err());
+        assert_eq!(
+            expand_dest("/data/a/../b/./c/", Some(home)).unwrap(),
+            "/data/b/c"
+        );
+        assert_eq!(expand_dest("/data/../../x", Some(home)).unwrap(), "/x");
+        assert_eq!(
+            expand_dest("~/dl/../other", Some(home)).unwrap(),
+            "/home/u/other"
+        );
     }
 }

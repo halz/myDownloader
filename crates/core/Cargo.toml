@@ -21,3 +21,11 @@ tokio-util = "0.7.20"
 axum = "0.8.9"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["full"] }
+
+# Helper process for tests/join_crash.rs (killed at random moments).
+[[bin]]
+name = "crash_child"
+path = "tests/support/crash_child.rs"
+test = false
+doc = false
+bench = false

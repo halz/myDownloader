@@ -70,7 +70,7 @@ async fn dto_json_matches_types_ts() {
         assert!(s.get(k).is_some(), "settings.{k}");
     }
     assert_eq!(s["language"], "ja");
-    assert_eq!(s["connectionsPerFile"], 2);
+    assert_eq!(s["connectionsPerFile"], 1);
     let back: Settings = serde_json::from_value(s).unwrap();
     assert_eq!(back, env.core.get_settings());
 

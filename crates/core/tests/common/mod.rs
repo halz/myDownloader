@@ -84,6 +84,10 @@ pub struct MockState {
     /// When set, `file/download` returns the URL of this file path instead.
     pub dl_active: AtomicUsize,
     pub max_dl_active: AtomicUsize,
+    /// "endpoint:file_id" -> number of requests that named that file.
+    pub file_counts: Mutex<HashMap<String, usize>>,
+    /// "endpoint:file_id" -> HTTP status it always answers with.
+    pub fail_files: Mutex<HashMap<String, u16>>,
 }
 
 pub struct Mock {
@@ -124,6 +128,23 @@ impl MockState {
     pub fn expire_tokens(&self) {
         self.tokens.lock().unwrap().clear();
     }
+    pub fn file_count(&self, ep: &str, id: &str) -> usize {
+        *self
+            .file_counts
+            .lock()
+            .unwrap()
+            .get(&format!("{ep}:{id}"))
+            .unwrap_or(&0)
+    }
+    /// Every request of `ep` for file `id` answers with `http` (0 = stop).
+    pub fn fail_file(&self, ep: &str, id: &str, http: u16) {
+        let k = format!("{ep}:{id}");
+        if http == 0 {
+            self.fail_files.lock().unwrap().remove(&k);
+        } else {
+            self.fail_files.lock().unwrap().insert(k, http);
+        }
+    }
     pub fn fail_endpoint(&self, ep: &str, http: u16, times: usize) {
         self.fail.lock().unwrap().insert(ep.into(), (http, times));
     }
@@ -135,6 +156,13 @@ async fn api(
     Form(p): Form<HashMap<String, String>>,
 ) -> Response {
     *st.counts.lock().unwrap().entry(ep.clone()).or_default() += 1;
+    if let Some(id) = p.get("file_id") {
+        let k = format!("{ep}:{id}");
+        *st.file_counts.lock().unwrap().entry(k.clone()).or_default() += 1;
+        if let Some(code) = st.fail_files.lock().unwrap().get(&k) {
+            return (StatusCode::from_u16(*code).unwrap(), "boom").into_response();
+        }
+    }
     {
         let mut f = st.fail.lock().unwrap();
         if let Some((code, left)) = f.get_mut(&ep) {
@@ -362,6 +390,8 @@ async fn dl(
     r.body(Body::from_stream(stream)).unwrap()
 }
 
+/// `/ctl/failfile/<http>/<file_id>/<endpoint>` makes one file's requests fail
+/// (`0` ends it); `/ctl/filecount/<file_id>/<endpoint>` counts them.
 /// `/ctl/fail/<http>/<times>/<endpoint>` makes an endpoint answer with that
 /// HTTP status for the next `times` requests; `/ctl/count/<endpoint>` returns
 /// how many requests it has received. Lets an end-to-end script cause and end
@@ -372,6 +402,21 @@ async fn ctl_fail(
 ) -> String {
     st.fail_endpoint(&ep, code, times);
     "ok".into()
+}
+
+async fn ctl_fail_file(
+    State(st): State<Arc<MockState>>,
+    Path((code, id, ep)): Path<(u16, String, String)>,
+) -> String {
+    st.fail_file(&ep, &id, code);
+    "ok".into()
+}
+
+async fn ctl_file_count(
+    State(st): State<Arc<MockState>>,
+    Path((id, ep)): Path<(String, String)>,
+) -> String {
+    st.file_count(&ep, &id).to_string()
 }
 
 async fn ctl_count(State(st): State<Arc<MockState>>, Path(ep): Path<String>) -> String {
@@ -386,6 +431,8 @@ pub async fn start_mock() -> Mock {
         .route("/dl/{nonce}/{id}", get(dl))
         .route("/ctl/fail/{code}/{times}/{*ep}", get(ctl_fail))
         .route("/ctl/count/{*ep}", get(ctl_count))
+        .route("/ctl/failfile/{code}/{id}/{*ep}", get(ctl_fail_file))
+        .route("/ctl/filecount/{id}/{*ep}", get(ctl_file_count))
         .with_state(state.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();

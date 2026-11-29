@@ -856,7 +856,7 @@ async fn relative_destination_is_rejected() {
 }
 
 #[tokio::test]
-async fn default_connections_per_file_is_two() {
+async fn default_connections_per_file_is_one() {
     let env = setup(Opts::default()).await;
-    assert_eq!(env.core.get_settings().connections_per_file, 2);
+    assert_eq!(env.core.get_settings().connections_per_file, 1);
 }

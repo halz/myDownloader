@@ -251,7 +251,7 @@ impl Settings {
             default_dest_dir,
             recent_dest_dirs: vec![],
             max_concurrent_downloads: 3,
-            connections_per_file: 2,
+            connections_per_file: 1,
             speed_limit_enabled: false,
             speed_limit_kib: 1024,
             auto_start: true,

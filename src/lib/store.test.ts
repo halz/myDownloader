@@ -136,6 +136,13 @@ describe('verified', () => {
   });
 });
 
+describe('verifying progress', () => {
+  it('does not pull the package total back while an item verifies', () => {
+    const items = { 1: item(1, 1, { state: 'verifying', size: 1000, downloaded: 200 }), 2: item(2, 1, { state: 'completed', size: 1000, downloaded: 1000 }) };
+    expect(computeAgg([1, 2], items).downloaded).toBe(2000);
+  });
+});
+
 describe('api status', () => {
   it('starts unknown, follows api:status and clears when available', () => {
     expect(useApp.getState().apiStatus).toBeNull();

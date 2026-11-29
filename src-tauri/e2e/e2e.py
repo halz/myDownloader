@@ -202,7 +202,7 @@ def run_api_mode(a, w):
     w.wait(lambda: not w.find_all(css="[role=dialog]"), 15, "login dialog closed")
     st = w.invoke("get_api_status")
     ok(st == {"available": True, "message": None, "retryAt": None}, f"get_api_status when healthy: {st}")
-    ok(w.invoke("get_settings")["connectionsPerFile"] == 2, "default connectionsPerFile is 2")
+    ok(w.invoke("get_settings")["connectionsPerFile"] == 1, "default connectionsPerFile is 1")
     w.js("""window.__ev=[]; const cb=window.__TAURI_INTERNALS__.transformCallback(e=>window.__ev.push(e.payload));
       window.__TAURI_INTERNALS__.invoke('plugin:event|listen',{event:'api:status',target:{kind:'Any'},handler:cb});""")
 
@@ -296,6 +296,31 @@ def run_api_mode(a, w):
         path = f"{BASE}/dest/outage/{m['name']}"
         ok(os.path.exists(path) and md5(path) == m["md5"], f"bytes identical after the outage: {m['name']}")
     xshot("22-after-resume")
+
+    # ---- one file the API keeps failing on must not block the others
+    bad = "11111111111111111111111111111111"
+    ctl(f"failfile/503/{bad}/file/download")
+    links3 = [{"url": "u", "fileId": m["id"], "name": m["name"], "size": m["size"], "relativeDir": ""} for m in manifest.values()]
+    base_bad = int(ctl(f"filecount/{bad}/file/download"))  # earlier packages used this file too
+    t0 = time.time()
+    pid3 = w.invoke("add_package", name="one-bad-file", destDir=BASE + "/dest/badfile", password=None, links=links3, autoStart=True)
+    good3 = lambda: [i for i in items(w) if i["packageId"] == pid3 and i["fileId"] != bad]
+    w.wait(lambda: len(good3()) == 3 and all(i["state"] == "completed" for i in good3()), 150, "the healthy files complete although one file fails")
+    t_good = time.time() - t0
+    w.wait(lambda: next(i for i in items(w) if i["packageId"] == pid3 and i["fileId"] == bad)["state"] == "failed", 60, "the failing file ends as failed")
+    badit = next(i for i in items(w) if i["packageId"] == pid3 and i["fileId"] == bad)
+    n_bad = int(ctl(f"filecount/{bad}/file/download")) - base_bad
+    time.sleep(3)
+    ok(int(ctl(f"filecount/{bad}/file/download")) - base_bad == n_bad, "no further requests for the failed file")
+    ok(n_bad <= 6, f"the failing file got {n_bad} file/download requests in total (2 x 3 tries at most), all three healthy files completed after {t_good:.0f} s (the 24 MB one is throttled to ~90 s by the mock)")
+    ok(badit["error"], f"the failing file shows the API's message: {badit['error']!r}")
+    ok(w.invoke("get_api_status")["available"] is True, "no hold banner afterwards")
+    ok(all(i["verified"] for i in good3()), "healthy files verified by MD5")
+    for m in manifest.values():
+        if m["id"] != bad:
+            ok(md5(f"{BASE}/dest/badfile/{m['name']}") == m["md5"], f"bytes identical next to the failing file: {m['name']}")
+    xshot("23-one-bad-file")
+    ctl(f"failfile/0/{bad}/file/download")
     print("page-side IPC errors:", a.errs())
 
 # ===================================================================== run

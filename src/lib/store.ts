@@ -41,7 +41,9 @@ export function computeAgg(itemIds: readonly number[], itemsById: Readonly<Recor
     total++;
     counts[it.state]++;
     size += it.size;
-    downloaded += it.state === 'completed' && it.size > 0 ? it.size : it.downloaded;
+    // While verifying, `downloaded` is the progress of the join / MD5 pass
+    // (the file itself is complete), so it must not pull the total back.
+    downloaded += (it.state === 'completed' || it.state === 'verifying') && it.size > 0 ? it.size : it.downloaded;
     speed += it.speed;
   }
   let status: ItemState = 'queued';

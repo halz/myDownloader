@@ -129,7 +129,7 @@ export function SettingsScreen() {
             <Row label={t('settings.maxConcurrent')} hint="1–10" htmlFor="s-max">
               <input id="s-max" type="number" min={1} max={10} className="input w-24 tnum" value={draft.maxConcurrentDownloads} onChange={(e) => set('maxConcurrentDownloads', clampInt(e.target.value, 1, 10, draft.maxConcurrentDownloads))} />
             </Row>
-            <Row label={t('settings.connections')} hint="1–8" htmlFor="s-conn">
+            <Row label={t('settings.connections')} hint={t('settings.connectionsHint')} htmlFor="s-conn">
               <input id="s-conn" type="number" min={1} max={8} className="input w-24 tnum" value={draft.connectionsPerFile} onChange={(e) => set('connectionsPerFile', clampInt(e.target.value, 1, 8, draft.connectionsPerFile))} />
             </Row>
             {check('autoStart', t('settings.autoStart'), t('settings.autoStartHint'))}

@@ -75,10 +75,22 @@ pub struct ItemRuntime {
     received: Arc<AtomicU64>,
     base_downloaded: AtomicU64,
     speed: Mutex<SpeedCalc>,
+    /// Progress of the join / MD5 phase (`verifying`): bytes done of bytes
+    /// to process. While it runs, `downloaded()` reports this fraction of
+    /// the file size, so the UI shows a moving bar instead of a frozen one.
+    verify_done: Arc<AtomicU64>,
+    verify_total: AtomicU64,
+    verify_size: AtomicU64,
 }
 
 impl ItemRuntime {
     fn downloaded(&self) -> u64 {
+        let total = self.verify_total.load(Ordering::Relaxed);
+        if total > 0 && *self.state.lock().unwrap() == ItemState::Verifying {
+            let done = self.verify_done.load(Ordering::Relaxed).min(total);
+            let size = self.verify_size.load(Ordering::Relaxed);
+            return (size as u128 * done as u128 / total as u128) as u64;
+        }
         let segs = self.segs.lock().unwrap();
         if segs.is_empty() {
             self.base_downloaded.load(Ordering::Relaxed)
@@ -138,9 +150,22 @@ enum Exit {
     Requeue,
 }
 
+/// What a retryable API failure means for the item that saw it.
+#[derive(PartialEq, Eq, Debug)]
+enum Verdict {
+    Ok,
+    /// The queue is on hold: put the item back.
+    Hold,
+    /// The API is up and answers for other files, but not for this one
+    /// (again): the item fails.
+    ItemFailed,
+}
+
 /// API health as the queue sees it. A failed request (after the client's own
 /// three tries) puts the whole queue on hold; when the backoff is over a
-/// single item probes the API, and only a success releases the rest.
+/// single item probes the API (a different one each time, so one file the
+/// API keeps failing on cannot block the rest), and only a success releases
+/// the others.
 struct Gate {
     /// Some API call succeeded since the last failure (or since startup).
     verified: bool,
@@ -152,6 +177,12 @@ struct Gate {
     step: usize,
     /// Item currently probing the API.
     probe: Option<i64>,
+    /// Items whose API call failed during the current hold. They are not
+    /// probed again while other candidates remain.
+    probe_failed: HashSet<i64>,
+    /// Items that failed a probe and then saw the API answer for another
+    /// item. Their next retryable failure is theirs, not the API's.
+    suspects: HashSet<i64>,
 }
 
 pub struct Engine {
@@ -252,6 +283,33 @@ fn plan_segments(size: u64, conns: u32, min_seg: u64) -> Vec<SegRow> {
         .collect()
 }
 
+/// The segments the download will really use: the stored ones while they
+/// are valid, otherwise a fresh plan from the current settings.
+fn effective_plan(
+    stored: Vec<SegRow>,
+    size: u64,
+    single_conn: bool,
+    conns: u32,
+    min_seg: u64,
+) -> Vec<SegRow> {
+    if segments_valid(&stored, size) {
+        stored
+    } else {
+        plan_segments(size, if single_conn { 1 } else { conns }, min_seg)
+    }
+}
+
+/// Extra disk space the join of a segment plan needs at its peak: a segment
+/// is copied onto the first one while its own file still exists, so the
+/// largest segment other than the first is present twice. 0 for one segment.
+fn join_extra(rows: &[SegRow]) -> u64 {
+    rows.iter()
+        .skip(1)
+        .map(|r| r.end.saturating_sub(r.start))
+        .max()
+        .unwrap_or(0)
+}
+
 fn segments_valid(rows: &[SegRow], size: u64) -> bool {
     if rows.is_empty() || rows[0].start != 0 {
         return false;
@@ -305,6 +363,8 @@ impl Engine {
                 message: None,
                 step: 0,
                 probe: None,
+                probe_failed: HashSet::new(),
+                suspects: HashSet::new(),
             }),
         });
         e.apply_settings(settings);
@@ -343,18 +403,27 @@ impl Engine {
 
     // ------------------------------------------------------ API hold
 
-    fn status_of(&self, g: &Gate) -> ApiStatus {
-        let waiting = g.held && Instant::now() < g.until;
+    /// Nothing is queued or running: a hold has nothing to hold back.
+    fn idle(&self) -> bool {
+        self.running.lock().unwrap().is_empty()
+            && self.db.queued_ids(1).map(|v| v.is_empty()).unwrap_or(false)
+    }
+
+    fn status_of(g: &Gate, idle: bool) -> ApiStatus {
+        let held = g.held && !idle;
+        let waiting = held && Instant::now() < g.until;
         ApiStatus {
-            available: !g.held,
-            message: if g.held { g.message.clone() } else { None },
+            available: !held,
+            message: if held { g.message.clone() } else { None },
             retry_at: waiting.then_some(g.retry_at),
         }
     }
 
     pub fn api_status(&self) -> ApiStatus {
+        // Not under the gate lock: `idle` takes other locks.
+        let idle = self.idle();
         let g = self.gate.lock().unwrap();
-        self.status_of(&g)
+        Self::status_of(&g, idle)
     }
 
     fn emit_status(&self) {
@@ -367,10 +436,14 @@ impl Engine {
         g.held && Instant::now() < g.until
     }
 
-    /// An API call got an answer (a definitive error counts as an answer).
-    fn api_ok(&self) {
+    /// An API call of item `id` got an answer (a definitive error counts as
+    /// an answer). The API is up: the hold ends, and the items that failed
+    /// their probe meanwhile become suspects (see [`Gate::suspects`]).
+    fn api_ok(&self, id: i64) {
         let was_held = {
             let mut g = self.gate.lock().unwrap();
+            g.suspects.remove(&id);
+            g.probe_failed.remove(&id);
             if g.verified && !g.held {
                 return;
             }
@@ -380,6 +453,8 @@ impl Engine {
             g.step = 0;
             g.probe = None;
             g.message = None;
+            let failed: Vec<i64> = g.probe_failed.drain().collect();
+            g.suspects.extend(failed);
             was
         };
         if was_held {
@@ -388,14 +463,18 @@ impl Engine {
         self.schedule();
     }
 
-    /// An API call failed with a retryable error even after the client's
-    /// three tries: hold the queue.
-    fn api_failed(self: &Arc<Self>, e: &ApiError) {
+    /// An API call of item `id` failed with a retryable error even after the
+    /// client's three tries.
+    fn api_failed(self: &Arc<Self>, id: i64, e: &ApiError) -> Verdict {
         let delay = {
             let mut g = self.gate.lock().unwrap();
+            if g.verified && g.suspects.remove(&id) {
+                return Verdict::ItemFailed;
+            }
+            g.probe_failed.insert(id);
             if g.held && Instant::now() < g.until {
                 // Several workers saw the same outage: count it once.
-                return;
+                return Verdict::Hold;
             }
             let steps = &self.tuning.hold_backoff;
             let delay = steps
@@ -418,24 +497,22 @@ impl Engine {
                 _ = eng.root.cancelled() => {}
                 _ = tokio::time::sleep(delay) => {
                     // Probing starts now: the retry time has passed.
+                    eng.session.forget_login_failure();
                     eng.emit_status();
                     eng.schedule();
                 }
             }
         });
+        Verdict::Hold
     }
 
-    /// Looks at the outcome of an API call. Returns true when the queue is
-    /// now on hold because of it.
-    fn note_api<T>(self: &Arc<Self>, r: &std::result::Result<T, ApiError>) -> bool {
+    /// Looks at the outcome of item `id`'s API call.
+    fn note_api<T>(self: &Arc<Self>, id: i64, r: &std::result::Result<T, ApiError>) -> Verdict {
         match r {
-            Err(e) if e.retryable() => {
-                self.api_failed(e);
-                true
-            }
+            Err(e) if e.retryable() => self.api_failed(id, e),
             _ => {
-                self.api_ok();
-                false
+                self.api_ok(id);
+                Verdict::Ok
             }
         }
     }
@@ -454,6 +531,7 @@ impl Engine {
                 false
             }
         };
+        self.session.forget_login_failure();
         if changed {
             self.emit_status();
         }
@@ -479,6 +557,28 @@ impl Engine {
         }
         let max = self.settings().max_concurrent_downloads as usize;
         let mut started = false;
+        // A hold with nothing queued or running holds nothing back (the
+        // user paused or removed everything): drop it.
+        if self.idle() {
+            let cleared = {
+                let mut g = self.gate.lock().unwrap();
+                let was = g.held;
+                if was {
+                    g.held = false;
+                    g.step = 0;
+                    g.probe = None;
+                    g.message = None;
+                }
+                g.probe_failed.clear();
+                g.suspects.clear();
+                was
+            };
+            if cleared {
+                self.session.forget_login_failure();
+                self.emit_status();
+            }
+            return;
+        }
         // On hold: nothing starts. Right after a hold (or at startup): one
         // item at a time until an API call has succeeded.
         let probe_only = {
@@ -493,10 +593,30 @@ impl Engine {
             if running.len() >= max {
                 return;
             }
-            let ids = match self.db.queued_ids(max + running.len()) {
+            let extra = if probe_only {
+                self.gate.lock().unwrap().probe_failed.len()
+            } else {
+                0
+            };
+            let mut ids = match self.db.queued_ids(max + running.len() + extra) {
                 Ok(i) => i,
                 Err(_) => return,
             };
+            if probe_only {
+                // Probe with an item that has not failed a probe during this
+                // hold; when every candidate has, start the round again.
+                let mut g = self.gate.lock().unwrap();
+                let fresh: Vec<i64> = ids
+                    .iter()
+                    .copied()
+                    .filter(|i| !g.probe_failed.contains(i) && !running.contains_key(i))
+                    .collect();
+                if fresh.is_empty() {
+                    g.probe_failed.clear();
+                } else {
+                    ids = fresh;
+                }
+            }
             for id in ids {
                 if running.len() >= max {
                     break;
@@ -537,6 +657,9 @@ impl Engine {
                             last: 0,
                             speed: 0.0,
                         }),
+                        verify_done: Arc::new(AtomicU64::new(0)),
+                        verify_total: AtomicU64::new(0),
+                        verify_size: AtomicU64::new(0),
                     }),
                     handle: Mutex::new(None),
                 });
@@ -773,12 +896,9 @@ impl Engine {
                 };
                 // Only a failure is noted here: the API counts as working
                 // once `file/download` has answered too.
-                let on_hold = match &res {
-                    Err(e) if e.retryable() => {
-                        self.api_failed(e);
-                        true
-                    }
-                    _ => false,
+                let verdict = match &res {
+                    Err(e) if e.retryable() => self.api_failed(id, e),
+                    _ => Verdict::Ok,
                 };
                 match res {
                     Ok(info) => {
@@ -798,7 +918,8 @@ impl Engine {
                     // The API is failing (not answering "no"): never record
                     // this item as "info done", it would lose its MD5 check
                     // for good. Wait until the API works again.
-                    Err(_) if on_hold => return Exit::Requeue,
+                    Err(_) if verdict == Verdict::Hold => return Exit::Requeue,
+                    Err(e) if verdict == Verdict::ItemFailed => return Exit::Failed(e.details),
                     // A definitive answer (e.g. unknown file): go on without a hash.
                     Err(_) => {}
                 }
@@ -837,25 +958,31 @@ impl Engine {
         let settings = self.settings();
         if item.size > 0 {
             let mut need = item.size.saturating_sub(item.downloaded.min(item.size));
-            // Joining the segments needs room for one extra segment.
-            let n_seg = plan_segments(
+            // The plan the download will really use: the stored segments if
+            // they are still valid, else a fresh one from the current setting.
+            let plan = effective_plan(
+                self.db.load_segments(id).unwrap_or_default(),
                 item.size,
-                if item.single_conn {
-                    1
-                } else {
-                    settings.connections_per_file
-                },
+                item.single_conn,
+                settings.connections_per_file,
                 self.tuning.min_segment_size,
-            )
-            .len() as u64;
-            if n_seg > 1 {
-                need += item.size.div_ceil(n_seg);
-            }
+            );
+            let extra = join_extra(&plan);
+            need += extra;
             if let Some(dir) = final_path.parent() {
                 if let Ok(free) = fs4::available_space(dir) {
                     if free < need {
+                        let join_note = if extra > 0 {
+                            format!(
+                                " This includes {} of extra room that joining the {} parts needs; with 1 connection per file (Settings) no extra space is needed.",
+                                fmt_bytes(extra),
+                                plan.len()
+                            )
+                        } else {
+                            String::new()
+                        };
                         return Exit::Failed(format!(
-                            "Not enough free disk space: {} needed, {} available",
+                            "Not enough free disk space: {} needed, {} available.{join_note}",
                             fmt_bytes(need),
                             fmt_bytes(free)
                         ));
@@ -871,9 +998,18 @@ impl Engine {
         let mut restarts = 0u32;
         let mut reset = false;
         let max_stalls = self.tuning.max_stall_retries;
+        // Everything is downloaded already (the item was paused or the app
+        // stopped while joining or verifying): no new link, no transfer.
+        let already_complete = self.segments_complete(id, item.size, &part);
+        if already_complete {
+            self.reload_segments(id, run);
+        }
         loop {
             if token.is_cancelled() {
                 return Exit::Cancelled;
+            }
+            if already_complete {
+                break;
             }
             let u = match url.clone() {
                 Some(u) => u,
@@ -887,8 +1023,10 @@ impl Engine {
                             None => return Exit::Cancelled,
                             Some(r) => r,
                         };
-                    if self.note_api(&res) {
-                        return Exit::Requeue;
+                    match (self.note_api(id, &res), &res) {
+                        (Verdict::Hold, _) => return Exit::Requeue,
+                        (Verdict::ItemFailed, Err(e)) => return Exit::Failed(e.details.clone()),
+                        _ => {}
                     }
                     match res {
                         Ok(d) => {
@@ -964,14 +1102,16 @@ impl Engine {
                         None => return Exit::Cancelled,
                         Some(r) => r,
                     };
-                    if matches!(&res, Err(e) if e.retryable()) {
-                        if let Err(e) = &res {
-                            self.api_failed(e);
+                    if let Err(e) = &res {
+                        if e.retryable() {
+                            // Ask again once the API is back; do not verify
+                            // against the old file's hash.
+                            let _ = self.db.reset_info(id);
+                            return match self.api_failed(id, e) {
+                                Verdict::ItemFailed => Exit::Failed(e.details.clone()),
+                                _ => Exit::Requeue,
+                            };
                         }
-                        // Ask again once the API is back; do not verify
-                        // against the old file's hash.
-                        let _ = self.db.reset_info(id);
-                        return Exit::Requeue;
                     }
                     match res {
                         Ok(info) => {
@@ -1027,12 +1167,26 @@ impl Engine {
             item.size = total;
             let _ = self.db.set_size(id, total);
         }
-        self.set_state(id, run, ItemState::Verifying);
         let rows = self.segment_rows(run);
+        let will_md5 = settings.verify_md5 && is_md5(&item.hash);
+        let join_bytes: u64 = rows.iter().skip(1).map(|r| r.end - r.start).sum();
+        run.rt.verify_done.store(0, Ordering::Relaxed);
+        run.rt.verify_size.store(item.size, Ordering::Relaxed);
+        run.rt.verify_total.store(
+            join_bytes + if will_md5 { item.size } else { 0 },
+            Ordering::Relaxed,
+        );
+        self.set_state(id, run, ItemState::Verifying);
         if rows.len() > 1 {
             let flag = Arc::new(AtomicBool::new(false));
-            let (db, p2, f2) = (self.db.clone(), part.clone(), flag.clone());
-            let mut h = tokio::task::spawn_blocking(move || join_segments(&db, id, &p2, rows, &f2));
+            let (db, p2, f2, pr) = (
+                self.db.clone(),
+                part.clone(),
+                flag.clone(),
+                run.rt.verify_done.clone(),
+            );
+            let mut h =
+                tokio::task::spawn_blocking(move || join_segments(&db, id, &p2, rows, &f2, &pr));
             let res = tokio::select! {
                 _ = token.cancelled() => { flag.store(true, Ordering::Relaxed); let _ = h.await; self.reload_segments(id, run); return Exit::Cancelled; }
                 r = &mut h => r,
@@ -1047,11 +1201,23 @@ impl Engine {
                 Err(e) => return Exit::Failed(format!("Internal error: {e}")),
             }
         }
+        // A file of the wrong length is never reported complete, whatever the
+        // MD5 setting says.
+        if item.size > 0 {
+            let len = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+            if len != item.size {
+                self.discard_download(id, run, &part);
+                return Exit::Failed(format!(
+                    "The downloaded file has the wrong size ({len} of {} bytes). It was deleted; start it again.",
+                    item.size
+                ));
+            }
+        }
         let mut verified = false;
-        if settings.verify_md5 && is_md5(&item.hash) {
+        if will_md5 {
             let flag = Arc::new(AtomicBool::new(false));
-            let (p2, f2) = (part.clone(), flag.clone());
-            let mut h = tokio::task::spawn_blocking(move || md5_file(&p2, &f2));
+            let (p2, f2, pr) = (part.clone(), flag.clone(), run.rt.verify_done.clone());
+            let mut h = tokio::task::spawn_blocking(move || md5_file(&p2, &f2, &pr));
             let res = tokio::select! {
                 _ = token.cancelled() => { flag.store(true, Ordering::Relaxed); let _ = h.await; return Exit::Cancelled; }
                 r = &mut h => r,
@@ -1063,11 +1229,7 @@ impl Engine {
                 Err(e) => return Exit::Failed(format!("Internal error: {e}")),
             };
             if !got.eq_ignore_ascii_case(&item.hash) {
-                let _ = std::fs::remove_file(&part);
-                run.rt.segs.lock().unwrap().clear();
-                let _ = self.db.clear_segments(id);
-                let _ = self.db.set_downloaded(id, 0);
-                run.rt.base_downloaded.store(0, Ordering::Relaxed);
+                self.discard_download(id, run, &part);
                 return Exit::Failed(format!(
                     "MD5 mismatch: expected {}, got {}. The corrupted file was deleted.",
                     item.hash.to_ascii_lowercase(),
@@ -1109,6 +1271,33 @@ impl Engine {
         }
         let _ = self.db.set_state(id, ItemState::Completed, None);
         Exit::Completed
+    }
+
+    /// Throws away a finished-but-wrong download so a retry starts clean.
+    fn discard_download(&self, id: i64, run: &Running, part: &Path) {
+        remove_part_files(part);
+        run.rt.segs.lock().unwrap().clear();
+        let _ = self.db.clear_segments(id);
+        let _ = self.db.set_downloaded(id, 0);
+        run.rt.base_downloaded.store(0, Ordering::Relaxed);
+    }
+
+    /// True when the stored segment plan is complete and its files are all
+    /// there (also after a join that was cut short).
+    fn segments_complete(&self, id: i64, size: u64, part: &Path) -> bool {
+        if size == 0 {
+            return false;
+        }
+        let Ok(rows) = self.db.load_segments(id) else {
+            return false;
+        };
+        segments_valid(&rows, size)
+            && rows.iter().all(|r| {
+                r.pos == r.end - r.start
+                    && std::fs::metadata(seg_path(part, r.start))
+                        .map(|m| m.len() >= r.pos)
+                        .unwrap_or(false)
+            })
     }
 
     /// After a join the database holds the merged segments: make the runtime
@@ -1325,6 +1514,7 @@ impl Engine {
         // and free their slots, the scheduler must find nothing of ours
         // left to start.
         self.db.pause_queued(ids)?;
+        self.schedule();
         for _ in 0..3 {
             let runs: Vec<Arc<Running>> =
                 ids.iter().filter_map(|id| self.running_of(*id)).collect();
@@ -1585,6 +1775,7 @@ fn join_segments(
     part: &Path,
     mut rows: Vec<SegRow>,
     stop: &AtomicBool,
+    progress: &AtomicU64,
 ) -> std::io::Result<bool> {
     use std::io::{Read, Seek, SeekFrom, Write};
     let bad = |m: String| std::io::Error::new(std::io::ErrorKind::InvalidData, m);
@@ -1605,6 +1796,14 @@ fn join_segments(
             return Err(bad(format!("{} is too short", src_path.display())));
         }
         let mut dst = std::fs::OpenOptions::new().write(true).open(part)?;
+        // `set_len` below would zero-extend a `.part` that is too short and
+        // turn missing data into silent zeros.
+        if dst.metadata()?.len() < head_len {
+            return Err(bad(format!(
+                "{} is shorter than the {head_len} bytes it must hold",
+                part.display()
+            )));
+        }
         // Drop whatever an interrupted join left behind.
         dst.set_len(head_len)?;
         dst.seek(SeekFrom::Start(head_len))?;
@@ -1621,6 +1820,7 @@ fn join_segments(
             }
             dst.write_all(&buf[..n])?;
             left -= n as u64;
+            progress.fetch_add(n as u64, Ordering::Relaxed);
         }
         dst.sync_data()?;
         rows[0].end = next.end;
@@ -1633,12 +1833,23 @@ fn join_segments(
         let _ = std::fs::remove_file(&src_path);
     }
     let f = std::fs::OpenOptions::new().write(true).open(part)?;
+    if f.metadata()?.len() < rows[0].end {
+        return Err(bad(format!(
+            "{} is shorter than the {} bytes it must hold",
+            part.display(),
+            rows[0].end
+        )));
+    }
     f.set_len(rows[0].end)?;
     Ok(true)
 }
 
 /// MD5 of a file; `None` when `stop` was raised.
-fn md5_file(path: &Path, stop: &AtomicBool) -> std::io::Result<Option<String>> {
+fn md5_file(
+    path: &Path,
+    stop: &AtomicBool,
+    progress: &AtomicU64,
+) -> std::io::Result<Option<String>> {
     use std::io::Read;
     let mut f = std::fs::File::open(path)?;
     let mut h = Md5::new();
@@ -1652,6 +1863,7 @@ fn md5_file(path: &Path, stop: &AtomicBool) -> std::io::Result<Option<String>> {
             break;
         }
         h.update(&buf[..n]);
+        progress.fetch_add(n as u64, Ordering::Relaxed);
     }
     Ok(Some(
         h.finalize()
@@ -1708,7 +1920,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let (db, id, part, rows, all) = setup(d.path(), &[3_000_000, 2_000_000, 1_000_001]);
         let stop = AtomicBool::new(false);
-        assert!(join_segments(&db, id, &part, rows, &stop).unwrap());
+        assert!(join_segments(&db, id, &part, rows, &stop, &AtomicU64::new(0)).unwrap());
         assert_eq!(std::fs::read(&part).unwrap(), all);
         let mut names: Vec<_> = std::fs::read_dir(d.path())
             .unwrap()
@@ -1730,7 +1942,7 @@ mod tests {
         let (db, id, part, rows, all) = setup(d.path(), &[1000, 1000, 1000]);
         // Stopped before anything is merged: nothing changes.
         let stop = AtomicBool::new(true);
-        assert!(!join_segments(&db, id, &part, rows.clone(), &stop).unwrap());
+        assert!(!join_segments(&db, id, &part, rows.clone(), &stop, &AtomicU64::new(0)).unwrap());
         assert_eq!(std::fs::metadata(&part).unwrap().len(), 1000);
         assert_eq!(db.load_segments(id).unwrap().len(), 3);
         // Garbage left by an interrupted append is dropped, then the join finishes.
@@ -1741,12 +1953,74 @@ mod tests {
         std::io::Write::write_all(&mut f, b"garbage-from-a-crash").unwrap();
         drop(f);
         let stop = AtomicBool::new(false);
-        assert!(join_segments(&db, id, &part, rows, &stop).unwrap());
+        assert!(join_segments(&db, id, &part, rows, &stop, &AtomicU64::new(0)).unwrap());
         assert_eq!(std::fs::read(&part).unwrap(), all);
         // A missing segment file is an error, not silent corruption.
         let (db, id, part, rows, _) = setup(d.path(), &[10, 10]);
         std::fs::remove_file(seg_path(&part, 10)).unwrap();
-        assert!(join_segments(&db, id, &part, rows, &AtomicBool::new(false)).is_err());
+        assert!(join_segments(
+            &db,
+            id,
+            &part,
+            rows,
+            &AtomicBool::new(false),
+            &AtomicU64::new(0)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn free_space_estimate_follows_the_stored_plan() {
+        let mb = 1 << 20;
+        // Fresh plans: 1 connection needs nothing extra, n connections one segment.
+        assert_eq!(join_extra(&plan_segments(100 * mb, 1, mb)), 0);
+        assert_eq!(join_extra(&plan_segments(100 * mb, 2, mb)), 50 * mb);
+        assert_eq!(join_extra(&plan_segments(100 * mb, 4, mb)), 25 * mb);
+        // A stored 2-segment plan wins over a setting of 8 connections ...
+        let stored = plan_segments(100 * mb, 2, mb);
+        let plan = effective_plan(stored.clone(), 100 * mb, false, 8, mb);
+        assert_eq!(plan, stored);
+        assert_eq!(join_extra(&plan), 50 * mb);
+        // ... and a stored single segment means no extra space, whatever the setting.
+        let plan = effective_plan(plan_segments(100 * mb, 1, mb), 100 * mb, false, 8, mb);
+        assert_eq!(join_extra(&plan), 0);
+        // An invalid stored plan (wrong size) is replaced by the settings.
+        let plan = effective_plan(plan_segments(10 * mb, 2, mb), 100 * mb, false, 4, mb);
+        assert_eq!(join_extra(&plan), 25 * mb);
+        assert_eq!(join_extra(&plan_segments(0, 4, mb)), 0);
+    }
+
+    #[test]
+    fn join_refuses_a_part_that_is_too_short_and_never_zero_extends() {
+        let d = tempfile::tempdir().unwrap();
+        let (db, id, part, rows, _) = setup(d.path(), &[1000, 1000]);
+        // The first segment lost its tail: the join must fail, not pad with zeros.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&part)
+            .unwrap()
+            .set_len(400)
+            .unwrap();
+        let stop = AtomicBool::new(false);
+        let err = join_segments(&db, id, &part, rows, &stop, &AtomicU64::new(0)).unwrap_err();
+        assert!(err.to_string().contains("shorter"), "{err}");
+        assert_eq!(std::fs::metadata(&part).unwrap().len(), 400);
+        assert_eq!(db.load_segments(id).unwrap().len(), 2);
+        // Already joined in the database but the file is short: also an error.
+        let (db, id, part, _, _) = setup(d.path(), &[1000]);
+        let rows = vec![SegRow {
+            start: 0,
+            end: 1000,
+            pos: 1000,
+        }];
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&part)
+            .unwrap()
+            .set_len(10)
+            .unwrap();
+        assert!(join_segments(&db, id, &part, rows, &stop, &AtomicU64::new(0)).is_err());
+        assert_eq!(std::fs::metadata(&part).unwrap().len(), 10);
     }
 
     #[test]

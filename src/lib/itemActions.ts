@@ -7,7 +7,7 @@ import type { DownloadItem } from './types';
  */
 export const isStartable = (i: Pick<DownloadItem, 'state'>): boolean => i.state === 'paused' || i.state === 'failed';
 export const isPausable = (i: Pick<DownloadItem, 'state'>): boolean =>
-  i.state === 'queued' || i.state === 'resolving' || i.state === 'downloading';
+  i.state === 'queued' || i.state === 'resolving' || i.state === 'downloading' || i.state === 'verifying';
 export const isRetryable = (i: Pick<DownloadItem, 'state'>): boolean => i.state === 'failed';
 
 export const startableIds = (items: readonly DownloadItem[]): number[] => items.filter(isStartable).map((i) => i.id);

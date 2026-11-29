@@ -27,7 +27,7 @@ describe('start enablement', () => {
   });
   it('retry stays failed-only and pause covers active items', () => {
     expect(retryableIds(all)).toEqual([7]);
-    expect(pausableIds(all)).toEqual([1, 2, 3]);
+    expect(pausableIds(all)).toEqual([1, 2, 3, 4]);
   });
 });
 

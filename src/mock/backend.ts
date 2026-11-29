@@ -54,7 +54,7 @@ let settings: Settings = {
   defaultDestDir: '/home/user/Downloads',
   recentDestDirs: ['/home/user/Downloads', '/mnt/nas/backups', '/home/user/Videos/Archive'],
   maxConcurrentDownloads: 3,
-  connectionsPerFile: 2,
+  connectionsPerFile: 1,
   speedLimitEnabled: false,
   speedLimitKib: 5120,
   autoStart: true,
@@ -272,15 +272,19 @@ function tick() {
       it.speed = sp;
       if (it.downloaded >= it.size) {
         it.speed = 0;
-        rt.ticks = 2;
+        rt.ticks = 4;
         it.state = settings.verifyMd5 ? 'verifying' : 'completed';
+        // While verifying, `downloaded` is the progress of the join / MD5 pass.
+        if (settings.verifyMd5) it.downloaded = 0;
         it.verified = false;
         structural = true;
       }
       total += it.speed;
       changed.set(it.id, it);
     } else if (it.state === 'verifying') {
-      if (--rt.ticks <= 0) {
+      rt.ticks--;
+      it.downloaded = Math.round(it.size * Math.max(0, 1 - rt.ticks / 4));
+      if (rt.ticks <= 0) {
         it.state = 'completed';
         it.verified = true;
         structural = true;
@@ -529,7 +533,7 @@ const impl: Impl = {
 
   list_packages: () => clone(packages),
   start_items: ({ ids }) => (setState(ids, ['paused', 'failed'], 'queued'), null),
-  pause_items: ({ ids }) => (setState(ids, ['queued', 'downloading', 'resolving'], 'paused'), null),
+  pause_items: ({ ids }) => (setState(ids, ['queued', 'downloading', 'resolving', 'verifying'], 'paused'), null),
   retry_items: ({ ids }) => (setState(ids, ['failed'], 'queued'), null),
   remove_items: ({ ids }) => {
     for (const p of packages) p.items = p.items.filter((i) => !ids.includes(i.id));
@@ -549,7 +553,7 @@ const impl: Impl = {
     return null;
   },
   pause_all: () => {
-    setState(packages.flatMap((p) => p.items.map((i) => i.id)), ['queued', 'downloading', 'resolving'], 'paused');
+    setState(packages.flatMap((p) => p.items.map((i) => i.id)), ['queued', 'downloading', 'resolving', 'verifying'], 'paused');
     return null;
   },
   clear_completed: () => {
