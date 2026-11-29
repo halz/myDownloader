@@ -313,6 +313,7 @@ pub async fn browse_folder(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn add_remote(
     core: State<'_, Core>,
     name: String,
