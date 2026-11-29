@@ -680,3 +680,22 @@ fn rar_missing_volume() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn comic_book_names_give_their_cover() {
+    let tmp = tempfile::tempdir().unwrap();
+    let e = entries_of(&["002.jpg", "001.jpg"]);
+    let z = p(tmp.path(), "a.cbz");
+    fs::write(&z, make_zip(&borrowed(&e), CompressionMethod::Stored, None, &[])).unwrap();
+    let c = read_cover(&set_of(&z), &[], 1 << 20).unwrap().unwrap();
+    assert_eq!(c.entry_name, "001.jpg");
+    let s = p(tmp.path(), "b.cb7");
+    fs::write(&s, make_7z(&borrowed(&e), None, true, false)).unwrap();
+    let c = read_cover(&set_of(&s), &[], 1 << 20).unwrap().unwrap();
+    assert_eq!(c.entry_name, "001.jpg");
+    // a rar (fixture without images) read as .cbr: no cover, but readable
+    let f = fixture("version.rar", tmp.path());
+    let r = p(tmp.path(), "c.cbr");
+    fs::rename(&f, &r).unwrap();
+    assert!(read_cover(&set_of(&r), &[], 1 << 20).unwrap().is_none());
+}

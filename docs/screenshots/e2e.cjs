@@ -78,6 +78,7 @@ const ok = (c, m) => { if (!c) throw new Error('FAIL: ' + m); console.log('ok  '
   await page.evaluate(() => window.__mock.emit('clipboard:links', { text: 'see https://rapidgator.net/file/clip001/Clip.One.zip.html' }));
   await page.locator('[role=table] label').first().waitFor();
   ok((await page.locator('[role=table] label').count()) === 1, 'clipboard:links opens dialog and checks automatically');
+  ok((await page.evaluate(() => window.__mock.callLog.filter((c) => c.cmd === 'check_links').pop().args.readPages)) === false, 'clipboard text is checked with readPages: false');
   await page.evaluate(() => window.__mock.emit('clipboard:links', { text: 'https://rapidgator.net/file/clip002/Clip.Two.zip.html' }));
   await page.waitForFunction(() => document.querySelectorAll('[role=table] label').length === 2);
   ok(true, 'second clipboard:links appended while open');
@@ -245,7 +246,9 @@ const ok = (c, m) => { if (!c) throw new Error('FAIL: ' + m); console.log('ok  '
   await page3.getByText('不明なプレースホルダ {oops}').waitFor();
   ok(await page3.getByRole('button', { name: '保存', exact: true }).isDisabled(), 'unknown placeholder blocks saving');
   await page3.locator('input[id$="-stage"]').fill('relative/dir');
-  await page3.getByText('絶対パスで指定してください').first().waitFor();
+  await page3.getByText('絶対パスか ~/ で始まるパスで指定してください').first().waitFor();
+  await page3.locator('input[id$="-stage"]').fill('~/Downloads/AI未処理');
+  ok((await page3.getByText('絶対パスか ~/ で始まるパスで指定してください').count()) === 0, 'a ~/ staging folder is accepted');
   await page3.locator('input[id$="-stage"]').fill('/home/user/Downloads/AI未処理');
   await tpl.fill('[{publisher}] {title} 第{volume2}巻');
   await page3.getByLabel('巻なしのテンプレート').fill('[{publisher}] {title}');
@@ -265,12 +268,16 @@ const ok = (c, m) => { if (!c) throw new Error('FAIL: ' + m); console.log('ok  '
   await r4.getByRole('button', { name: '条件を追加' }).click();
   await page3.getByLabel('項目 4.2').selectOption('extension');
   await page3.getByLabel('比較 4.2').selectOption('regex');
+  await page3.getByLabel('値 4.2').fill('(?i)^(zip|cbz)$');
+  ok((await r4.textContent()).includes('先読み・後読み・後方参照は使えません'), 'the supported-syntax note is shown for a regex condition');
+  ok(!(await r4.textContent()).includes('正規表現が正しくありません') && (await page3.getByLabel('値 4.2').getAttribute('aria-invalid')) === 'false', 'a (?i) pattern is accepted by the UI');
   await page3.getByLabel('値 4.2').fill('(zip');
-  await page3.getByText('正規表現が正しくありません').waitFor();
-  ok(true, 'invalid regex is reported inline');
-  await page3.getByLabel('値 4.2').fill('^(zip|cbz)$');
+  ok((await page3.getByLabel('値 4.2').getAttribute('aria-invalid')) === 'false' && (await page3.getByRole('button', { name: '保存', exact: true }).isDisabled()) === true, 'the UI does not judge regex syntax (blocked only by the other empty fields)');
+  await page3.getByLabel('値 4.2').fill('^(?=zip)(zip|cbz)$');
   await r4.locator('input[id^="rule-dest-"]').fill('books/{title}');
-  await page3.getByText('絶対パスで指定してください (相対パスは使えません)').waitFor();
+  await page3.getByText('絶対パスか ~/ で始まるパスで指定してください (相対パスは使えません)').waitFor();
+  await r4.locator('input[id^="rule-dest-"]').fill('~/books/{title}');
+  ok((await r4.getByText('絶対パスか ~/').count()) === 0, 'a ~/ rule destination is accepted');
   await r4.locator('input[id^="rule-dest-"]').fill('/mnt/nas/books/{titel}');
   await page3.getByText('不明なプレースホルダ {titel}').waitFor();
   await r4.locator('input[id^="rule-dest-"]').fill('/mnt/nas/books/{title}/新着');
@@ -279,6 +286,14 @@ const ok = (c, m) => { if (!c) throw new Error('FAIL: ' + m); console.log('ok  '
   await page3.getByLabel('項目 4.1').selectOption('author');
   ok((await r4.textContent()).includes('AI の処理後でないと分からない'), 'AI-only field shows the "after AI" note');
   await page3.getByLabel('項目 4.1').selectOption('workTitle');
+  // a lookahead passes the UI but the backend rejects it: shown next to the rule it names
+  await page3.getByRole('button', { name: '保存', exact: true }).click();
+  const be = r4.getByTestId('rule-backend-error');
+  await be.waitFor();
+  ok((await be.textContent()).includes('look-around'), 'the backend rejection of a lookahead is shown next to rule 4: ' + (await be.textContent()).trim());
+  ok((await rules.getByTestId('rule-backend-error').count()) === 1, 'and only next to that rule');
+  await page3.getByLabel('値 4.2').fill('(?i)^(zip|cbz)$');
+  ok((await rules.getByTestId('rule-backend-error').count()) === 0, 'editing the rules clears the stale rejection text');
   // reorder
   const names = async () => rules.evaluateAll((els) => els.map((e) => e.querySelector('input[type=text], input:not([type])').value));
   await page3.getByRole('button', { name: '上へ 4' }).click();
@@ -290,10 +305,11 @@ const ok = (c, m) => { if (!c) throw new Error('FAIL: ' + m); console.log('ok  '
   await page3.getByRole('button', { name: '上へ 2' }).click();
   await page3.getByLabel('有効 2').uncheck();
   // backend rejection is shown as is, nothing saved
-  await page3.evaluate(() => window.__mock.rejectNextSave('保存先ルール「新着 (月影)」: 保存先を作成できません'));
+  await page3.evaluate(() => window.__mock.rejectNextSave('Folder rule "新着 (月影)": cannot create the folder'));
   await page3.getByRole('button', { name: '保存', exact: true }).click();
   await page3.getByTestId('settings-status').getByText('保存できませんでした', { exact: false }).waitFor();
-  ok((await page3.getByTestId('settings-status').textContent()).includes('保存先を作成できません'), 'set_settings rejection text is shown inline');
+  ok((await page3.getByTestId('settings-status').textContent()).includes('cannot create the folder'), 'set_settings rejection text is shown inline');
+  ok((await rules.filter({ has: page3.getByTestId('rule-backend-error') }).count()) === 1, 'and next to the rule it names');
   ok(await page3.getByRole('button', { name: '保存', exact: true }).isEnabled(), 'draft is kept after a rejection');
   await save3();
   await page3.getByRole('button', { name: 'ダウンロード', exact: true }).click();
@@ -308,11 +324,28 @@ const ok = (c, m) => { if (!c) throw new Error('FAIL: ' + m); console.log('ok  '
   ok((await cards.nth(1).getByRole('alert').textContent()).includes('HTTP 503'), 'erroring watch shows its error text');
   ok(await cards.nth(1).getByText('エラー', { exact: true }).isVisible(), 'error state is a text badge, not just colour');
   ok(await cards.nth(2).getByText('無効', { exact: true }).isVisible(), 'disabled watch is labelled 無効');
+  const checkBtn = (i) => cards.nth(i).getByRole('button', { name: '今すぐ確認' });
+  ok(await cards.nth(2).getByRole('button', { name: /今すぐ確認/ }).isDisabled(), '今すぐ確認 is disabled for a switched-off watch');
+  ok((await cards.nth(2).locator('span[title]:has(button)').getAttribute('title')).includes('オフの監視は確認できません'), 'with a tooltip explaining why');
+  const checksBeforeDisabled = await page3.evaluate(() => window.__mock.calls.check_watch_now ?? 0);
+  await cards.nth(2).getByRole('button', { name: /今すぐ確認/ }).click({ force: true, trial: false }).catch(() => {});
+  ok((await page3.evaluate(() => window.__mock.calls.check_watch_now ?? 0)) === checksBeforeDisabled, 'clicking it does not call check_watch_now');
+  ok(await checkBtn(0).isEnabled(), '今すぐ確認 stays enabled for a switched-on watch');
+  ok((await cards.nth(0).getByTestId('watch-skipped').textContent()).includes('2 件') && (await cards.nth(0).getByTestId('watch-skipped').textContent()).includes('判定し直'), 'the skipped count (2) is shown with its explanation');
+  ok((await cards.nth(0).getByTestId('watch-counts').textContent()).includes('見送り 2'), 'and in the counts');
+  ok((await cards.nth(1).getByTestId('watch-skipped').count()) === 0, 'a watch with nothing held back shows no note');
   await cards.nth(2).getByRole('switch').check();
   await cards.nth(2).getByText('監視中').waitFor();
+  ok(await checkBtn(2).isEnabled(), 'enabling a watch enables 今すぐ確認');
   ok(true, 'enabling a watch updates its status');
   await page3.getByRole('button', { name: '監視を追加' }).first().click();
   const wdlg = page3.getByRole('dialog');
+  // a page that cannot be read: the backend rejects, the dialog stays open with the error, nothing is added
+  await wdlg.locator('#w-url').fill('https://scans.example.test/list/broken');
+  await wdlg.getByRole('button', { name: '追加', exact: true }).click();
+  await wdlg.getByRole('alert').getByText('HTTP 503', { exact: false }).waitFor();
+  ok((await page3.getByRole('dialog').count()) === 1 && (await cards.count()) === 3, 'add_watch on an unreadable page shows the error, keeps the dialog open and adds nothing');
+  ok((await page3.evaluate(() => window.__mock.watches().length)) === 3, 'the backend created no watch');
   await wdlg.locator('#w-url').fill('https://scans.example.test/list/mixed');
   await wdlg.locator('#w-int').fill('10');
   await wdlg.getByText('15 分以上の整数').waitFor();
@@ -455,6 +488,65 @@ const ok = (c, m) => { if (!c) throw new Error('FAIL: ' + m); console.log('ok  '
   await resolved.click({ button: 'right' });
   ok(await page3.getByRole('menuitem', { name: 'AI を再試行' }).isDisabled(), 'AI を再試行 is disabled for a finished item');
   await page3.keyboard.press('Escape');
+
+  // ---- clipboard text must never make the app request pages
+  const lastCheck = () => page3.evaluate(() => window.__mock.callLog.filter((c) => c.cmd === 'check_links').pop().args);
+  const checkCount = () => page3.evaluate(() => window.__mock.calls.check_links ?? 0);
+  const before = await checkCount();
+  await page3.evaluate(() =>
+    window.__mock.emit('clipboard:links', {
+      text: 'Hi, the files: https://rapidgator.net/file/mail001/Mail.Book.01.zip.html\nUnsubscribe: https://scans.example.test/list/hoshifuru and https://news.example.test/offer',
+    }),
+  );
+  const cdlg2 = page3.getByRole('dialog');
+  await cdlg2.locator('[role=table] label').first().waitFor();
+  ok((await checkCount()) === before + 1, 'clipboard text caused one check_links call');
+  const ca = await lastCheck();
+  ok(ca.readPages === false, 'clipboard text is checked with readPages: false');
+  ok((await cdlg2.locator('[role=table] label').count()) === 1, 'only the Rapidgator link written in the text is listed');
+  ok((await cdlg2.getByRole('list', { name: '読み込んだページ' }).count()) === 0, 'no page info is shown');
+  const note = cdlg2.getByTestId('unread-pages');
+  ok((await note.textContent()).includes('2 件') && (await note.textContent()).includes('あなたがリンクを確認したときだけ'), 'the dialog says pages are read only when the user runs the check');
+  // text arriving while the dialog is open is also never read
+  await page3.evaluate(() =>
+    window.__mock.emit('clipboard:links', {
+      text: 'https://rapidgator.net/file/mail002/Mail.Book.02.zip.html https://scans.example.test/list/kaihen',
+    }),
+  );
+  await page3.waitForFunction(() => document.querySelectorAll('[role=table] label').length === 2);
+  ok((await lastCheck()).readPages === false && (await cdlg2.getByRole('list', { name: '読み込んだページ' }).count()) === 0, 'clipboard text appended to the open dialog is checked with readPages: false too');
+  ok((await note.textContent()).includes('3 件'), 'the unread page count grows to 3');
+  // only the user's own check reads them
+  await note.getByRole('button', { name: 'ページを読み込む' }).click();
+  await cdlg2.getByRole('list', { name: '読み込んだページ' }).waitFor();
+  ok((await lastCheck()).readPages === true, 'pressing the check reads the pages (readPages: true)');
+  ok((await cdlg2.getByRole('list', { name: '読み込んだページ' }).locator('li').count()) === 3, 'the three pages are now listed (one fails to load)');
+  ok((await cdlg2.getByTestId('unread-pages').count()) === 0, 'and the notice is gone');
+  await page3.keyboard.press('Escape');
+  // typing text and pressing the check button is the user's own check
+  await page3.getByRole('button', { name: 'リンクを追加' }).first().click();
+  await page3.fill('#add-text', 'https://scans.example.test/list/kaihen');
+  await page3.getByRole('button', { name: 'リンクを確認' }).click();
+  await page3.locator('[role=table] label').first().waitFor();
+  ok((await lastCheck()).readPages === true, 'the check button on typed text uses readPages: true');
+  await page3.keyboard.press('Escape');
+
+  // ---- the AI step switched off with files waiting
+  const page5 = await (await browser.newContext({ viewport: { width: 1200, height: 900 } })).newPage();
+  page5.on('pageerror', (e) => errs.push(e.message));
+  page5.on('console', (m) => m.type() === 'error' && errs.push(m.text()));
+  await page5.goto(`${BASE}?loggedin=1&speed=1&watchtimer=0`);
+  await page5.waitForSelector('[role=row]');
+  await page5.getByRole('button', { name: '設定', exact: true }).click();
+  const offNote = page5.getByTestId('ai-off-note');
+  await offNote.waitFor();
+  ok((await offNote.textContent()).includes('1 件') && (await offNote.textContent()).includes('2 件') && (await offNote.textContent()).includes('AI 未処理フォルダに残ります'), 'next to the AI checkbox: pending files are released, failed ones stay: ' + (await offNote.textContent()).trim());
+  await page5.getByLabel('表紙を読み取ってファイル名を付ける').uncheck();
+  await page5.getByRole('button', { name: '保存', exact: true }).click();
+  await page5.getByText('設定を保存しました').waitFor();
+  const aiStates = await page5.evaluate(() => Object.fromEntries(window.__mock.packages().flatMap((p) => p.items).filter((i) => i.name.startsWith('scan_')).map((i) => [i.name, i.aiState])));
+  ok(aiStates['scan_0019.zip'] === 'none' && aiStates['scan_0017.zip'] === 'failed' && aiStates['scan_0023_unreadable.zip'] === 'failed', 'mock: the pending file was released, failed ones stayed: ' + JSON.stringify(aiStates));
+  await page5.close();
 
   // ---- a watch that finds additions on its own timer (English UI)
   const page4 = await (await browser.newContext({ viewport: { width: 1200, height: 800 } })).newPage();

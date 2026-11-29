@@ -181,6 +181,11 @@ pub struct CheckedLink {
 pub struct TitleKey {
     pub title: String,
     pub volume: String,
+    /// Which piece of a split archive this is (`` for a whole file, `2` for
+    /// `.part2.rar` / `.002`), so the parts of one book never count as each
+    /// other's duplicates.
+    #[serde(default)]
+    pub part: String,
 }
 
 /// A web page that was read for links.
@@ -215,6 +220,9 @@ pub struct WatchPage {
     pub last_error: Option<String>,
     pub known_links: u32,
     pub added_links: u32,
+    /// Links currently held back because the same book already exists. They
+    /// are judged again at every check and queued once that is no longer true.
+    pub skipped_links: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

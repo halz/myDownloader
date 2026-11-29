@@ -994,8 +994,8 @@ const impl: Impl = {
     await sleep(300);
     const def = PAGES[url];
     // like the real backend: a page that cannot be read is rejected and nothing is created
-    if (!def || def.error)
-      throw def?.error ?? L('ページを取得できませんでした (HTTP 404)', 'The page could not be fetched (HTTP 404)');
+    const read = fetchPage(url);
+    if (read.info.error || !def) throw read.info.error ?? L('ページを取得できませんでした (HTTP 404)', 'The page could not be fetched (HTTP 404)');
     const w: WatchPage = {
       id: nextWatch++,
       url,

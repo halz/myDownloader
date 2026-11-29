@@ -259,7 +259,16 @@ export function AddLinksDialog() {
               {unread.map(hostOf).join(', ')}
             </span>
           </span>
-          <button type="button" className="btn btn-sm shrink-0" disabled={checking > 0} onClick={() => void runCheck(unread.join('\n'), 'user')}>
+          <button
+            type="button"
+            className="btn btn-sm shrink-0"
+            disabled={checking > 0}
+            onClick={() => {
+              // the button disappears once the pages are read: keep keyboard focus (and Escape) inside the dialog
+              document.getElementById('add-text')?.focus();
+              void runCheck(unread.join('\n'), 'user');
+            }}
+          >
             <Icon name="file" size={13} />
             {t('add.readPages')}
           </button>

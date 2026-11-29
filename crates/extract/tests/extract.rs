@@ -1504,3 +1504,66 @@ fn rar_fixture_files_get_archive_times_and_existing_files_survive() {
     );
     assert_no_tmp(&out);
 }
+
+// ------------------------------------------------------- comic book names
+
+#[test]
+fn cbz_cbr_cb7_are_zip_rar_and_7z() {
+    let tmp = tempfile::tempdir().unwrap();
+    let names = ["a.cbz", "B.CBR", "c.cb7", "d (1).Cbz"];
+    let files: Vec<PathBuf> = names.iter().map(|n| p(tmp.path(), n)).collect();
+    for f in &files {
+        fs::write(f, b"x").unwrap();
+    }
+    let sets = find_archive_sets(&files);
+    assert_eq!(sets.len(), 4, "{sets:?}");
+    let kind_of = |n: &str| {
+        sets.iter()
+            .find(|s| s.volumes[0].file_name().unwrap().to_string_lossy() == n)
+            .unwrap()
+            .kind
+    };
+    assert_eq!(kind_of("a.cbz"), ArchiveKind::Zip);
+    assert_eq!(kind_of("B.CBR"), ArchiveKind::Rar);
+    assert_eq!(kind_of("c.cb7"), ArchiveKind::SevenZ);
+    assert_eq!(kind_of("d (1).Cbz"), ArchiveKind::Zip);
+    // a bare extension is not an archive name
+    assert!(find_archive_sets(&[p(tmp.path(), ".cbz")]).is_empty());
+}
+
+#[test]
+fn cbz_and_cb7_extract_like_zip_and_7z() {
+    let tmp = tempfile::tempdir().unwrap();
+    let z = p(tmp.path(), "book.cbz");
+    fs::write(&z, make_zip(&sample(), CompressionMethod::Deflated, None, &[])).unwrap();
+    let out = tmp.path().join("z");
+    run(&one(&z), &out, &ExtractOptions::default()).0.unwrap();
+    assert_sample(&out);
+    let s = p(tmp.path(), "book.cb7");
+    fs::write(&s, make_7z(&sample(), &[], None)).unwrap();
+    let out = tmp.path().join("s");
+    run(&one(&s), &out, &ExtractOptions::default()).0.unwrap();
+    assert_sample(&out);
+    // to_subfolder names the folder after the book, not "book.cbz"
+    let out = tmp.path().join("sub");
+    let o = ExtractOptions {
+        to_subfolder: true,
+        ..Default::default()
+    };
+    run(&one(&z), &out, &o).0.unwrap();
+    assert!(out.join("book").join("hello.txt").exists());
+}
+
+#[test]
+fn cbr_extracts_like_rar() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fixture("version.rar", tmp.path());
+    let cbr = p(tmp.path(), "book.cbr");
+    fs::rename(&f, &cbr).unwrap();
+    let out = tmp.path().join("out");
+    run(&one(&cbr), &out, &ExtractOptions::default()).0.unwrap();
+    assert_eq!(
+        fs::read_to_string(out.join("VERSION")).unwrap(),
+        "unrar-0.4.0"
+    );
+}

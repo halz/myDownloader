@@ -73,7 +73,7 @@ function WatchCard({ w, onRemove }: { w: WatchPage; onRemove: (w: WatchPage) => 
           <span className="min-w-0 break-words">{t('watch.lastError', { error: w.lastError })}</span>
         </div>
       )}
-      <dl className="m-0 grid grid-cols-[minmax(0,2fr)_repeat(4,minmax(0,1fr))] gap-x-4 gap-y-1 border-t border-line/60 px-4 py-2 text-[12px]">
+      <dl className="m-0 grid grid-cols-[minmax(0,1.6fr)_repeat(3,minmax(0,1fr))_minmax(0,1.5fr)] gap-x-4 gap-y-1 border-t border-line/60 px-4 py-2 text-[12px]">
         <div className="min-w-0">
           <dt className="text-muted">{t('dest.label')}</dt>
           <dd className="selectable m-0 truncate" title={w.destDir}>

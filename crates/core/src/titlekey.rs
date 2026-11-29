@@ -1,17 +1,126 @@
-//! Work title and volume parsed from a file name or page title.
+//! Work title, volume and split-part number parsed from a file name or page
+//! title.
 //!
 //! `title_key("[Author] Sample Saga 第03巻 [Raw].zip")` gives title
-//! `Sample Saga`, volume `3`. Two names denote the same thing when their keys
-//! are equal under [`keys_equal`] (titles compared after case, width,
-//! whitespace and punctuation folding; volumes compared as normalised text).
+//! `Sample Saga`, volume `3`, part `` (a whole file). Two names denote the
+//! same thing when their keys are equal under [`keys_equal`].
+//!
+//! The governing principle is that a wrong "same" costs far more than a wrong
+//! "different": a duplicate download costs a little traffic, a book that is
+//! silently never downloaded is lost. So the parser only ever drops text it
+//! positively recognises (format and source tags, the author / category
+//! brackets in front of a name, the extension) and keeps everything else as
+//! part of the title; when a number or marker cannot be placed it stays in
+//! the title, which makes the keys differ.
 
 use crate::types::TitleKey;
-use regex::Regex;
+use regex::{Captures, Regex};
 use std::sync::OnceLock;
 use unicode_normalization::UnicodeNormalization;
 
-const TAGS: [&str; 10] = [
-    "raw", "zip", "rar", "7z", "cbz", "cbr", "pdf", "epub", "dl", "scan",
+/// Longest name (in characters) that is looked at; the rest is ignored. Real
+/// file names are at most 255 bytes, page titles can be anything.
+pub const MAX_NAME_CHARS: usize = 400;
+
+/// Words removed from the end of a title (and recognised inside brackets).
+const TAGS: [&str; 12] = [
+    "raw", "zip", "rar", "7z", "cbz", "cbr", "cb7", "pdf", "epub", "dl", "dl版", "scan",
+];
+
+/// Further words that make a whole bracket a format / source / category tag.
+/// Edition and side-story markers (外伝, 特装版, 完全版 ...) are deliberately
+/// not here.
+const GROUP_TAGS: [&str; 24] = [
+    "hd",
+    "hq",
+    "jpg",
+    "jpeg",
+    "png",
+    "webp",
+    "digital",
+    "scans",
+    "高画質",
+    "高画質版",
+    "画質",
+    "一般コミック",
+    "成年コミック",
+    "一般書籍",
+    "一般",
+    "成年",
+    "同人誌",
+    "商業誌",
+    "雑誌",
+    "電子書籍",
+    "電子版",
+    "完",
+    "完結",
+    "圧縮",
+];
+
+/// A bracket in front of the title that holds one of these is not the
+/// author / circle / category prefix but part of what the book is.
+const EDITION_MARKERS: [&str; 33] = [
+    "外伝",
+    "番外",
+    "特装",
+    "限定",
+    "完全版",
+    "新装",
+    "愛蔵",
+    "総集",
+    "増補",
+    "改訂",
+    "新版",
+    "文庫",
+    "豪華",
+    "特別",
+    "通常版",
+    "初回",
+    "前編",
+    "後編",
+    "前篇",
+    "後篇",
+    "上巻",
+    "中巻",
+    "下巻",
+    "完結編",
+    "最終",
+    "gaiden",
+    "side story",
+    "sidestory",
+    "special",
+    "deluxe",
+    "omnibus",
+    "extra",
+    "edition",
+];
+
+/// Words that say nothing about which book a file is.
+const GENERIC_WORDS: [&str; 24] = [
+    "img",
+    "image",
+    "images",
+    "page",
+    "pages",
+    "pic",
+    "pics",
+    "picture",
+    "pictures",
+    "photo",
+    "photos",
+    "scan",
+    "scans",
+    "file",
+    "files",
+    "doc",
+    "docs",
+    "document",
+    "documents",
+    "download",
+    "downloads",
+    "untitled",
+    "new",
+    "archive",
 ];
 
 fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
@@ -22,25 +131,27 @@ fn split_ext_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     re(
         &R,
-        r"(?i)(\.part\d+)?\.(zip|cbz|rar|cbr|7z|cb7|pdf|epub|tar|gz|tgz|bz2|xz|lzh)(\.\d{2,4})?$|\.[rz]\d{2}$|\.\d{3}$",
+        r"(?i)(?:\.part(\d+))?\.(?:zip|cbz|rar|cbr|7z|cb7|pdf|epub|tar|gz|tgz|bz2|xz|lzh)(?:\.(\d{2,4}))?$|\.([rz]\d{2})$|\.(\d{3})$",
     )
 }
 
 /// Characters of a "digit run" in a volume expression, after NFKC.
 const RANGE_SEP: &str = r"[-~〜–—]";
+const NUM: &str = r"\d+(?:\.\d+)?";
+const UNITS: &str = "巻|冊|集|話|章|回|号|幕|期|節|部";
 
 fn vol_kanji_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     re(
         &R,
-        &format!(r"第\s*(\d+)(?:\s*{RANGE_SEP}\s*(\d+))?\s*(?:巻|話|集|冊)?"),
+        &format!(r"第\s*({NUM})(?:\s*{RANGE_SEP}\s*({NUM}))?\s*({UNITS})?"),
     )
 }
 fn vol_kan_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     re(
         &R,
-        &format!(r"(\d+)(?:\s*{RANGE_SEP}\s*(\d+))?\s*(?:巻|冊)"),
+        &format!(r"({NUM})(?:\s*{RANGE_SEP}\s*({NUM}))?\s*({UNITS})"),
     )
 }
 fn vol_latin_re() -> &'static Regex {
@@ -48,7 +159,7 @@ fn vol_latin_re() -> &'static Regex {
     re(
         &R,
         &format!(
-            r"(?i)(?:^|[^a-z0-9])((?:vol(?:ume)?\.?|v)\s*(\d+)(?:\s*{RANGE_SEP}\s*(?:vol(?:ume)?\.?|v)?\s*(\d+))?)"
+            r"(?i)(?:^|[^a-z0-9])((?:vol(?:ume)?\.?|v)\s*({NUM})(?:\s*{RANGE_SEP}\s*(?:vol(?:ume)?\.?|v)?\s*({NUM}))?)"
         ),
     )
 }
@@ -60,21 +171,39 @@ fn vol_trailing_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     re(
         &R,
-        &format!(r"(?:^|[^0-9])(\d{{1,3}})(?:\s*{RANGE_SEP}\s*(\d{{1,3}}))?\s*$"),
+        &format!(
+            r"(?:^|[^0-9])(\d{{1,3}}(?:\.\d{{1,2}})?)(?:\s*{RANGE_SEP}\s*(\d{{1,3}}))?\s*$"
+        ),
     )
 }
+fn vol_only_number_re() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    re(
+        &R,
+        &format!(r"^\s*({NUM})(?:\s*{RANGE_SEP}\s*({NUM}))?\s*$"),
+    )
+}
+fn number_re() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    re(&R, r"\d+(?:\.\d+)?")
+}
 
+/// `007` -> `7`, `10.50` -> `10.50`, `000` -> `0`.
 fn norm_num(s: &str) -> String {
-    let t = s.trim_start_matches('0');
-    if t.is_empty() {
-        "0".to_string()
-    } else {
-        t.to_string()
+    let (int, frac) = match s.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (s, None),
+    };
+    let t = int.trim_start_matches('0');
+    let int = if t.is_empty() { "0" } else { t };
+    match frac {
+        Some(f) => format!("{int}.{f}"),
+        None => int.to_string(),
     }
 }
 
-fn vol_string(a: &str, b: Option<&str>) -> String {
-    match b {
+fn vol_string(a: &str, b: Option<&str>, unit: &str) -> String {
+    let body = match b {
         Some(b) => {
             let (a, b) = (norm_num(a), norm_num(b));
             if a == b {
@@ -84,6 +213,16 @@ fn vol_string(a: &str, b: Option<&str>) -> String {
             }
         }
         None => norm_num(a),
+    };
+    format!("{body}{unit}")
+}
+
+/// 巻 / 冊 / 集 are the plain volume number; 話, 章, 回 ... are different
+/// things and keep their unit, so `第3話` and `第3巻` never match.
+fn unit_suffix(u: Option<&str>) -> &str {
+    match u {
+        None | Some("巻") | Some("冊") | Some("集") => "",
+        Some(u) => u,
     }
 }
 
@@ -99,92 +238,144 @@ const BRACKETS: [(char, char); 9] = [
     ('〔', '〕'),
 ];
 
-/// Splits `s` into the text outside brackets (brackets replaced by a space)
-/// and the contents of the bracket groups.
-fn strip_brackets(s: &str) -> (String, Vec<String>) {
-    let mut out = String::new();
-    let mut groups = vec![];
-    let chars: Vec<char> = s.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if let Some((_, close)) = BRACKETS.iter().find(|(o, _)| *o == c) {
-            // find the matching close (nesting of the same kind counted)
-            let mut depth = 0;
-            let mut j = i;
-            let mut end = None;
-            while j < chars.len() {
-                if chars[j] == c {
-                    depth += 1;
-                } else if chars[j] == *close {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = Some(j);
-                        break;
-                    }
-                }
-                j += 1;
-            }
-            if let Some(e) = end {
-                groups.push(chars[i + 1..e].iter().collect());
-                out.push(' ');
-                i = e + 1;
-                continue;
-            }
-        }
-        out.push(c);
-        i += 1;
-    }
-    (out, groups)
+/// Brackets whose content is part of the title (a quoted work title, `「前編」`).
+fn is_title_bracket(open: char) -> bool {
+    matches!(open, '「' | '『')
 }
 
-fn strip_tags(s: &str) -> String {
-    // 'DL版' and friends first (CJK next to the ASCII letters).
-    let s = s
-        .replace("DL版", " ")
-        .replace("dl版", " ")
-        .replace("Dl版", " ");
-    let mut out = String::new();
-    let mut run = String::new();
-    let flush = |run: &mut String, out: &mut String| {
-        if run.is_empty() {
-            return;
+enum Seg {
+    Text(String),
+    Group {
+        open: char,
+        inner: String,
+        /// Nothing but whitespace and other metadata brackets in front.
+        leading: bool,
+    },
+}
+
+/// Splits `s` into text and top-level bracket groups. One pass: a stack per
+/// bracket kind pairs openers with closers, so the cost is linear however
+/// many unmatched brackets there are.
+fn split_groups(s: &str) -> Vec<Seg> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut stacks: Vec<Vec<usize>> = vec![Vec::new(); BRACKETS.len()];
+    let mut pair_end: Vec<Option<usize>> = vec![None; chars.len()];
+    for (i, &c) in chars.iter().enumerate() {
+        if let Some(k) = BRACKETS.iter().position(|(_, close)| *close == c) {
+            if let Some(o) = stacks[k].pop() {
+                pair_end[o] = Some(i);
+            }
         }
-        if TAGS.contains(&run.to_ascii_lowercase().as_str()) {
-            out.push(' ');
-        } else {
-            out.push_str(run);
-        }
-        run.clear();
-    };
-    for c in s.chars() {
-        if c.is_ascii_alphanumeric() {
-            run.push(c);
-        } else {
-            flush(&mut run, &mut out);
-            out.push(c);
+        if let Some(k) = BRACKETS.iter().position(|(open, _)| *open == c) {
+            stacks[k].push(i);
         }
     }
-    flush(&mut run, &mut out);
-    out
+    let mut segs: Vec<Seg> = vec![];
+    let mut text = String::new();
+    let mut only_meta_before = true;
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some(e) = pair_end[i] {
+            if !text.is_empty() {
+                if !text.trim().is_empty() {
+                    only_meta_before = false;
+                }
+                segs.push(Seg::Text(std::mem::take(&mut text)));
+            }
+            let open = chars[i];
+            segs.push(Seg::Group {
+                open,
+                inner: chars[i + 1..e].iter().collect(),
+                leading: only_meta_before && !is_title_bracket(open),
+            });
+            if is_title_bracket(open) {
+                only_meta_before = false;
+            }
+            i = e + 1;
+            continue;
+        }
+        text.push(chars[i]);
+        i += 1;
+    }
+    if !text.is_empty() {
+        segs.push(Seg::Text(text));
+    }
+    segs
+}
+
+fn is_sep(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '_' | '-' | '.' | ',' | '、' | '・' | '/' | '+' | '~' | '〜' | ':' | ';' | '|' | '='
+        )
+}
+
+fn tokens_of(s: &str) -> Vec<String> {
+    s.split(is_sep)
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_lowercase())
+        .collect()
+}
+
+fn is_tag_token(t: &str) -> bool {
+    TAGS.contains(&t) || GROUP_TAGS.contains(&t)
+}
+
+/// A bracket that only holds format / source / category words.
+fn is_tag_group(inner: &str) -> bool {
+    let toks = tokens_of(inner);
+    !toks.is_empty() && toks.iter().all(|t| is_tag_token(t))
+}
+
+fn has_edition_marker(inner: &str) -> bool {
+    let l = inner.to_lowercase();
+    let t = l.trim();
+    matches!(t, "上" | "中" | "下") || EDITION_MARKERS.iter().any(|m| l.contains(m))
+}
+
+/// Removes tag words (`Raw`, `DL版` ...) from the end, repeatedly. Only
+/// trailing tokens: a tag word inside a title (`Scan Saga`) is part of it.
+fn strip_trailing_tags(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut end = chars.len();
+    loop {
+        while end > 0 && is_sep(chars[end - 1]) {
+            end -= 1;
+        }
+        let mut start = end;
+        while start > 0 && !is_sep(chars[start - 1]) {
+            start -= 1;
+        }
+        if start == end {
+            break;
+        }
+        let tok: String = chars[start..end].iter().collect::<String>().to_lowercase();
+        if !TAGS.contains(&tok.as_str()) {
+            break;
+        }
+        end = start;
+    }
+    chars[..end].iter().collect()
 }
 
 /// Finds the volume expression; returns (volume, string with it removed).
 fn take_volume(s: &str) -> (String, String) {
     let cut = |start: usize, end: usize| format!("{} {}", &s[..start], &s[end..]);
-    // 1. 第N巻
+    let grp = |c: &Captures<'_>, i: usize| c.get(i).map(|x| x.as_str());
+    // 1. 第N巻 / 第N話
     if let Some(c) = vol_kanji_re().captures_iter(s).last() {
         let m = c.get(0).expect("match");
         return (
-            vol_string(&c[1], c.get(2).map(|x| x.as_str())),
+            vol_string(&c[1], grp(&c, 2), unit_suffix(grp(&c, 3))),
             cut(m.start(), m.end()),
         );
     }
-    // 2. N巻
+    // 2. N巻 / N話
     if let Some(c) = vol_kan_re().captures_iter(s).last() {
         let m = c.get(0).expect("match");
         return (
-            vol_string(&c[1], c.get(2).map(|x| x.as_str())),
+            vol_string(&c[1], grp(&c, 2), unit_suffix(grp(&c, 3))),
             cut(m.start(), m.end()),
         );
     }
@@ -192,29 +383,22 @@ fn take_volume(s: &str) -> (String, String) {
     if let Some(c) = vol_latin_re().captures_iter(s).last() {
         let m = c.get(1).expect("group");
         return (
-            vol_string(&c[2], c.get(3).map(|x| x.as_str())),
+            vol_string(&c[2], grp(&c, 3), ""),
             cut(m.start(), m.end()),
         );
     }
     // 4. #3
     if let Some(c) = vol_hash_re().captures_iter(s).last() {
         let m = c.get(0).expect("match");
-        return (
-            vol_string(&c[1], c.get(2).map(|x| x.as_str())),
-            cut(m.start(), m.end()),
-        );
+        return (vol_string(&c[1], grp(&c, 2), ""), cut(m.start(), m.end()));
     }
     // 5. a trailing number, only when something else is left
-    if let Some(c) = vol_trailing_re().captures(s.trim_end()) {
+    let t = s.trim_end();
+    if let Some(c) = vol_trailing_re().captures(t) {
         let g = c.get(1).expect("group");
-        let t = s.trim_end();
         let head = &t[..g.start()];
-        let has_text = head.chars().any(|ch| ch.is_alphabetic());
-        if has_text {
-            return (
-                vol_string(&c[1], c.get(2).map(|x| x.as_str())),
-                head.to_string(),
-            );
+        if head.chars().any(|ch| ch.is_alphabetic()) {
+            return (vol_string(&c[1], grp(&c, 2), ""), head.to_string());
         }
     }
     (String::new(), s.to_string())
@@ -233,64 +417,145 @@ fn tidy(s: &str) -> String {
         .to_string()
 }
 
-fn strip_extension(name: &str) -> String {
+/// Strips archive / split-volume suffixes; returns the rest and the part
+/// number of a split volume (`` for a whole file).
+fn strip_extension(name: &str) -> (String, String) {
     let mut s = name.trim().to_string();
-    // A couple of passes: `x.part01.rar`, `x.7z.001`.
+    let mut part = String::new();
+    // A couple of passes: `x.part01.rar`, `x.7z.001`, `x.tar.gz`.
     for _ in 0..3 {
-        let next = split_ext_re().replace(&s, "").into_owned();
-        if next == s || next.is_empty() {
+        let Some(c) = split_ext_re().captures(&s) else {
+            break;
+        };
+        let m = c.get(0).expect("match");
+        if m.start() == 0 {
             break;
         }
-        s = next;
+        if part.is_empty() {
+            if let Some(p) = c.get(1).or_else(|| c.get(2)).or_else(|| c.get(4)) {
+                part = norm_num(p.as_str());
+            } else if let Some(p) = c.get(3) {
+                let p = p.as_str().to_lowercase();
+                part = format!("{}{}", &p[..1], norm_num(&p[1..]));
+            }
+        }
+        s.truncate(m.start());
     }
-    s
+    (s, part)
 }
 
 struct Parsed {
     title: String,
     volume: String,
+    part: String,
+}
+
+/// Normalises and bounds the input: NFKC, at most [`MAX_NAME_CHARS`] chars.
+fn prepare(name: &str) -> String {
+    name.chars()
+        .take(MAX_NAME_CHARS)
+        .collect::<String>()
+        .nfkc()
+        .take(MAX_NAME_CHARS * 2)
+        .collect()
 }
 
 fn parse(name: &str) -> Parsed {
-    let nfkc: String = name.nfkc().collect();
-    let s = strip_extension(&nfkc);
-    let (outside, groups) = strip_brackets(&s);
-    let base = if outside.trim().is_empty() {
-        // The whole name is bracketed: use the contents.
-        groups.join(" ")
-    } else {
-        outside
-    };
-    let base = strip_tags(&base);
-    let (mut volume, rest) = take_volume(&base);
-    if volume.is_empty() {
-        // A volume given in a bracket, e.g. `Title [v03]` or `Title (3巻)`.
-        for g in &groups {
-            let g = strip_tags(g);
-            let t = g.trim();
-            let (v, left) = take_volume(t);
-            if !v.is_empty() && tidy(&left).is_empty() && !t.chars().all(|c| c.is_ascii_digit()) {
-                volume = v;
-                break;
+    let nfkc = prepare(name);
+    let (s, part) = strip_extension(&nfkc);
+    let segs = split_groups(&s);
+    // `keep_leading`: second try for names that are nothing but brackets.
+    let build = |keep_leading: bool| -> (String, Vec<(bool, String)>) {
+        let mut base = String::new();
+        let mut vol_groups: Vec<(bool, String)> = vec![];
+        for seg in &segs {
+            match seg {
+                Seg::Text(t) => base.push_str(t),
+                Seg::Group {
+                    open,
+                    inner,
+                    leading,
+                } => {
+                    let inner_t = inner.trim();
+                    if inner_t.is_empty() {
+                        base.push(' ');
+                    } else if is_title_bracket(*open) {
+                        base.push(' ');
+                        base.push_str(inner_t);
+                        base.push(' ');
+                    } else if is_tag_group(inner_t) {
+                        base.push(' ');
+                    } else if let Some(v) = group_volume(inner_t) {
+                        vol_groups.push((*leading, v));
+                        base.push(' ');
+                    } else if has_edition_marker(inner_t) || !*leading || keep_leading {
+                        base.push(' ');
+                        base.push_str(inner_t);
+                        base.push(' ');
+                    } else {
+                        // author / circle / category in front of the title
+                        base.push(' ');
+                    }
+                }
             }
         }
+        (base, vol_groups)
+    };
+    let (mut base, mut vol_groups) = build(false);
+    if tidy(&strip_trailing_tags(&base)).is_empty() {
+        // Nothing but brackets (`[Sample Saga 第3巻].zip`): use their content.
+        let (b, v) = build(true);
+        base = b;
+        vol_groups = v;
     }
+    let base = strip_trailing_tags(&base);
+    let (mut volume, rest) = take_volume(&base);
+    if volume.is_empty() {
+        // `Title (3)`, `Title [v03]`: only when no other volume was found
+        // (otherwise a bracketed number is a collision counter).
+        let pick = vol_groups
+            .iter()
+            .find(|(leading, _)| !*leading)
+            .or_else(|| vol_groups.first());
+        if let Some((_, v)) = pick {
+            volume = v.clone();
+        }
+    }
+    let title = tidy(&strip_trailing_tags(&tidy(&rest)));
     Parsed {
-        title: tidy(&rest),
+        title,
         volume,
+        part,
     }
+}
+
+/// The volume a bracket's content denotes, if it is nothing but a volume
+/// expression or a number.
+fn group_volume(inner: &str) -> Option<String> {
+    if let Some(c) = vol_only_number_re().captures(inner) {
+        return Some(vol_string(
+            &c[1],
+            c.get(2).map(|x| x.as_str()),
+            "",
+        ));
+    }
+    let (v, left) = take_volume(inner);
+    if !v.is_empty() && tidy(&left).is_empty() {
+        return Some(v);
+    }
+    None
 }
 
 /// A volume as printed (`第３巻`, `vol.03`, `1-10`) in the normal form
 /// (`3`, `3`, `1-10`); text without a number is returned trimmed.
 pub fn normalize_volume(s: &str) -> String {
-    let n: String = s.nfkc().collect();
+    let n: String = prepare(s);
     static R: OnceLock<Regex> = OnceLock::new();
     let r = R.get_or_init(|| {
-        Regex::new(&format!(r"(\d+)(?:\s*{RANGE_SEP}\s*(\d+))?")).expect("valid regex")
+        Regex::new(&format!(r"({NUM})(?:\s*{RANGE_SEP}\s*({NUM}))?")).expect("valid regex")
     });
     match r.captures(&n) {
-        Some(c) => vol_string(&c[1], c.get(2).map(|x| x.as_str())),
+        Some(c) => vol_string(&c[1], c.get(2).map(|x| x.as_str()), ""),
         None => n.trim().to_string(),
     }
 }
@@ -307,14 +572,69 @@ pub fn pad_volume(v: &str) -> String {
     v.split('-').map(pad).collect::<Vec<_>>().join("-")
 }
 
-/// Folds a title for comparison: NFKC, lower case, only letters and digits.
+/// Punctuation that only separates words and is ignored when comparing.
+fn is_ignored(c: char) -> bool {
+    is_sep(c)
+        || matches!(
+            c,
+            '\'' | '"'
+                | '`'
+                | '´'
+                | '‘'
+                | '’'
+                | '“'
+                | '”'
+                | '·'
+                | '\\'
+                | '<'
+                | '>'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '【'
+                | '】'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | '〈'
+                | '〉'
+                | '《'
+                | '》'
+                | '〔'
+                | '〕'
+        )
+}
+
+/// Folds a title for comparison: NFKC, lower case, letters, digits and
+/// meaningful symbols (`!`, `?`, `♥` ...) only. Word separators and brackets
+/// vanish, but a symbol is never dropped, so `ほしぞら!` and `ほしぞら!!`
+/// stay different.
 pub fn fold(s: &str) -> String {
-    s.nfkc()
-        .collect::<String>()
+    prepare(s)
         .to_lowercase()
         .chars()
-        .filter(|c| c.is_alphanumeric())
+        .filter(|c| !is_ignored(*c))
         .collect()
+}
+
+/// The canonical text of a volume for comparison.
+fn canon_volume(v: &str) -> String {
+    let n = prepare(v).trim().to_lowercase();
+    number_re()
+        .replace_all(&n, |c: &Captures<'_>| norm_num(&c[0]))
+        .into_owned()
+}
+
+fn canon_part(p: &str) -> String {
+    number_re()
+        .replace_all(prepare(p).trim().to_lowercase().as_str(), |c: &Captures<'_>| {
+            norm_num(&c[0])
+        })
+        .into_owned()
 }
 
 /// The key of a file or folder name; `None` when nothing is left of the
@@ -327,7 +647,15 @@ pub fn title_key(name: &str) -> Option<TitleKey> {
     Some(TitleKey {
         title: p.title,
         volume: p.volume,
+        part: p.part,
     })
+}
+
+/// Like [`title_key`] but also for names that are only a volume (`第3巻`,
+/// `v02`): `(title, volume)` with an empty title in that case.
+pub(crate) fn loose_parts(name: &str) -> (String, String, String) {
+    let p = parse(name);
+    (p.title, p.volume, p.part)
 }
 
 /// A page title with volume numbers, format tags and bracketed remarks
@@ -335,19 +663,43 @@ pub fn title_key(name: &str) -> Option<TitleKey> {
 pub fn clean_title(page_title: &str) -> String {
     let p = parse(page_title);
     if fold(&p.title).is_empty() {
-        tidy(&page_title.nfkc().collect::<String>())
+        tidy(&prepare(page_title))
     } else {
         p.title
     }
 }
 
-pub fn keys_equal(a: &TitleKey, b: &TitleKey) -> bool {
-    a.volume == b.volume && fold(&a.title) == fold(&b.title)
+/// Can this key say which book a file is? Empty, digit-only and generic
+/// titles (`001`, `scan_0017`, `IMG 12`) cannot: they never count as
+/// "existing", whatever else carries the same name.
+pub fn is_meaningful(k: &TitleKey) -> bool {
+    let f = fold(&k.title);
+    if !f.chars().any(|c| c.is_alphabetic()) {
+        return false;
+    }
+    if f.is_ascii() && f.chars().count() < 2 {
+        return false;
+    }
+    let generic = |t: &str| {
+        let letters: String = t.chars().filter(|c| !c.is_ascii_digit()).collect();
+        t.chars().all(|c| c.is_ascii_digit())
+            || GENERIC_WORDS.contains(&letters.as_str())
+            || matches!(letters.as_str(), "temp" | "tmp" | "data")
+    };
+    !tokens_of(&k.title).iter().all(|t| generic(t))
 }
 
-/// Hashable form of a key for set lookups.
-pub fn key_id(k: &TitleKey) -> (String, String) {
-    (fold(&k.title), k.volume.clone())
+/// Do both keys denote the same book (volume, split part) of the same work?
+/// Never true for keys that are not [`is_meaningful`].
+pub fn keys_equal(a: &TitleKey, b: &TitleKey) -> bool {
+    is_meaningful(a) && is_meaningful(b) && key_id(a) == key_id(b)
+}
+
+/// Hashable form of a key for set lookups: folded title, volume, part.
+pub type KeyId = (String, String, String);
+
+pub fn key_id(k: &TitleKey) -> KeyId {
+    (fold(&k.title), canon_volume(&k.volume), canon_part(&k.part))
 }
 
 #[cfg(test)]

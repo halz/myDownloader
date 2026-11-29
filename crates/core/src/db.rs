@@ -59,6 +59,14 @@ pub struct ItemRow {
     pub ai_state: AiState,
     pub ai_error: Option<String>,
     pub source_url: Option<String>,
+    /// Id shared by the volumes of one AI job (0 = none planned yet).
+    pub ai_job: i64,
+    /// The planned final path, '' until the job is planned and again after
+    /// this file was moved.
+    pub ai_target: String,
+    /// The AI's answer for the set: `BookInfo` as JSON, `none` for "not a
+    /// book of images", `NULL` while nobody was asked.
+    pub ai_info: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -78,6 +86,15 @@ pub struct WatchRow {
     pub added_links: u32,
 }
 
+/// A watch link held back because the same book exists.
+#[derive(Debug, Clone)]
+pub struct SkippedRow {
+    pub file_id: String,
+    pub url: String,
+    pub name: Option<String>,
+    pub size: Option<u64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SegRow {
     pub start: u64,
@@ -87,7 +104,7 @@ pub struct SegRow {
     pub pos: u64,
 }
 
-const ITEM_COLS: &str = "id, package_id, file_id, url, name, relative_dir, size, downloaded, state, error, hash, info_done, final_path, single_conn, verified, dest_dir, ai_state, ai_error, source_url";
+const ITEM_COLS: &str = "id, package_id, file_id, url, name, relative_dir, size, downloaded, state, error, hash, info_done, final_path, single_conn, verified, dest_dir, ai_state, ai_error, source_url, ai_job, ai_target, ai_info";
 
 fn item_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ItemRow> {
     Ok(ItemRow {
@@ -110,6 +127,9 @@ fn item_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ItemRow> {
         ai_state: AiState::parse(&r.get::<_, String>(16)?),
         ai_error: r.get(17)?,
         source_url: r.get(18)?,
+        ai_job: r.get(19)?,
+        ai_target: r.get(20)?,
+        ai_info: r.get(21)?,
     })
 }
 
@@ -221,7 +241,8 @@ impl Db {
                 key TEXT NOT NULL,
                 status TEXT NOT NULL,
                 checked_at INTEGER NOT NULL,
-                PRIMARY KEY(watch_id, key));",
+                PRIMARY KEY(watch_id, key));
+             CREATE TABLE IF NOT EXISTS ai_tmp(path TEXT PRIMARY KEY);",
         )?;
         // Columns added after the first release.
         let has_verified: bool = conn
@@ -238,6 +259,9 @@ impl Db {
             ("ai_state", "TEXT NOT NULL DEFAULT 'none'"),
             ("ai_error", "TEXT"),
             ("source_url", "TEXT"),
+            ("ai_job", "INTEGER NOT NULL DEFAULT 0"),
+            ("ai_target", "TEXT NOT NULL DEFAULT ''"),
+            ("ai_info", "TEXT"),
         ] {
             let has: bool = conn
                 .prepare("SELECT 1 FROM pragma_table_info('items') WHERE name=?1")?
@@ -246,6 +270,18 @@ impl Db {
                 conn.execute(&format!("ALTER TABLE items ADD COLUMN {col} {def}"), [])?;
             }
         }
+        // What a watch holds back is remembered with what is needed to judge
+        // it again; rows of the first format cannot be, so they are checked
+        // anew.
+        for (col, def) in [("name", "TEXT"), ("size", "INTEGER"), ("url", "TEXT")] {
+            let has: bool = conn
+                .prepare("SELECT 1 FROM pragma_table_info('watch_links') WHERE name=?1")?
+                .exists([col])?;
+            if !has {
+                conn.execute(&format!("ALTER TABLE watch_links ADD COLUMN {col} {def}"), [])?;
+            }
+        }
+        conn.execute("DELETE FROM watch_links WHERE status='existing'", [])?;
         Ok(Db {
             conn: Mutex::new(conn),
         })
@@ -316,6 +352,35 @@ impl Db {
             }
             tx.commit()?;
             Ok(pid)
+        })
+    }
+
+    /// Adds items to a package that already exists.
+    pub fn insert_items(&self, pid: i64, items: &[NewItem], state: ItemState) -> Result<()> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            {
+                let mut st = tx.prepare(
+                    "INSERT INTO items(package_id,file_id,url,name,relative_dir,size,state,hash,source_url,dest_dir,ai_state)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                )?;
+                for it in items {
+                    st.execute(params![
+                        pid,
+                        it.file_id,
+                        it.url,
+                        it.name,
+                        it.relative_dir,
+                        it.size as i64,
+                        state.as_str(),
+                        it.hash,
+                        it.source_url,
+                        it.dest_dir,
+                        it.ai_state.as_str()
+                    ])?;
+                }
+            }
+            tx.commit()
         })
     }
 
@@ -544,7 +609,7 @@ impl Db {
     pub fn final_path_in_use(&self, path: &str, except_id: i64) -> Result<bool> {
         self.with(|c| {
             c.query_row(
-                "SELECT 1 FROM items WHERE lower(final_path)=lower(?1) AND id<>?2 LIMIT 1",
+                "SELECT 1 FROM items WHERE (lower(final_path)=lower(?1) OR lower(ai_target)=lower(?1)) AND id<>?2 LIMIT 1",
                 params![path, except_id],
                 |_| Ok(()),
             )
@@ -616,6 +681,121 @@ impl Db {
                 params![id, name, dest_dir, final_path],
             )
             .map(|_| ())
+        })
+    }
+
+    /// The AI's answer (or `none`) for every volume of a set.
+    pub fn ai_set_info(&self, ids: &[i64], info: &str) -> Result<()> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            for id in ids {
+                tx.execute("UPDATE items SET ai_info=?2 WHERE id=?1", params![id, info])?;
+            }
+            tx.commit()
+        })
+    }
+
+    /// Fixes the job: its id and the final path of every volume, in one go.
+    pub fn ai_set_plan(&self, job: i64, targets: &[(i64, String)]) -> Result<()> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            for (id, t) in targets {
+                tx.execute(
+                    "UPDATE items SET ai_job=?2, ai_target=?3 WHERE id=?1",
+                    params![id, job, t],
+                )?;
+            }
+            tx.commit()
+        })
+    }
+
+    /// Forgets the plan of volumes that did not move yet.
+    pub fn ai_clear_plan(&self, ids: &[i64]) -> Result<()> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            for id in ids {
+                tx.execute(
+                    "UPDATE items SET ai_job=0, ai_target='' WHERE id=?1",
+                    params![id],
+                )?;
+            }
+            tx.commit()
+        })
+    }
+
+    /// A volume reached its final place: location and state change together.
+    pub fn ai_finish_member(
+        &self,
+        id: i64,
+        name: &str,
+        dest_dir: &str,
+        final_path: &str,
+        state: AiState,
+    ) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE items SET name=?2, dest_dir=?3, final_path=?4, relative_dir='', ai_state=?5, ai_error=NULL, ai_target='' WHERE id=?1",
+                params![id, name, dest_dir, final_path, state.as_str()],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Marks the volumes that are still in the AI step as failed; those that
+    /// already reached their place keep their state.
+    pub fn ai_fail_unfinished(&self, ids: &[i64], msg: &str) -> Result<()> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            for id in ids {
+                tx.execute(
+                    "UPDATE items SET ai_state='failed', ai_error=?2 WHERE id=?1 AND ai_state IN ('processing','pending')",
+                    params![id, msg],
+                )?;
+            }
+            tx.commit()
+        })
+    }
+
+    /// Only an unfinished volume goes back to `processing`.
+    pub fn ai_begin(&self, id: i64) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE items SET ai_state='processing', ai_error=NULL WHERE id=?1 AND ai_state IN ('pending','processing','failed')",
+                [id],
+            )
+            .map(|_| ())
+        })
+    }
+
+    pub fn ai_tmp_add(&self, path: &str) -> Result<()> {
+        self.with(|c| {
+            c.execute("INSERT OR IGNORE INTO ai_tmp(path) VALUES(?1)", [path])
+                .map(|_| ())
+        })
+    }
+
+    pub fn ai_tmp_remove(&self, path: &str) -> Result<()> {
+        self.with(|c| c.execute("DELETE FROM ai_tmp WHERE path=?1", [path]).map(|_| ()))
+    }
+
+    pub fn ai_tmp_all(&self) -> Result<Vec<String>> {
+        self.with(|c| {
+            let mut st = c.prepare("SELECT path FROM ai_tmp")?;
+            let rows = st.query_map([], |r| r.get(0))?;
+            rows.collect()
+        })
+    }
+
+    /// Packages that still have a file in the AI step.
+    pub fn package_ai_open(&self, pid: i64) -> Result<bool> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT 1 FROM items WHERE package_id=?1 AND ai_state IN ('pending','processing','failed') LIMIT 1",
+                [pid],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|o| o.is_some())
         })
     }
 
@@ -752,6 +932,74 @@ impl Db {
                 ))
             })?;
             rows.collect()
+        })
+    }
+
+    pub fn watch_count_status(&self, id: i64, status: &str) -> Result<u32> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM watch_links WHERE watch_id=?1 AND status=?2",
+                params![id, status],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n.max(0) as u32)
+        })
+    }
+
+    /// Links held back because the book exists, with what is needed to judge
+    /// them again.
+    pub fn watch_skipped(&self, id: i64) -> Result<Vec<SkippedRow>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT key, url, name, size FROM watch_links WHERE watch_id=?1 AND status='skipped' ORDER BY checked_at, key",
+            )?;
+            let rows = st.query_map([id], |r| {
+                let key: String = r.get(0)?;
+                Ok(SkippedRow {
+                    file_id: key.strip_prefix("f:").unwrap_or(&key).to_string(),
+                    url: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    name: r.get(2)?,
+                    size: r.get::<_, Option<i64>>(3)?.map(|s| s.max(0) as u64),
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// Records a link as skipped together with its name, size and address.
+    pub fn watch_set_skipped(&self, id: i64, rows: &[SkippedRow], now: i64) -> Result<()> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            {
+                let mut st = tx.prepare(
+                    "INSERT INTO watch_links(watch_id,key,status,checked_at,name,size,url) VALUES(?1,?2,'skipped',?3,?4,?5,?6)
+                     ON CONFLICT(watch_id,key) DO UPDATE SET status='skipped', checked_at=?3, name=?4, size=?5, url=?6",
+                )?;
+                for r in rows {
+                    st.execute(params![
+                        id,
+                        format!("f:{}", r.file_id),
+                        now,
+                        r.name,
+                        r.size.map(|s| s as i64),
+                        r.url
+                    ])?;
+                }
+            }
+            tx.commit()
+        })
+    }
+
+    pub fn watch_forget(&self, id: i64, keys: &[String]) -> Result<()> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            for k in keys {
+                tx.execute(
+                    "DELETE FROM watch_links WHERE watch_id=?1 AND key=?2",
+                    params![id, k],
+                )?;
+            }
+            tx.commit()
         })
     }
 
