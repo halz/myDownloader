@@ -9,7 +9,7 @@ use crate::extract::{Extractor, RealExtractor};
 use crate::links::{extract_links, ParsedLink};
 use crate::pages::{fetch_page, page_urls, PageClient, PageOutcome};
 use crate::session::{CredentialStore, Session};
-use crate::titlekey::{key_id, title_key};
+use crate::titlekey::{is_meaningful, key_id, title_key, KeyId};
 use crate::types::*;
 use crate::util::now_secs;
 use std::collections::{HashSet, VecDeque};
@@ -200,6 +200,39 @@ fn existing_dir(dir: &Path) -> R<PathBuf> {
         .ok_or_else(|| format!("The folder {} does not exist", dir.display()))
 }
 
+/// What was read from disk for "do I already have this": the keys below
+/// each destination folder and those of finished downloads / staging.
+#[derive(Default)]
+pub(crate) struct ExistIndex {
+    trees: std::collections::HashMap<PathBuf, HashSet<KeyId>>,
+    extra: Option<HashSet<KeyId>>,
+}
+
+impl ExistIndex {
+    async fn load_trees(&mut self, dirs: Vec<PathBuf>) {
+        let todo: Vec<PathBuf> = dirs
+            .into_iter()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .filter(|d| !self.trees.contains_key(d))
+            .collect();
+        if todo.is_empty() {
+            return;
+        }
+        let got = tokio::task::spawn_blocking(move || {
+            todo.into_iter()
+                .map(|d| {
+                    let k = crate::existing::collect_keys(&d);
+                    (d, k)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        self.trees.extend(got);
+    }
+}
+
 struct FolderFile {
     rel_dir: String,
     file: FileNode,
@@ -365,7 +398,14 @@ impl Core {
 
     // ------------------------------------------------------ link grabber
 
-    pub async fn check_links(&self, text: &str, dest_dir: Option<&str>) -> R<LinkCheckResult> {
+    /// `read_pages: false` reads nothing from the web: only the Rapidgator
+    /// links written in `text` itself count and `pages` stays empty.
+    pub async fn check_links(
+        &self,
+        text: &str,
+        dest_dir: Option<&str>,
+        read_pages: bool,
+    ) -> R<LinkCheckResult> {
         #[allow(clippy::large_enum_variant)]
         enum Slot {
             Pending(usize),
@@ -381,7 +421,12 @@ impl Core {
         let mut found: Vec<(ParsedLink, Option<String>)> =
             extract_links(text).into_iter().map(|l| (l, None)).collect();
         let mut pages: Vec<PageInfo> = vec![];
-        for (n, url) in page_urls(text).into_iter().enumerate() {
+        let urls = if read_pages {
+            page_urls(text)
+        } else {
+            vec![]
+        };
+        for (n, url) in urls.into_iter().enumerate() {
             if n >= crate::pages::MAX_PAGES_PER_CALL {
                 pages.push(PageInfo {
                     url,
@@ -543,6 +588,18 @@ impl Core {
 
     /// Fills `titleKey` and `existsLocally`.
     pub(crate) async fn annotate(&self, links: &mut [CheckedLink], dest_dir: Option<&str>) {
+        let mut idx = ExistIndex::default();
+        self.annotate_with(&mut idx, links, dest_dir).await;
+    }
+
+    /// Like [`annotate`](Self::annotate), reusing what an earlier call read
+    /// from disk (a watch check annotates batch after batch).
+    pub(crate) async fn annotate_with(
+        &self,
+        idx: &mut ExistIndex,
+        links: &mut [CheckedLink],
+        dest_dir: Option<&str>,
+    ) {
         let settings = self.eng().settings();
         let base = dest_dir
             .filter(|d| !d.trim().is_empty())
@@ -552,7 +609,7 @@ impl Core {
         }
         // The folders each link would go to (rules may redirect).
         let mut dirs_of: Vec<Vec<PathBuf>> = vec![];
-        let mut all_dirs: HashSet<PathBuf> = HashSet::new();
+        let mut wanted: Vec<PathBuf> = vec![];
         for l in links.iter() {
             let mut dirs: Vec<PathBuf> = vec![];
             if let (Some(b), Some(name)) = (&base, &l.name) {
@@ -578,64 +635,65 @@ impl Core {
                     }
                 }
             }
-            all_dirs.extend(dirs.iter().cloned());
+            wanted.extend(dirs.iter().cloned());
             dirs_of.push(dirs);
         }
-        let mut trees: std::collections::HashMap<PathBuf, HashSet<(String, String)>> =
-            std::collections::HashMap::new();
-        let list: Vec<PathBuf> = all_dirs.into_iter().collect();
-        if !list.is_empty() {
-            let got = tokio::task::spawn_blocking(move || {
-                list.into_iter()
-                    .map(|d| {
-                        let k = crate::existing::collect_keys(&d);
-                        (d, k)
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .await
-            .unwrap_or_default();
-            trees.extend(got);
+        idx.load_trees(wanted).await;
+        if idx.extra.is_none() {
+            idx.extra = Some(self.extra_known_keys(&settings).await);
         }
-        let extra = self.extra_known_keys(&settings).await;
+        let extra = idx.extra.as_ref().expect("loaded");
         for (l, dirs) in links.iter_mut().zip(dirs_of) {
             let Some(k) = &l.title_key else { continue };
+            if !is_meaningful(k) {
+                l.exists_locally = false;
+                continue;
+            }
             let id = key_id(k);
             l.exists_locally = dirs
                 .iter()
-                .any(|d| trees.get(d).is_some_and(|t| t.contains(&id)))
+                .any(|d| idx.trees.get(d).is_some_and(|t| t.contains(&id)))
                 || extra.contains(&id);
         }
     }
 
-    /// With `skipExisting`: keys of the download list and, with AI renaming,
-    /// of the staging folder.
-    async fn extra_known_keys(&self, settings: &Settings) -> HashSet<(String, String)> {
-        let mut out = HashSet::new();
+    /// With `skipExisting`: keys of the finished downloads whose file is
+    /// still there and, with AI renaming, of the staging folder. Only names
+    /// that can identify a book count (see `titlekey::is_meaningful`); a
+    /// download that is queued, paused or failed is not "existing".
+    async fn extra_known_keys(&self, settings: &Settings) -> HashSet<KeyId> {
         if !settings.skip_existing {
-            return out;
+            return HashSet::new();
         }
-        if let Ok(items) = self.inner.db.all_items() {
+        let items = self.inner.db.all_items().unwrap_or_default();
+        let staging = (settings.ai.enabled && !settings.ai.staging_dir.trim().is_empty())
+            .then(|| PathBuf::from(&settings.ai.staging_dir));
+        tokio::task::spawn_blocking(move || {
+            let mut out = HashSet::new();
             for i in items {
-                if let Some(k) = title_key(&i.name) {
+                if i.state != ItemState::Completed {
+                    continue;
+                }
+                let there = i.final_path.as_deref().is_some_and(|p| Path::new(p).exists());
+                if !there {
+                    continue;
+                }
+                if let Some(k) = title_key(&i.name).filter(is_meaningful) {
                     out.insert(key_id(&k));
                 }
             }
-        }
-        if settings.ai.enabled && !settings.ai.staging_dir.trim().is_empty() {
-            let d = PathBuf::from(&settings.ai.staging_dir);
-            if let Ok(k) =
-                tokio::task::spawn_blocking(move || crate::existing::collect_keys(&d)).await
-            {
-                out.extend(k);
+            if let Some(d) = staging {
+                out.extend(crate::existing::collect_keys(&d));
             }
-        }
-        out
+            out
+        })
+        .await
+        .unwrap_or_default()
     }
 
     /// Local check only: does `dest_dir` (or below) hold a file or folder
-    /// with the key; with `skipExisting` the download list and the staging
-    /// folder count too.
+    /// with the key; with `skipExisting` the finished downloads and the
+    /// staging folder count too.
     pub async fn find_existing(&self, dest_dir: &str, keys: Vec<TitleKey>) -> R<Vec<bool>> {
         let dest = norm_dest(dest_dir)?;
         let settings = self.eng().settings();
@@ -647,6 +705,9 @@ impl Core {
         Ok(keys
             .iter()
             .map(|k| {
+                if !is_meaningful(k) {
+                    return false;
+                }
                 let id = key_id(k);
                 have.contains(&id) || extra.contains(&id)
             })

@@ -244,3 +244,78 @@ mod tests {
         assert_eq!((t.a, t.b, t.c.as_str()), (None, 7, ""));
     }
 }
+
+/// Is `host` this computer?
+pub fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    h == "localhost" || h.ends_with(".localhost")
+}
+
+/// Is `host` this computer or on the user's own network (private and
+/// link-local addresses, `.local` / `.lan` names, single-label names)? Plain
+/// `http://` is accepted only for such hosts.
+pub fn is_private_host(host: &str) -> bool {
+    use std::net::IpAddr;
+    let h = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    if let Ok(ip) = h.parse::<IpAddr>() {
+        let v4 = |a: std::net::Ipv4Addr| a.is_loopback() || a.is_private() || a.is_link_local();
+        return match ip {
+            IpAddr::V4(a) => v4(a),
+            IpAddr::V6(a) => match a.to_ipv4_mapped() {
+                Some(m) => v4(m),
+                None => {
+                    let seg = a.segments()[0];
+                    a.is_loopback() || (seg & 0xfe00) == 0xfc00 || (seg & 0xffc0) == 0xfe80
+                }
+            },
+        };
+    }
+    is_loopback_host(&h)
+        || h.ends_with(".local")
+        || h.ends_with(".lan")
+        || h.ends_with(".home.arpa")
+        || h.ends_with(".internal")
+        || (!h.is_empty() && !h.contains('.'))
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+
+    #[test]
+    fn private_and_public_hosts() {
+        for h in [
+            "localhost",
+            "127.0.0.1",
+            "[::1]",
+            "10.1.2.3",
+            "172.16.0.9",
+            "172.31.255.1",
+            "192.168.0.10",
+            "169.254.1.1",
+            "fd12::1",
+            "fe80::1",
+            "::ffff:192.168.1.5",
+            "nas",
+            "box.local",
+            "ollama.lan",
+            "x.home.arpa",
+        ] {
+            assert!(is_private_host(h), "{h}");
+        }
+        for h in [
+            "api.openai.com",
+            "8.8.8.8",
+            "172.32.0.1",
+            "192.169.0.1",
+            "2001:db8::1",
+            "example.com",
+            "localhost.example.com",
+        ] {
+            assert!(!is_private_host(h), "{h}");
+        }
+    }
+}

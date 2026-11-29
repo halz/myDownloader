@@ -359,10 +359,13 @@ fn strip_trailing_tags(s: &str) -> String {
     chars[..end].iter().collect()
 }
 
+fn grp<'a>(c: &Captures<'a>, i: usize) -> Option<&'a str> {
+    c.get(i).map(|x| x.as_str())
+}
+
 /// Finds the volume expression; returns (volume, string with it removed).
 fn take_volume(s: &str) -> (String, String) {
     let cut = |start: usize, end: usize| format!("{} {}", &s[..start], &s[end..]);
-    let grp = |c: &Captures<'_>, i: usize| c.get(i).map(|x| x.as_str());
     // 1. 第N巻 / 第N話
     if let Some(c) = vol_kanji_re().captures_iter(s).last() {
         let m = c.get(0).expect("match");
