@@ -107,19 +107,50 @@ pub fn sanitize_component(input: &str) -> String {
     } else {
         s
     };
-    // Keep well below the 255 byte limit of common file systems.
+    // Keep well below the 255 byte limit of common file systems: the base is
+    // cut, the whole suffix (`.part2.rar`, `.7z.001`, `.tar.gz`, `.r00`)
+    // stays.
     if s.len() > 200 {
-        let (base, ext) = match s.rfind('.') {
-            Some(i) if s.len() - i <= 16 => (s[..i].to_string(), s[i..].to_string()),
-            _ => (s.clone(), String::new()),
-        };
+        let (base, ext) = split_suffix(&s);
+        let ext = if ext.len() <= 24 { ext } else { String::new() };
         let mut cut = 200usize.saturating_sub(ext.len()).min(base.len());
         while !base.is_char_boundary(cut) {
             cut -= 1;
         }
-        s = format!("{}{}", &base[..cut], ext);
+        let head = base[..cut].trim_end_matches(['.', ' ']);
+        s = if head.is_empty() {
+            format!("_{ext}")
+        } else {
+            format!("{head}{ext}")
+        };
     }
     s
+}
+
+/// A name split into its base and its suffix: a split-archive or compound
+/// suffix (`.part1.rar`, `.7z.001`, `.zip.002`, `.tar.gz`) whole, otherwise the
+/// last extension (`.r00`, `.zip`); no suffix for a name without an extension.
+pub fn split_suffix(name: &str) -> (String, String) {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)(\.part\d+\.rar|\.(?:7z|zip|rar)\.\d{2,4}|\.tar\.(?:gz|bz2|xz|zst))$",
+        )
+        .expect("valid regex")
+    });
+    if let Some(m) = re.find(name) {
+        if m.start() > 0 {
+            return (name[..m.start()].to_string(), name[m.start()..].to_string());
+        }
+    }
+    let p = Path::new(name);
+    match (p.file_stem(), p.extension()) {
+        (Some(st), Some(ext)) => (
+            st.to_string_lossy().into_owned(),
+            format!(".{}", ext.to_string_lossy()),
+        ),
+        _ => (name.to_string(), String::new()),
+    }
 }
 
 /// Splits a remote relative directory into safe components. Empty segments,

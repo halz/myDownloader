@@ -1202,3 +1202,93 @@ async fn a_watch_package_follows_the_package_folder_setting() {
     env.wait_state("7202", ItemState::Completed).await;
     assert!(env.dest().join("Sample Saga 第01巻.zip").exists());
 }
+
+/// A held duplicate stays held while the copy that stands in for it exists,
+/// whatever that copy is called now; it is released when that copy is gone.
+#[tokio::test]
+async fn a_held_duplicate_survives_the_kept_copy_being_renamed() {
+    let (env, pages) = env_with_pages().await;
+    add_file(&env, "7401", "[ServiceA] Sample Saga 第02巻.zip");
+    add_file(&env, "7402", "[ServiceB] Sample Saga 第02巻.zip");
+    pages.set("w", PageSpec::html(&page("Sample Saga", &["7401", "7402"])));
+    let w = env
+        .core
+        .add_watch(&pages.url("w"), &env.dest_str(), 15, true)
+        .await
+        .unwrap();
+    assert_eq!((w.added_links, w.skipped_links), (1, 1), "{w:?}");
+    env.wait_state("7401", ItemState::Completed).await;
+    // the kept copy gets another name (what the AI step or a batch rename
+    // does)
+    let kept = env.item_by_file("7401").id;
+    let rows = env
+        .core
+        .rename_items(
+            &[kept],
+            &RenameOptions {
+                find: "Sample Saga".into(),
+                replace: "Something Else".into(),
+                regex: false,
+                case_sensitive: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows[0].status, RenameStatus::Ok, "{rows:?}");
+    for _ in 0..2 {
+        let w = env.core.check_watch_now(w.id).await.unwrap();
+        assert_eq!((w.added_links, w.skipped_links), (1, 1), "{w:?}");
+        assert_eq!(env.items().len(), 1, "the duplicate was queued");
+    }
+    // a restart does not change that
+    // the kept copy is removed with its file: the held link is released
+    env.core.remove_items(&[kept], true).await.unwrap();
+    let w = env.core.check_watch_now(w.id).await.unwrap();
+    assert_eq!(w.skipped_links, 0, "{w:?}");
+    assert_eq!(env.items().len(), 1);
+    assert_eq!(env.items()[0].file_id, "7402");
+}
+
+/// A held link from before the stand-in column existed (no stand-in) is
+/// judged by its name, as it always was.
+#[tokio::test]
+async fn a_held_link_without_a_stand_in_is_judged_by_name_as_before() {
+    let (env, pages) = env_with_pages().await;
+    add_file(&env, "7451", "[ServiceA] Sample Saga 第02巻.zip");
+    add_file(&env, "7452", "[ServiceB] Sample Saga 第02巻.zip");
+    pages.set("w", PageSpec::html(&page("Sample Saga", &["7451", "7452"])));
+    let w = env
+        .core
+        .add_watch(&pages.url("w"), &env.dest_str(), 15, true)
+        .await
+        .unwrap();
+    assert_eq!((w.added_links, w.skipped_links), (1, 1), "{w:?}");
+    env.wait_state("7451", ItemState::Completed).await;
+    let c = rusqlite::Connection::open(env.data_dir().join("mydownloader.sqlite3")).unwrap();
+    let n = c
+        .execute(
+            "UPDATE watch_links SET stand_in=NULL WHERE status='skipped'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+    // still held while its name is there ...
+    let w = env.core.check_watch_now(w.id).await.unwrap();
+    assert_eq!((w.added_links, w.skipped_links), (1, 1), "{w:?}");
+    // ... released once it is not (the kept copy was renamed)
+    let kept = env.item_by_file("7451").id;
+    env.core
+        .rename_items(
+            &[kept],
+            &RenameOptions {
+                find: "Sample Saga".into(),
+                replace: "Something Else".into(),
+                regex: false,
+                case_sensitive: true,
+            },
+        )
+        .await
+        .unwrap();
+    let w = env.core.check_watch_now(w.id).await.unwrap();
+    assert_eq!((w.added_links, w.skipped_links), (2, 0), "{w:?}");
+}

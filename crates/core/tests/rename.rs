@@ -6,6 +6,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+const LONG: &str = "長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長";
+
+/// (with auto-extract on, a package is "being extracted" for a moment after
+/// it finishes, and its rows are busy)
+fn plain() -> Opts {
+    Opts {
+        tweak: Some(Box::new(|s| s.auto_extract = false)),
+        ..Default::default()
+    }
+}
+
 fn opts(find: &str, replace: &str, regex: bool, case_sensitive: bool) -> RenameOptions {
     RenameOptions {
         find: find.into(),
@@ -59,7 +70,7 @@ fn pairs(rows: &[RenameRow]) -> Vec<(String, RenameStatus)> {
 
 #[tokio::test]
 async fn finished_files_are_renamed_on_disk_and_the_suffix_stays() {
-    let env = setup(Opts::default()).await;
+    let env = setup(plain()).await;
     let names = [
         "Sample Saga v1.zip",
         "Sample Saga v1.part1.rar",
@@ -120,7 +131,7 @@ async fn finished_files_are_renamed_on_disk_and_the_suffix_stays() {
 
 #[tokio::test]
 async fn regex_groups_and_case_insensitive_search() {
-    let env = setup(Opts::default()).await;
+    let env = setup(plain()).await;
     let ids = finished(
         &env,
         &[
@@ -160,7 +171,7 @@ async fn regex_groups_and_case_insensitive_search() {
 
 #[tokio::test]
 async fn an_invalid_pattern_or_name_is_reported_per_row() {
-    let env = setup(Opts::default()).await;
+    let env = setup(plain()).await;
     let ids = finished(&env, &["Sample Saga 1.zip", "Sample Saga 2.zip"]).await;
     for o in [opts("(", "x", true, true), opts("", "x", false, true)] {
         let rows = env.core.rename_items(&ids, &o).await.unwrap();
@@ -199,7 +210,7 @@ async fn an_invalid_pattern_or_name_is_reported_per_row() {
 
 #[tokio::test]
 async fn items_that_have_not_started_only_get_the_new_name() {
-    let env = setup(Opts::default()).await;
+    let env = setup(plain()).await;
     env.mock
         .state
         .add_file("7201", "orig one.zip", payload(2000, 1));
@@ -250,7 +261,7 @@ async fn items_that_have_not_started_only_get_the_new_name() {
 
 #[tokio::test]
 async fn items_that_are_running_partial_or_in_the_ai_step_are_busy_and_untouched() {
-    let env = setup(Opts::default()).await;
+    let env = setup(plain()).await;
     for (i, n) in [
         "a one.zip",
         "b two.zip",
@@ -321,7 +332,7 @@ async fn items_that_are_running_partial_or_in_the_ai_step_are_busy_and_untouched
 
 #[tokio::test]
 async fn nothing_is_overwritten_and_only_the_conflicting_rows_are_refused() {
-    let env = setup(Opts::default()).await;
+    let env = setup(plain()).await;
     let ids = finished(
         &env,
         &[
@@ -379,7 +390,7 @@ async fn nothing_is_overwritten_and_only_the_conflicting_rows_are_refused() {
 
 #[tokio::test]
 async fn a_name_planned_by_an_item_that_has_not_started_is_taken_too() {
-    let env = setup(Opts::default()).await;
+    let env = setup(plain()).await;
     let ids = finished(&env, &["Old Name 1.zip"]).await;
     env.mock
         .state
@@ -408,7 +419,7 @@ async fn a_crash_between_the_file_rename_and_the_record_update_is_finished_at_st
                 p == "rename_moved" && !h.swap(true, Ordering::SeqCst)
             }));
         })),
-        ..Default::default()
+        ..plain()
     })
     .await;
     let ids = finished(&env, &["Sample Saga 1.zip"]).await;
@@ -448,4 +459,271 @@ async fn a_crash_between_the_file_rename_and_the_record_update_is_finished_at_st
         .unwrap();
     assert_eq!(pending, "");
     assert!(env.dest().join("Sample Tale 1.zip").exists());
+}
+
+// ------------------------------------------------ findings of the final review
+
+/// The recorded path and the rename target are one and the same file (what a
+/// case-only rename is on a case-insensitive volume): a start-up after a
+/// crash must never remove it.
+#[tokio::test]
+async fn reconcile_never_removes_a_file_that_is_its_own_rename_target() {
+    let mut env = setup(plain()).await;
+    let ids = finished(&env, &["Book One.zip"]).await;
+    let path = env.dest().join("Book One.zip");
+    env.core.shutdown().await;
+    // died right after the rename began: the target is the recorded path
+    sql(&env)
+        .execute("UPDATE items SET rename_to=final_path", [])
+        .unwrap();
+    env.reopen(&Opts::default()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        payload(2000, 0),
+        "the file was deleted"
+    );
+    assert_eq!(env.items()[0].name, "Book One.zip");
+    let pending: String = sql(&env)
+        .query_row("SELECT rename_to FROM items", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(pending, "");
+    // the same, with the target spelled with other letter case: on a
+    // case-insensitive volume that is the same file (emulated here by a hard
+    // link): nothing is lost and the record ends up on the target
+    let other = env.dest().join("book one.zip");
+    std::fs::hard_link(&path, &other).unwrap();
+    env.core.shutdown().await;
+    sql(&env)
+        .execute(
+            "UPDATE items SET rename_to=?1",
+            [other.to_string_lossy().to_string()],
+        )
+        .unwrap();
+    env.reopen(&Opts::default()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(std::fs::read(&other).unwrap(), payload(2000, 0));
+    assert_eq!(env.items()[0].name, "book one.zip");
+    let _ = ids;
+}
+
+/// Case-only change: the preview and the result agree, and the file is renamed
+/// (here the target exists as another name of the same file, which is what a
+/// case-insensitive volume looks like to the program).
+#[tokio::test]
+async fn a_case_only_rename_works_and_preview_and_result_agree() {
+    let env = setup(plain()).await;
+    let ids = finished(&env, &["Book Two.zip"]).await;
+    // on this (case-sensitive) volume it is a plain rename
+    let o = opts("Book", "book", false, true);
+    let preview = env.core.preview_rename(&ids, &o).unwrap();
+    assert_eq!(preview[0].status, RenameStatus::Ok, "{preview:?}");
+    let done = env.core.rename_items(&ids, &o).await.unwrap();
+    assert_eq!(done, preview);
+    assert!(env.dest().join("book Two.zip").exists());
+    assert!(!env.dest().join("Book Two.zip").exists());
+    // the target is another, different file: a conflict, in both
+    let ids2 = finished_more(&env, &["Case Three.zip"], 10).await;
+    std::fs::write(env.dest().join("case Three.zip"), b"another").unwrap();
+    let o = opts("Case", "case", false, true);
+    let preview = env.core.preview_rename(&ids2, &o).unwrap();
+    let done = env.core.rename_items(&ids2, &o).await.unwrap();
+    assert_eq!(preview[0].status, RenameStatus::Conflict, "{preview:?}");
+    assert_eq!(done, preview);
+    assert_eq!(
+        std::fs::read(env.dest().join("case Three.zip")).unwrap(),
+        b"another"
+    );
+    // the target is another name of the very same file: the case-insensitive
+    // volume's situation: a plain rename, never a conflict, never a delete
+    let ids3 = finished_more(&env, &["Dune Four.zip"], 20).await;
+    std::fs::hard_link(
+        env.dest().join("Dune Four.zip"),
+        env.dest().join("dune Four.zip"),
+    )
+    .unwrap();
+    let o = opts("Dune", "dune", false, true);
+    let preview = env.core.preview_rename(&ids3, &o).unwrap();
+    let done = env.core.rename_items(&ids3, &o).await.unwrap();
+    assert_eq!(preview[0].status, RenameStatus::Ok, "{preview:?}");
+    assert_eq!(done, preview);
+    assert!(env.dest().join("dune Four.zip").exists());
+    assert_eq!(
+        env.items().iter().find(|i| i.id == ids3[0]).unwrap().name,
+        "dune Four.zip"
+    );
+}
+
+async fn finished_more(env: &Env, names: &[&str], first: usize) -> Vec<i64> {
+    let mut links = vec![];
+    let mut fids = vec![];
+    for (i, n) in names.iter().enumerate() {
+        let id = format!("{}", 7500 + first + i);
+        env.mock
+            .state
+            .add_file(&id, n, payload(2000, (first + i) as u8));
+        links.push(env.link(&id, n, Some(2000)));
+        fids.push(id);
+    }
+    env.add(links, true).await;
+    for f in &fids {
+        env.wait_state(f, ItemState::Completed).await;
+    }
+    fids.iter().map(|f| env.item_by_file(f).id).collect()
+}
+
+/// An item that is not started when the plan is made, but starts and
+/// finishes before the rename is applied: the rename must not touch it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rename_that_loses_the_race_with_a_download_start_is_busy() {
+    let fault = Fault::new(1 << 20, move |p| {
+        if p == "rename_planned" {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+        false
+    });
+    let env = setup(Opts {
+        tuning: Some(Box::new(move |t| t.ai_fault = Some(fault.clone()))),
+        ..plain()
+    })
+    .await;
+    env.mock
+        .state
+        .add_file("7601", "alpha one.zip", payload(3000, 1));
+    env.add(vec![env.link("7601", "alpha one.zip", Some(3000))], false)
+        .await;
+    let id = env.item_by_file("7601").id;
+    let core = env.core.clone();
+    let h = tokio::spawn(async move {
+        core.rename_items(&[id], &opts("alpha", "renamed", false, true))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    env.core.start_items(&[id]).unwrap();
+    env.wait_state("7601", ItemState::Completed).await;
+    let rows = h.await.unwrap().unwrap();
+    assert_eq!(rows[0].status, RenameStatus::Busy, "{rows:?}");
+    // the item is as it was saved: name and path agree
+    let it = env.item_by_file("7601");
+    assert_eq!(it.name, "alpha one.zip");
+    let path: Option<String> = sql(&env)
+        .query_row("SELECT final_path FROM items", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        PathBuf::from(path.unwrap()),
+        env.dest().join("alpha one.zip")
+    );
+    assert!(env.dest().join("alpha one.zip").exists());
+}
+
+/// A long new name keeps the split-archive suffix.
+#[tokio::test]
+async fn a_long_new_name_keeps_the_whole_suffix() {
+    let env = setup(plain()).await;
+    let names = ["aa.part2.rar", "bb.7z.001", "cc.r00", "dd.tar.gz", "ee.zip"];
+    let ids = finished(&env, &names).await;
+    let long = LONG.repeat(2);
+    for (i, suffix) in [".part2.rar", ".7z.001", ".r00", ".tar.gz", ".zip"]
+        .iter()
+        .enumerate()
+    {
+        let base = &names[i][..2];
+        let o = opts(base, &long, false, true);
+        let rows = env.core.rename_items(&ids[i..i + 1], &o).await.unwrap();
+        assert_eq!(rows[0].status, RenameStatus::Ok, "{rows:?}");
+        let n = &rows[0].new_name;
+        assert!(n.ends_with(suffix), "{n:?} lost {suffix}");
+        assert!(n.len() <= 200, "{} bytes", n.len());
+        assert!(env.dest().join(n).exists());
+    }
+}
+
+/// A multi-volume extraction must not have a part renamed under it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_item_of_a_package_that_is_being_extracted_is_busy() {
+    use mydownloader_core::extract::*;
+    use std::path::Path;
+    use std::sync::atomic::AtomicBool as Flag;
+    struct Blocking {
+        real: RealExtractor,
+        gate: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        started: Arc<Flag>,
+    }
+    impl Extractor for Blocking {
+        fn find_sets(&self, files: &[PathBuf]) -> Vec<ArchiveSet> {
+            self.real.find_sets(files)
+        }
+        fn extract(
+            &self,
+            set: &ArchiveSet,
+            dest: &Path,
+            o: &ExtractOptions,
+            p: &mut dyn FnMut(ExtractProgress),
+            c: &Flag,
+        ) -> std::result::Result<ExtractReport, ExtractError> {
+            self.started.store(true, Ordering::SeqCst);
+            let rx = self.gate.lock().unwrap().take();
+            if let Some(rx) = rx {
+                let _ = rx.recv();
+            }
+            self.real.extract(set, dest, o, p, c)
+        }
+        fn read_cover(
+            &self,
+            set: &ArchiveSet,
+            pw: &[String],
+            max: u64,
+        ) -> std::result::Result<Option<CoverImage>, ExtractError> {
+            self.real.read_cover(set, pw, max)
+        }
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let started = Arc::new(Flag::new(false));
+    let ex = Arc::new(Blocking {
+        real: RealExtractor,
+        gate: std::sync::Mutex::new(Some(rx)),
+        started: started.clone(),
+    });
+    let env = setup(Opts {
+        extractor: Some(ex),
+        tweak: Some(Box::new(|s| s.auto_extract = true)),
+        ..Default::default()
+    })
+    .await;
+    let z = {
+        use std::io::Write;
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        w.start_file("a.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(b"hi").unwrap();
+        w.finish().unwrap().into_inner()
+    };
+    env.mock.state.add_file("7701", "pack one.zip", z.clone());
+    env.add(
+        vec![env.link("7701", "pack one.zip", Some(z.len() as u64))],
+        true,
+    )
+    .await;
+    env.wait_state("7701", ItemState::Completed).await;
+    let t = std::time::Instant::now();
+    while !started.load(Ordering::SeqCst) {
+        assert!(t.elapsed() < Duration::from_secs(15));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let id = env.item_by_file("7701").id;
+    let rows = env
+        .core
+        .rename_items(&[id], &opts("pack", "bundle", false, true))
+        .await
+        .unwrap();
+    assert_eq!(rows[0].status, RenameStatus::Busy, "{rows:?}");
+    assert!(env.dest().join("pack one.zip").exists());
+    let _ = tx.send(());
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let rows = env
+        .core
+        .rename_items(&[id], &opts("pack", "bundle", false, true))
+        .await
+        .unwrap();
+    assert_eq!(rows[0].status, RenameStatus::Ok, "{rows:?}");
 }

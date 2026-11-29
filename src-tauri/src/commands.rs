@@ -340,13 +340,20 @@ pub async fn add_remote(
     .await
 }
 
+/// Looks at the disk for every row: off the UI thread.
 #[tauri::command]
-pub fn preview_rename(
+pub async fn preview_rename(
     core: State<'_, Core>,
     ids: Vec<i64>,
     options: RenameOptions,
 ) -> R<Vec<RenameRow>> {
-    core.preview_rename(&ids, &options)
+    let core = core.inner().clone();
+    guarded(async move {
+        tokio::task::spawn_blocking(move || core.preview_rename(&ids, &options))
+            .await
+            .map_err(|e| format!("Internal error: {e}"))?
+    })
+    .await
 }
 
 #[tauri::command]

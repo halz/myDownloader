@@ -155,6 +155,82 @@ const GENERIC_WORDS: &[&str] = &[
     "data",
 ];
 
+/// Words in a bracket in front that name a format, category, language or
+/// colour edition (with the form they count as): two names that differ in
+/// these are two books, not two services' names for one.
+const CATEGORY_WORDS: &[(&str, &str)] = &[
+    ("小説", "小説"),
+    ("漫画", "漫画"),
+    ("マンガ", "漫画"),
+    ("まんが", "漫画"),
+    ("コミック", "コミック"),
+    ("ライトノベル", "ライトノベル"),
+    ("ラノベ", "ライトノベル"),
+    ("成年", "成年"),
+    ("カラー", "カラー"),
+    ("モノクロ", "モノクロ"),
+    ("白黒", "モノクロ"),
+    ("英語", "英語"),
+    ("日本語", "日本語"),
+    ("中国語", "中国語"),
+    ("韓国語", "韓国語"),
+    ("english", "english"),
+    ("japanese", "japanese"),
+    ("chinese", "chinese"),
+    ("korean", "korean"),
+    ("french", "french"),
+    ("german", "german"),
+    ("spanish", "spanish"),
+    ("novel", "小説"),
+    ("manga", "漫画"),
+    ("comic", "コミック"),
+];
+
+/// Titles that name a collection rather than one work: a different author in
+/// front is a different book.
+const COLLECTION_WORDS: &[&str] = &[
+    "短編集",
+    "作品集",
+    "全集",
+    "選集",
+    "傑作選",
+    "画集",
+    "作品選",
+    "短編選",
+    "写真集",
+    "設定集",
+];
+const COLLECTION_TOKENS: &[&str] = &[
+    "anthology",
+    "collection",
+    "collections",
+    "works",
+    "omnibus",
+    "selection",
+    "selected",
+    "treasury",
+];
+
+/// The category words of a folded bracket text, in one canonical form.
+fn categories(prefix: &str) -> String {
+    let mut found: Vec<&str> = CATEGORY_WORDS
+        .iter()
+        .filter(|(w, _)| prefix.contains(w))
+        .map(|(_, c)| *c)
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    found.join(",")
+}
+
+fn is_collection_title(k: &TitleKey) -> bool {
+    let f = fold(&k.title);
+    COLLECTION_WORDS.iter().any(|w| f.contains(w))
+        || tokens_of(&k.title)
+            .iter()
+            .any(|t| COLLECTION_TOKENS.contains(&t.as_str()))
+}
+
 fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pat).expect("valid regex"))
 }
@@ -877,7 +953,12 @@ pub fn insert_key(set: &mut std::collections::HashSet<KeyId>, k: &TitleKey, size
             vec![v.to_string(), "*".to_string()]
         }
     };
-    for ps in slots(p) {
+    let mut pslots = slots(p);
+    if !p.is_empty() {
+        // "some bracket of this kind" for the loose rule
+        pslots.push(format!("~{}", categories(p)));
+    }
+    for ps in pslots {
         for cs in slots(c) {
             if !weak {
                 set.insert(id_of(k, &ps, &cs, None));
@@ -904,7 +985,11 @@ pub fn contains_key(
 /// the only kind of name for which two different brackets in front are taken
 /// as two services' names for one book (see [`contains_key_with`]).
 pub fn is_clear_volume(k: &TitleKey) -> bool {
-    is_meaningful(k) && !is_weak(k) && k.volume.bytes().any(|b| b.is_ascii_digit())
+    is_meaningful(k)
+        && !is_weak(k)
+        && !is_short_word(k)
+        && !is_collection_title(k)
+        && k.volume.bytes().any(|b| b.is_ascii_digit())
 }
 
 /// What makes two links the same volume of the same work whatever bracket
@@ -915,13 +1000,14 @@ pub fn duplicate_signature(k: &TitleKey) -> Option<String> {
     if !is_clear_volume(k) {
         return None;
     }
-    let (_, c) = split_variant(&k.variant);
+    let (p, c) = split_variant(&k.variant);
     Some(format!(
-        "{}\u{1}{}\u{1}{}\u{1}{}",
+        "{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}",
         fold(&k.title),
         canon_volume(&k.volume),
         canon_part(&k.part),
-        c
+        c,
+        categories(p)
     ))
 }
 
@@ -946,8 +1032,9 @@ pub fn contains_key_with(
         } else {
             let mut out = vec![(v.to_string(), false), (String::new(), needs)];
             if loose && is_clear_volume(k) {
-                // a file with some other bracket in front
-                out.push(("*".to_string(), false));
+                // a file with some other bracket in front, of the same kind
+                // (a category, language or colour is part of what it is)
+                out.push((format!("~{}", categories(v)), false));
             }
             out
         }
@@ -1466,6 +1553,100 @@ mod tests {
             &set,
             &title_key("[ServiceB] 短編集.zip").unwrap(),
             Some(1),
+            true
+        ));
+    }
+
+    /// Different brackets in front that name a category, format, language or
+    /// colour edition are two books; a collection title is never merged by
+    /// its bracket; the owner's real case still merges.
+    #[test]
+    fn duplicate_rule_keeps_categories_and_collections_apart() {
+        let sig = |n: &str| title_key(n).and_then(|k| duplicate_signature(&k));
+        for (a, b) in [
+            ("[作者A] 短編集 2.zip", "[作者B] 短編集 2.zip"),
+            ("[作者A] 作品集 第1巻.zip", "[作者B] 作品集 第1巻.zip"),
+            ("[作者A] 傑作選 第1巻.zip", "[作者B] 傑作選 第1巻.zip"),
+            ("[Author A] Collection 3.zip", "[Author B] Collection 3.zip"),
+            (
+                "(一般小説) [作者] 夜明けの測量士 第03巻.zip",
+                "(一般コミック) [作者] 夜明けの測量士 第03巻.zip",
+            ),
+            ("[小説] 夜明けの測量士 3.zip", "[漫画] 夜明けの測量士 3.zip"),
+            (
+                "[ライトノベル] 夜明けの測量士 3.zip",
+                "[コミック] 夜明けの測量士 3.zip",
+            ),
+            (
+                "[カラー版] 夜明けの測量士 3.zip",
+                "[モノクロ版] 夜明けの測量士 3.zip",
+            ),
+            (
+                "[英語版] 夜明けの測量士 3.zip",
+                "[日本語版] 夜明けの測量士 3.zip",
+            ),
+            (
+                "(English) Dawn Surveyor 3.zip",
+                "(Japanese) Dawn Surveyor 3.zip",
+            ),
+            ("[小説] 夜明けの測量士 3.zip", "夜明けの測量士 3.zip"),
+            (
+                "夜明けの測量士 [白黒版] 3.zip",
+                "夜明けの測量士 [カラー版] 3.zip",
+            ),
+        ] {
+            assert!(
+                sig(a).is_none() || sig(a) != sig(b),
+                "{a:?} and {b:?} must not be duplicates"
+            );
+        }
+        // the owner's real case: two scan services, a clear title
+        assert!(sig("[スキャンA] 夜明けの測量士 第01巻.zip").is_some());
+        assert_eq!(
+            sig("[スキャンA] 夜明けの測量士 第01巻.zip"),
+            sig("[スキャンB] 夜明けの測量士 第01巻.zip")
+        );
+        assert_eq!(
+            sig("[ServiceA] Dawn Surveyor 3.zip"),
+            sig("[ServiceB] Dawn Surveyor 3.zip")
+        );
+        // the same category on both sides still merges
+        assert_eq!(
+            sig("[小説][スキャンA] 夜明けの測量士 3.zip"),
+            sig("[小説][スキャンB] 夜明けの測量士 3.zip")
+        );
+        // and the existing-file lookup follows the same rule
+        let mut set = std::collections::HashSet::new();
+        insert_key(
+            &mut set,
+            &title_key("[小説] 夜明けの測量士 3.zip").unwrap(),
+            Some(1),
+        );
+        let has = |n: &str| contains_key_with(&set, &title_key(n).unwrap(), Some(9), true);
+        assert!(!has("[漫画] 夜明けの測量士 3.zip"));
+        assert!(has("[小説] 夜明けの測量士 3.zip"));
+        let mut set = std::collections::HashSet::new();
+        insert_key(
+            &mut set,
+            &title_key("[作者A] 短編集 2.zip").unwrap(),
+            Some(1),
+        );
+        assert!(!contains_key_with(
+            &set,
+            &title_key("[作者B] 短編集 2.zip").unwrap(),
+            Some(9),
+            true
+        ));
+        let mut set = std::collections::HashSet::new();
+        insert_key(
+            &mut set,
+            &title_key("[スキャンA] 夜明けの測量士 3.zip").unwrap(),
+            Some(1),
+        );
+        assert!(contains_key_with(
+            &set,
+            &title_key("[スキャンB] 夜明けの測量士 3.zip").unwrap(),
+            Some(9),
             true
         ));
     }

@@ -105,6 +105,9 @@ pub struct SkippedRow {
     pub url: String,
     pub name: Option<String>,
     pub size: Option<u64>,
+    /// A duplicate volume: the download item that stands in for it (the kept
+    /// copy), whatever it is called by now. `None`: held for another reason.
+    pub stand_in: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -303,7 +306,12 @@ impl Db {
         // What a watch holds back is remembered with what is needed to judge
         // it again; rows of the first format cannot be, so they are checked
         // anew.
-        for (col, def) in [("name", "TEXT"), ("size", "INTEGER"), ("url", "TEXT")] {
+        for (col, def) in [
+            ("name", "TEXT"),
+            ("size", "INTEGER"),
+            ("url", "TEXT"),
+            ("stand_in", "INTEGER"),
+        ] {
             let has: bool = conn
                 .prepare("SELECT 1 FROM pragma_table_info('watch_links') WHERE name=?1")?
                 .exists([col])?;
@@ -774,6 +782,20 @@ impl Db {
         })
     }
 
+    /// A later volume waits for its first part: written only while the row
+    /// still waits and has no job (a part that was finished meanwhile is not
+    /// touched). False when nothing was written.
+    pub fn ai_set_waiting(&self, id: i64, hint: &str) -> Result<bool> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE items SET ai_state='pending', ai_error=?2
+                 WHERE id=?1 AND ai_state IN ('pending','failed') AND ai_job=0",
+                params![id, hint],
+            )
+            .map(|n| n > 0)
+        })
+    }
+
     /// Only an unfinished volume goes back to `processing`.
     pub fn ai_begin(&self, id: i64) -> Result<()> {
         self.with(|c| {
@@ -808,14 +830,17 @@ impl Db {
     }
 
     /// An item that has not started gets another name (kept when the API
-    /// reports its own); its reserved path, if any, is forgotten.
-    pub fn rename_unstarted(&self, id: i64, name: &str) -> Result<()> {
+    /// reports its own); its reserved path, if any, is forgotten. One
+    /// statement, and only while the item is still waiting with no data: false
+    /// when it has started in the meantime.
+    pub fn rename_unstarted(&self, id: i64, name: &str) -> Result<bool> {
         self.with(|c| {
             c.execute(
-                "UPDATE items SET name=?2, name_locked=1, final_path=NULL WHERE id=?1",
+                "UPDATE items SET name=?2, name_locked=1, final_path=NULL
+                 WHERE id=?1 AND state IN ('queued','paused','failed') AND downloaded=0",
                 params![id, name],
             )
-            .map(|_| ())
+            .map(|n| n > 0)
         })
     }
 
@@ -1011,7 +1036,7 @@ impl Db {
     pub fn watch_skipped(&self, id: i64) -> Result<Vec<SkippedRow>> {
         self.with(|c| {
             let mut st = c.prepare(
-                "SELECT key, url, name, size FROM watch_links WHERE watch_id=?1 AND status='skipped' ORDER BY checked_at, key",
+                "SELECT key, url, name, size, stand_in FROM watch_links WHERE watch_id=?1 AND status='skipped' ORDER BY checked_at, key",
             )?;
             let rows = st.query_map([id], |r| {
                 let key: String = r.get(0)?;
@@ -1020,6 +1045,7 @@ impl Db {
                     url: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
                     name: r.get(2)?,
                     size: r.get::<_, Option<i64>>(3)?.map(|s| s.max(0) as u64),
+                    stand_in: r.get(4)?,
                 })
             })?;
             rows.collect()
@@ -1032,8 +1058,8 @@ impl Db {
             let tx = c.transaction()?;
             {
                 let mut st = tx.prepare(
-                    "INSERT INTO watch_links(watch_id,key,status,checked_at,name,size,url) VALUES(?1,?2,'skipped',?3,?4,?5,?6)
-                     ON CONFLICT(watch_id,key) DO UPDATE SET status='skipped', checked_at=?3, name=?4, size=?5, url=?6",
+                    "INSERT INTO watch_links(watch_id,key,status,checked_at,name,size,url,stand_in) VALUES(?1,?2,'skipped',?3,?4,?5,?6,?7)
+                     ON CONFLICT(watch_id,key) DO UPDATE SET status='skipped', checked_at=?3, name=?4, size=?5, url=?6, stand_in=?7",
                 )?;
                 for r in rows {
                     st.execute(params![
@@ -1042,11 +1068,23 @@ impl Db {
                         now,
                         r.name,
                         r.size.map(|s| s as i64),
-                        r.url
+                        r.url,
+                        r.stand_in
                     ])?;
                 }
             }
             tx.commit()
+        })
+    }
+
+    /// The newest item downloading this remote file, if any.
+    pub fn item_id_by_file(&self, file_id: &str) -> Result<Option<i64>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT MAX(id) FROM items WHERE file_id=?1",
+                [file_id],
+                |r| r.get::<_, Option<i64>>(0),
+            )
         })
     }
 

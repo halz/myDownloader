@@ -8,7 +8,7 @@ use crate::links::ParsedLink;
 use crate::pages::{fetch_page, PageContent, PageOutcome, Validators};
 use crate::types::*;
 use crate::util::now_secs;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -482,28 +482,37 @@ impl Core {
             self.annotate_with(&mut idx, &mut online, Some(&w.dest_dir))
                 .await;
             let mut to_queue: Vec<NewLink> = vec![];
-            let mut held: Vec<SkippedRow> = vec![];
+            let mut held: Vec<(SkippedRow, Option<Stand>)> = vec![];
             let pending = progress
                 .pending
                 .get_or_insert_with(|| self.pending_signatures())
                 .clone();
             for l in &online {
                 let sig = self.link_signature(l, &settings);
-                let dup = l.duplicate_of.is_some()
-                    || sig
-                        .as_ref()
-                        .is_some_and(|s| progress.kept.contains(s) || pending.contains(s));
+                // the copy that stands in for this link, when it is a duplicate
+                let stand = sig.as_ref().and_then(|s| {
+                    progress
+                        .kept
+                        .get(s)
+                        .map(|f| Stand::File(f.clone()))
+                        .or_else(|| pending.get(s).map(|i| Stand::Item(*i)))
+                });
+                let dup = l.duplicate_of.is_some() || stand.is_some();
                 if (settings.skip_existing && l.exists_locally) || dup {
                     progress.skipped += 1;
-                    held.push(SkippedRow {
-                        file_id: l.file_id.clone(),
-                        url: l.url.clone(),
-                        name: l.name.clone(),
-                        size: l.size,
-                    });
+                    held.push((
+                        SkippedRow {
+                            file_id: l.file_id.clone(),
+                            url: l.url.clone(),
+                            name: l.name.clone(),
+                            size: l.size,
+                            stand_in: None,
+                        },
+                        stand,
+                    ));
                 } else {
                     if let Some(s) = sig {
-                        progress.kept.insert(s);
+                        progress.kept.insert(s, l.file_id.clone());
                     }
                     rec.push((format!("f:{}", l.file_id), "queued"));
                     to_queue.push(new_link(l, &w.url));
@@ -513,6 +522,13 @@ impl Core {
             // (a duplicate at worst) instead of losing the link.
             self.queue_links(w, page, progress, to_queue).await?;
             db.upsert_watch_links(w.id, &rec, now)?;
+            let held: Vec<SkippedRow> = held
+                .into_iter()
+                .map(|(mut r, st)| {
+                    r.stand_in = self.resolve_stand(st);
+                    r
+                })
+                .collect();
             db.watch_set_skipped(w.id, &held, now)?;
         }
         Ok(Processed {
@@ -549,6 +565,16 @@ impl Core {
         if keep.is_empty() {
             return Ok(());
         }
+        // A duplicate is held as long as the copy that stands in for it is
+        // there (queued, running, or finished with its file), whatever that
+        // copy is called by now.
+        let (standing, keep): (Vec<SkippedRow>, Vec<SkippedRow>) = keep
+            .into_iter()
+            .partition(|r| r.stand_in.is_some_and(|id| self.stand_in_holds(id)));
+        drop(standing);
+        if keep.is_empty() {
+            return Ok(());
+        }
         let mut links: Vec<CheckedLink> = keep
             .iter()
             .map(|r| CheckedLink {
@@ -573,22 +599,39 @@ impl Core {
             .get_or_insert_with(|| self.pending_signatures())
             .clone();
         let mut released: Vec<&CheckedLink> = vec![];
+        let mut reheld: Vec<SkippedRow> = vec![];
         for l in &links {
             if settings.skip_existing && l.exists_locally {
                 continue;
             }
             let sig = self.link_signature(l, settings);
-            let dup = l.duplicate_of.is_some()
-                || sig
-                    .as_ref()
-                    .is_some_and(|s| progress.kept.contains(s) || pending.contains(s));
-            if dup {
+            let stand = sig.as_ref().and_then(|s| {
+                progress
+                    .kept
+                    .get(s)
+                    .map(|f| Stand::File(f.clone()))
+                    .or_else(|| pending.get(s).map(|i| Stand::Item(*i)))
+            });
+            if l.duplicate_of.is_some() || stand.is_some() {
+                // (remember which copy stands in for it now)
+                if let Some(id) = self.resolve_stand(stand) {
+                    reheld.push(SkippedRow {
+                        file_id: l.file_id.clone(),
+                        url: l.url.clone(),
+                        name: l.name.clone(),
+                        size: l.size,
+                        stand_in: Some(id),
+                    });
+                }
                 continue;
             }
             if let Some(s) = sig {
-                progress.kept.insert(s);
+                progress.kept.insert(s, l.file_id.clone());
             }
             released.push(l);
+        }
+        if !reheld.is_empty() {
+            db.watch_set_skipped(w.id, &reheld, now)?;
         }
         if released.is_empty() {
             return Ok(());
@@ -615,26 +658,55 @@ impl Core {
     }
 
     /// Signatures of the volumes in the download list that are still on their
-    /// way (queued or running); a paused or failed one stands in for nothing.
-    fn pending_signatures(&self) -> HashSet<String> {
-        self.inner
-            .db
-            .all_items()
-            .unwrap_or_default()
-            .into_iter()
+    /// way (queued or running), with the item; a paused or failed one stands
+    /// in for nothing.
+    fn pending_signatures(&self) -> HashMap<String, i64> {
+        let mut out = HashMap::new();
+        for i in self.inner.db.all_items().unwrap_or_default() {
             // (a finished one whose file is there counts as existing)
-            .filter(|i| {
-                matches!(
-                    i.state,
-                    ItemState::Queued
-                        | ItemState::Resolving
-                        | ItemState::Downloading
-                        | ItemState::Verifying
-                )
-            })
-            .filter_map(|i| crate::titlekey::title_key(&i.name))
-            .filter_map(|k| crate::titlekey::duplicate_signature(&k))
-            .collect()
+            if !matches!(
+                i.state,
+                ItemState::Queued
+                    | ItemState::Resolving
+                    | ItemState::Downloading
+                    | ItemState::Verifying
+            ) {
+                continue;
+            }
+            if let Some(sig) = crate::titlekey::title_key(&i.name)
+                .and_then(|k| crate::titlekey::duplicate_signature(&k))
+            {
+                out.entry(sig).or_insert(i.id);
+            }
+        }
+        out
+    }
+
+    /// The item behind a stand-in, once the links of the batch are queued.
+    fn resolve_stand(&self, st: Option<Stand>) -> Option<i64> {
+        match st? {
+            Stand::Item(id) => Some(id),
+            Stand::File(f) => self.inner.db.item_id_by_file(&f).ok().flatten(),
+        }
+    }
+
+    /// Does the item that stands in for a held duplicate still stand: it is
+    /// queued or running, or finished with its file there?
+    fn stand_in_holds(&self, id: i64) -> bool {
+        let Ok(Some(it)) = self.inner.db.get_item(id) else {
+            return false;
+        };
+        match it.state {
+            ItemState::Queued
+            | ItemState::Resolving
+            | ItemState::Downloading
+            | ItemState::Verifying => true,
+            ItemState::Completed => it
+                .final_path
+                .as_deref()
+                .is_some_and(|p| std::path::Path::new(p).exists()),
+            ItemState::Paused | ItemState::Failed => false,
+        }
     }
 
     /// Adds links to this check's package (created on first use).
@@ -694,11 +766,18 @@ struct Progress {
     added: u32,
     /// Links held back in this check (existing, or a duplicate volume).
     skipped: u32,
-    /// Duplicate signatures of the links queued in this check: the first of
-    /// a group is kept, the others are held.
-    kept: HashSet<String>,
+    /// Duplicate signatures of the links queued in this check (with the
+    /// link's file id): the first of a group is kept, the others are held.
+    kept: HashMap<String, String>,
     /// Duplicate signatures of what is in the download list already.
-    pending: Option<HashSet<String>>,
+    pending: Option<HashMap<String, i64>>,
+}
+
+/// What stands in for a duplicate link: an item of the list, or the link of
+/// this check that was just queued (its item exists after queueing).
+enum Stand {
+    Item(i64),
+    File(String),
 }
 
 fn new_link(l: &CheckedLink, source: &str) -> NewLink {

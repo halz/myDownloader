@@ -24,8 +24,14 @@ use std::sync::Arc;
 pub(crate) enum Act {
     /// Not started: only the name for later.
     Name,
-    /// Finished: the file moves.
-    Disk { from: PathBuf, to: PathBuf },
+    /// Finished: the file moves. `case_only`: the target is another spelling
+    /// of the file's own name (the same file on a case-insensitive volume):
+    /// a plain rename of that one file.
+    Disk {
+        from: PathBuf,
+        to: PathBuf,
+        case_only: bool,
+    },
 }
 
 fn matcher(o: &RenameOptions) -> std::result::Result<Regex, String> {
@@ -65,6 +71,31 @@ fn lower(p: &Path) -> String {
 
 fn exists(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok()
+}
+
+/// Are the two paths one and the same file? By identity (device and inode);
+/// where that cannot be read, by the resolved path, and last by equality
+/// ignoring letter case (what a case-insensitive volume does).
+fn same_file(a: &Path, b: &Path) -> bool {
+    if !exists(a) || !exists(b) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return x.dev() == y.dev() && x.ino() == y.ino();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let (Ok(x), Ok(y)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            if x == y {
+                return true;
+            }
+        }
+    }
+    lower(a) == lower(b)
 }
 
 impl Engine {
@@ -206,7 +237,15 @@ impl Engine {
                 out.push(fail(row, RenameStatus::Busy, "It is being renamed"));
                 continue;
             }
-            let (act, from, to) = match it.state {
+            if self.is_extracting(it.package_id) {
+                out.push(fail(
+                    row,
+                    RenameStatus::Busy,
+                    "Its package is being extracted",
+                ));
+                continue;
+            }
+            let (mut act, from, to) = match it.state {
                 ItemState::Resolving | ItemState::Downloading | ItemState::Verifying => {
                     out.push(fail(
                         row,
@@ -237,6 +276,7 @@ impl Engine {
                         Act::Disk {
                             from: from.clone(),
                             to: to.clone(),
+                            case_only: false,
                         },
                         Some(from),
                         to,
@@ -255,13 +295,29 @@ impl Engine {
                     (Act::Name, None, to)
                 }
             };
-            // the new name is taken by another item or by a file on disk
-            let same_place = from.as_ref().is_some_and(|f| lower(f) == lower(&to));
+            // the new name is the item's own path (the recorded name only
+            // differs in spelling): nothing to do
+            if from.as_ref().is_some_and(|f| *f == to) {
+                row.status = RenameStatus::Unchanged;
+                out.push((row, None, None));
+                continue;
+            }
+            // the new name is taken by another item or by a file on disk; a
+            // name that is only another spelling of the file's own (the same
+            // file on a case-insensitive volume) is not taken
+            let own_spelling = from
+                .as_ref()
+                .is_some_and(|f| lower(f) == lower(&to) && same_file(f, &to));
+            if own_spelling {
+                if let Act::Disk { case_only, .. } = &mut act {
+                    *case_only = true;
+                }
+            }
             let other_item = taken.get(&lower(&to)).is_some_and(|owner| *owner != id)
                 // an item that is renamed in this call keeps its old path until
                 // it has moved: a swap is a conflict
                 ;
-            if other_item || (!same_place && exists(&to)) {
+            if other_item || (!own_spelling && exists(&to)) {
                 out.push(fail(
                     row,
                     RenameStatus::Conflict,
@@ -306,22 +362,42 @@ impl Engine {
         ids: &[i64],
         o: &RenameOptions,
     ) -> Result<Vec<RenameRow>> {
-        let plan = self.rename_plan(ids, o)?;
+        // (the plan looks at the disk: not on an async worker)
+        let (e, ids2, o2) = (self.clone(), ids.to_vec(), o.clone());
+        let plan = tokio::task::spawn_blocking(move || e.rename_plan(&ids2, &o2))
+            .await
+            .map_err(|e| CoreError(format!("Internal error: {e}")))??;
+        // (test hook: a stall between planning and doing)
+        let _ = self.fault_at("rename_planned");
         let mut rows = vec![];
         let mut any = false;
         for (mut row, act) in plan {
             match act {
                 None => {}
                 Some(Act::Name) => {
-                    self.db.rename_unstarted(row.id, &row.new_name)?;
-                    any = true;
+                    if self.db.rename_unstarted(row.id, &row.new_name)? {
+                        any = true;
+                    } else {
+                        // it started (or was removed) since the plan was made
+                        row.status = RenameStatus::Busy;
+                        row.error = Some("It has just started downloading".into());
+                    }
                 }
-                Some(Act::Disk { from, to }) => {
+                Some(Act::Disk {
+                    from,
+                    to,
+                    case_only,
+                }) => {
                     let to_s = to.to_string_lossy().into_owned();
                     self.db.rename_begin(row.id, &to_s)?;
                     let (f2, t2) = (from.clone(), to.clone());
                     let res = tokio::task::spawn_blocking(move || {
-                        mover::move_with(&f2, &t2, false, None)
+                        if case_only {
+                            // one file, another spelling: a plain rename
+                            std::fs::rename(&f2, &t2)
+                        } else {
+                            mover::move_with(&f2, &t2, false, None)
+                        }
                     })
                     .await
                     .map_err(|e| CoreError(format!("Internal error: {e}")))?;
@@ -381,10 +457,24 @@ impl Engine {
             match (from_there, to_there) {
                 (false, true) => finish(false),
                 (true, true) => {
-                    let same = from
-                        .as_ref()
-                        .is_some_and(|f| mover::same_content(f, &to).unwrap_or(false));
-                    if same {
+                    let f = from.as_ref().expect("from is there");
+                    if *f == to {
+                        // the target is the file itself: nothing happened
+                        let _ = self.db.rename_clear(it.id);
+                    } else if same_file(f, &to) {
+                        if lower(f) == lower(&to) {
+                            // the same file under another spelling (a
+                            // case-insensitive volume): make it the new one,
+                            // never remove anything
+                            let _ = std::fs::rename(f, &to);
+                            finish(false);
+                        } else {
+                            // a second name of the same file (the hard link
+                            // of a move whose old name was not removed yet):
+                            // the data stays under the new name
+                            finish(true);
+                        }
+                    } else if mover::same_content(f, &to).unwrap_or(false) {
                         finish(true);
                     } else {
                         let _ = self.db.rename_clear(it.id);

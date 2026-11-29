@@ -1315,7 +1315,11 @@ async fn crash_run(n: usize, parts: usize, force_copy: bool) -> bool {
     let crashed = Arc::new(Flag::new(false));
     let (c2, k2) = (counter.clone(), crashed.clone());
     // three chunks per volume: a copy can be cut in the middle
-    let fault = Fault::new(1000, move |_| {
+    let fault = Fault::new(1000, move |p| {
+        // (the delay hooks are not steps of the move)
+        if p == "ai_run_item_read" || p == "rename_planned" {
+            return false;
+        }
         if c2.fetch_add(1, Ord::SeqCst) == n {
             k2.store(true, Ord::SeqCst);
             true
@@ -2542,4 +2546,100 @@ async fn the_ai_step_ends_in_the_package_folder() {
         "{:?}",
         files_under(&r.env.dest())
     );
+}
+
+/// At start-up every pending part of a split set has its own task. A task of
+/// a later volume that stalls between reading its item and listing the rest
+/// must not write "waiting for the first part" onto a part that another task
+/// has already moved and finished.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stalled_task_never_marks_a_finished_part_as_waiting() {
+    for delay in [0u64, 5, 15, 40, 100] {
+        let ai = start_ai().await;
+        let fake = CoverFake::new();
+        let died = Arc::new(Flag::new(false));
+        let d2 = died.clone();
+        let fault = Fault::new(1000, move |p| p == "decided" && !d2.swap(true, Ord::SeqCst));
+        let mut env = journal_env(&ai, &fake, Some(fault), true).await;
+        add_set(&env, 3).await;
+        let t = Instant::now();
+        while !died.load(Ord::SeqCst) {
+            assert!(t.elapsed() < Duration::from_secs(20));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        // restart: the three parts are pending again, one task each; the
+        // later ones stall by `delay` right after reading their item
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c2 = calls.clone();
+        let slow = Fault::new(1000, move |p| {
+            if p == "ai_run_item_read" && c2.fetch_add(1, Ord::SeqCst) > 0 {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            false
+        });
+        let keys = Arc::new(MemoryKeyStore::new());
+        keys.set(AiProvider::Anthropic, Some(KEY)).unwrap();
+        let o = provider_opts(AiProvider::Anthropic, keys, &ai, fake.clone(), None);
+        env.reopen(&Opts {
+            tweak: None,
+            tuning: Some(Box::new(move |t| {
+                t.ai_force_copy = true;
+                t.ai_fault = Some(slow.clone());
+            })),
+            ..o
+        })
+        .await;
+        wait_all(&env, "all done", |i| i.ai_state == AiState::Done).await;
+        // and it stays so
+        tokio::time::sleep(Duration::from_millis(delay + 300)).await;
+        let items = env.items();
+        assert!(
+            items.iter().all(|i| i.ai_state == AiState::Done),
+            "delay {delay} ms: {items:#?}"
+        );
+        assert_eq!(
+            files_under(&env.dest()),
+            expected_names(3),
+            "delay {delay} ms"
+        );
+        env.core.shutdown().await;
+    }
+}
+
+/// The same, when the kept copy is renamed by the AI step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_duplicate_survives_the_ai_step_renaming_the_kept_copy() {
+    let r = rig().await;
+    let pages = start_pages().await;
+    for (id, name) in [
+        ("9980", "[ServiceA] Dawn Atlas 第02巻.zip"),
+        ("9981", "[ServiceB] Dawn Atlas 第02巻.zip"),
+    ] {
+        r.env.mock.state.add_file(id, name, payload(3000, 7));
+    }
+    let html = "<html><head><title>Scans</title></head><body>\
+        <a href=\"https://rapidgator.net/file/9980/a.zip.html\">a</a>\
+        <a href=\"https://rapidgator.net/file/9981/b.zip.html\">b</a></body></html>";
+    pages.set("w", PageSpec::html(html));
+    let w = r
+        .env
+        .core
+        .add_watch(&pages.url("w"), &r.env.dest_str(), 15, true)
+        .await
+        .unwrap();
+    assert_eq!((w.added_links, w.skipped_links), (1, 1), "{w:?}");
+    // the kept copy is read and renamed ("Sample Saga 第03巻.zip")
+    let it = r.wait_ai("9980", AiState::Done).await;
+    assert_eq!(it.name, "Sample Saga 第03巻.zip");
+    for _ in 0..2 {
+        let w = r.env.core.check_watch_now(w.id).await.unwrap();
+        assert_eq!((w.added_links, w.skipped_links), (1, 1), "{w:?}");
+        assert_eq!(r.env.items().len(), 1, "{:?}", files_under(&r.env.dest()));
+    }
+    assert_eq!(r.ai.count(), 1);
+    // removed with its file: released
+    r.env.core.remove_items(&[it.id], true).await.unwrap();
+    let w = r.env.core.check_watch_now(w.id).await.unwrap();
+    assert_eq!(w.skipped_links, 0, "{w:?}");
 }

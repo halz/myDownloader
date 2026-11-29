@@ -606,7 +606,9 @@ impl Engine {
 
     async fn ai_run(self: &Arc<Self>, id: i64, manual: Option<BookInfo>) -> Result<Run, String> {
         let settings = self.settings();
-        let Some(item) = self.db.get_item(id).map_err(|e| e.to_string())? else {
+        // The item and the list of what waits are one snapshot.
+        let all = self.db.all_items().map_err(|e| e.to_string())?;
+        let Some(item) = all.iter().find(|i| i.id == id).cloned() else {
             return Ok(Run::Skipped);
         };
         if item.state != ItemState::Completed
@@ -622,6 +624,8 @@ impl Engine {
         if manual.is_none() && release && item.ai_state != AiState::Pending {
             return Ok(Run::Skipped);
         }
+        // (test hook: a stall between reading the item and listing the rest)
+        let _ = self.fault_at("ai_run_item_read");
         let dests = self.package_dests();
         let path = |i: &ItemRow| {
             path_of(
@@ -629,10 +633,7 @@ impl Engine {
                 dests.get(&i.package_id).map(String::as_str).unwrap_or(""),
             )
         };
-        let staged: Vec<ItemRow> = self
-            .db
-            .all_items()
-            .map_err(|e| e.to_string())?
+        let staged: Vec<ItemRow> = all
             .into_iter()
             .filter(|i| {
                 matches!(
@@ -682,12 +683,15 @@ impl Engine {
                     // A later volume without its first one is waiting for it,
                     // never "not an archive".
                     if manual.is_none() && !release && is_later_volume(&file_name_of(&mine)) {
-                        let _ = self.db.set_ai(
-                            id,
-                            AiState::Pending,
-                            Some("Waiting for the first part of this split archive"),
-                        );
-                        self.changed();
+                        // (only a row that still waits: a part that another
+                        // task has finished meanwhile is left alone)
+                        if self
+                            .db
+                            .ai_set_waiting(id, "Waiting for the first part of this split archive")
+                            .unwrap_or(false)
+                        {
+                            self.changed();
+                        }
                         return Ok(Run::Skipped);
                     }
                     vec![item.clone()]

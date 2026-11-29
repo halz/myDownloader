@@ -259,19 +259,7 @@ fn compound_suffix() -> &'static regex::Regex {
 
 /// `("x", ".part1.rar")`, `("x", ".7z.001")`, or stem and last extension.
 pub(crate) fn split_name(name: &str) -> (String, String) {
-    if let Some(m) = compound_suffix().find(name) {
-        if m.start() > 0 {
-            return (name[..m.start()].to_string(), name[m.start()..].to_string());
-        }
-    }
-    let p = Path::new(name);
-    match (p.file_stem(), p.extension()) {
-        (Some(st), Some(ext)) => (
-            st.to_string_lossy().into_owned(),
-            format!(".{}", ext.to_string_lossy()),
-        ),
-        _ => (name.to_string(), String::new()),
-    }
+    crate::util::split_suffix(name)
 }
 
 /// Suffixes that belong to a multi-volume set (as opposed to `.tar.gz`).
@@ -1377,6 +1365,11 @@ impl Engine {
         }
         let _ = self.db.set_state(id, ItemState::Completed, None);
         Exit::Completed
+    }
+
+    /// Is the package being extracted right now?
+    pub(crate) fn is_extracting(&self, pid: i64) -> bool {
+        self.extracting.lock().unwrap().contains(&pid)
     }
 
     /// Drops the "already extracted" memory of one archive path (or, with no
