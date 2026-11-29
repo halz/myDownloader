@@ -1794,7 +1794,8 @@ async fn auto_extract_still_runs_with_ai_on_and_cbz_reaches_the_ai() {
         .await;
     let t = Instant::now();
     loop {
-        if env.dest().join("readme.txt").exists() && env.dest().join("data/manual.pdf").exists()
+        if env.dest().join("tools/readme.txt").exists()
+            && env.dest().join("tools/data/manual.pdf").exists()
         {
             break;
         }
