@@ -67,7 +67,7 @@
         "languages": ["English", "Japanese"]
       },
       "wix": {
-        "language": ["en-US", "ja-JP"]
+        "language": "ja-JP"
       }
     },
     "macOS": {

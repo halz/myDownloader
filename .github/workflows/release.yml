@@ -1,22 +1,108 @@
 name: Release
 
-# Pushing a `v*` tag builds the installers and attaches them to a draft
-# GitHub Release. Running this workflow by hand (Actions -> Release -> Run
-# workflow) only builds: no tag and no release are created, and the
-# installers are available as artifacts of the run.
+# Run by hand: Actions -> Release -> Run workflow.
+#
+# - `release_tag` empty: build only. No tag and no release are created; the
+#   installers are available as artifacts of the run.
+# - `release_tag` set (for example `v0.1.0`, which must equal `v` + the version
+#   in src-tauri/tauri.conf.json): the `create-release` job prepares one draft
+#   GitHub Release and the three build jobs attach the installers to it.
+#   The git tag does not exist yet; GitHub creates it, pointing at the built
+#   commit, when the draft is published. There is deliberately no tag-push
+#   trigger: the tag created by publishing would start a second build that
+#   replaces the published files.
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Draft release to create or refill, e.g. v0.1.0 (must match the app version). Leave empty to only build the installers as workflow artifacts.'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
+# Two runs for the same tag must not prepare the same draft at once.
+concurrency:
+  group: release-${{ inputs.release_tag || github.run_id }}
+  cancel-in-progress: false
+
 jobs:
+  create-release:
+    name: Prepare draft release
+    if: ${{ inputs.release_tag != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      release_id: ${{ steps.release.outputs.release_id }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Create or reuse the draft release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          TARGET_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::release_tag '$RELEASE_TAG' is not of the form vMAJOR.MINOR.PATCH (for example v0.1.0)."
+            exit 1
+          fi
+
+          version="$(jq -r '.version' src-tauri/tauri.conf.json)"
+          if [ "$RELEASE_TAG" != "v$version" ]; then
+            echo "::error::release_tag '$RELEASE_TAG' does not match the app version in src-tauri/tauri.conf.json (v$version). Bump the version first or fix release_tag."
+            exit 1
+          fi
+
+          # The get-release-by-tag endpoint does not return drafts, so list
+          # all releases (paginated) and filter by tag name.
+          existing="$(gh api --paginate "repos/$REPO/releases?per_page=100" \
+            --jq '.[] | [.id, .draft, .tag_name] | @tsv')"
+
+          release_id=""
+          while IFS=$'\t' read -r id draft tag; do
+            [ "$tag" = "$RELEASE_TAG" ] || continue
+            if [ "$draft" != "true" ]; then
+              echo "::error::Release $RELEASE_TAG is already published. Refusing to touch it; use a new version."
+              exit 1
+            fi
+            if [ -z "$release_id" ]; then
+              release_id="$id"
+            fi
+          done <<< "$existing"
+
+          if [ -n "$release_id" ]; then
+            echo "Reusing existing draft release $release_id for $RELEASE_TAG."
+          else
+            release_id="$(gh api "repos/$REPO/releases" \
+              -f tag_name="$RELEASE_TAG" \
+              -f target_commitish="$TARGET_SHA" \
+              -f name="myDownloader $RELEASE_TAG" \
+              -f body='Installers are not code-signed. The OS shows a warning on first launch; see the README for how to open them.' \
+              -F draft=true \
+              --jq '.id')"
+            echo "Created draft release $release_id for $RELEASE_TAG."
+          fi
+
+          echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
+
   installers:
     name: Installers (${{ matrix.os }})
+    needs: create-release
+    # create-release is skipped when release_tag is empty; without this a job
+    # that needs a skipped job would be skipped too. A failed create-release
+    # still stops the builds.
+    if: ${{ !cancelled() && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped') }}
     runs-on: ${{ matrix.os }}
+    # Needed to attach assets to the draft; unused when release_tag is empty
+    # (permissions cannot be set conditionally per run).
     permissions:
       contents: write
     strategy:
@@ -55,14 +141,12 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Build installers and create draft release
+      - name: Build installers
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
-          releaseName: ${{ github.ref_type == 'tag' && format('myDownloader {0}', github.ref_name) || '' }}
+          # Empty when release_tag is empty: the action then only builds.
+          releaseId: ${{ needs.create-release.outputs.release_id }}
           uploadWorkflowArtifacts: true
-          releaseDraft: true
-          prerelease: false
           args: ${{ matrix.args }}
