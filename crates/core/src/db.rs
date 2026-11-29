@@ -67,6 +67,10 @@ pub struct ItemRow {
     /// The AI's answer for the set: `BookInfo` as JSON, `none` for "not a
     /// book of images", `NULL` while nobody was asked.
     pub ai_info: Option<String>,
+    /// Size and MD5 of the staged file, taken when the job was planned
+    /// (`<size>:<md5>`), '' until then. A file found at the planned name is
+    /// taken for the moved book only when it matches.
+    pub ai_src: String,
 }
 
 #[derive(Debug, Clone)]
@@ -104,7 +108,7 @@ pub struct SegRow {
     pub pos: u64,
 }
 
-const ITEM_COLS: &str = "id, package_id, file_id, url, name, relative_dir, size, downloaded, state, error, hash, info_done, final_path, single_conn, verified, dest_dir, ai_state, ai_error, source_url, ai_job, ai_target, ai_info";
+const ITEM_COLS: &str = "id, package_id, file_id, url, name, relative_dir, size, downloaded, state, error, hash, info_done, final_path, single_conn, verified, dest_dir, ai_state, ai_error, source_url, ai_job, ai_target, ai_info, ai_src";
 
 fn item_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ItemRow> {
     Ok(ItemRow {
@@ -130,6 +134,7 @@ fn item_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ItemRow> {
         ai_job: r.get(19)?,
         ai_target: r.get(20)?,
         ai_info: r.get(21)?,
+        ai_src: r.get(22)?,
     })
 }
 
@@ -262,6 +267,7 @@ impl Db {
             ("ai_job", "INTEGER NOT NULL DEFAULT 0"),
             ("ai_target", "TEXT NOT NULL DEFAULT ''"),
             ("ai_info", "TEXT"),
+            ("ai_src", "TEXT NOT NULL DEFAULT ''"),
         ] {
             let has: bool = conn
                 .prepare("SELECT 1 FROM pragma_table_info('items') WHERE name=?1")?
@@ -682,13 +688,13 @@ impl Db {
     }
 
     /// Fixes the job: its id and the final path of every volume, in one go.
-    pub fn ai_set_plan(&self, job: i64, targets: &[(i64, String)]) -> Result<()> {
+    pub fn ai_set_plan(&self, job: i64, targets: &[(i64, String, String)]) -> Result<()> {
         self.with(|c| {
             let tx = c.transaction()?;
-            for (id, t) in targets {
+            for (id, t, sig) in targets {
                 tx.execute(
-                    "UPDATE items SET ai_job=?2, ai_target=?3 WHERE id=?1",
-                    params![id, job, t],
+                    "UPDATE items SET ai_job=?2, ai_target=?3, ai_src=?4 WHERE id=?1",
+                    params![id, job, t, sig],
                 )?;
             }
             tx.commit()
@@ -701,7 +707,7 @@ impl Db {
             let tx = c.transaction()?;
             for id in ids {
                 tx.execute(
-                    "UPDATE items SET ai_job=0, ai_target='' WHERE id=?1",
+                    "UPDATE items SET ai_job=0, ai_target='', ai_src='' WHERE id=?1",
                     params![id],
                 )?;
             }
@@ -720,7 +726,7 @@ impl Db {
     ) -> Result<()> {
         self.with(|c| {
             c.execute(
-                "UPDATE items SET name=?2, dest_dir=?3, final_path=?4, relative_dir='', ai_state=?5, ai_error=NULL, ai_target='' WHERE id=?1",
+                "UPDATE items SET name=?2, dest_dir=?3, final_path=?4, relative_dir='', ai_state=?5, ai_error=NULL, ai_target='', ai_src='' WHERE id=?1",
                 params![id, name, dest_dir, final_path, state.as_str()],
             )
             .map(|_| ())

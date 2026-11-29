@@ -228,7 +228,7 @@ pub struct Engine {
     /// through this, never through `tokio::spawn`.
     pub(crate) rt: tokio::runtime::Handle,
     /// Archives auto-extraction has taken on, so none is extracted twice.
-    auto_started: Mutex<HashSet<PathBuf>>,
+    auto_started: Mutex<HashSet<(i64, PathBuf)>>,
     /// Files whose auto-extraction waits for the one running now.
     extract_queue: Mutex<HashMap<i64, Vec<PathBuf>>>,
 }
@@ -1368,8 +1368,26 @@ impl Engine {
                 }
             }
         }
+        // A new completion is a new file: whatever was extracted from an
+        // earlier file of this name is not this one.
+        if let Ok(Some(row)) = self.db.get_item(id) {
+            self.forget_auto_started(row.package_id, row.final_path.as_deref());
+        }
         let _ = self.db.set_state(id, ItemState::Completed, None);
         Exit::Completed
+    }
+
+    /// Drops the "already extracted" memory of one archive path (or, with no
+    /// path, of the whole package).
+    fn forget_auto_started(&self, pid: i64, path: Option<&str>) {
+        let mut set = self.auto_started.lock().unwrap();
+        match path {
+            Some(p) => {
+                let p = PathBuf::from(p);
+                set.retain(|(q, f)| !(*q == pid && *f == p));
+            }
+            None => set.retain(|(q, _)| *q != pid),
+        }
     }
 
     /// Throws away a finished-but-wrong download so a retry starts clean.
@@ -1672,6 +1690,7 @@ impl Engine {
                 continue;
             };
             self.delete_item_files(&item, delete_files);
+            self.forget_auto_started(item.package_id, item.final_path.as_deref());
             self.db.delete_item(id)?;
             self.dirty.lock().unwrap().insert(id);
             pkgs.insert(item.package_id);
@@ -1695,6 +1714,7 @@ impl Engine {
         // All items of all packages at once, so none is started on the way.
         self.remove_items(&item_ids, delete_files).await?;
         for &pid in ids {
+            self.forget_auto_started(pid, None);
             self.db.delete_package(pid)?;
         }
         self.changed();
@@ -1804,7 +1824,7 @@ impl Engine {
             .map_err(|e| CoreError(format!("Internal error: {e}")))?;
         if auto {
             let mut started = self.auto_started.lock().unwrap();
-            sets.retain(|s| started.insert(s.volumes[0].clone()));
+            sets.retain(|s| started.insert((pid, s.volumes[0].clone())));
         }
         if sets.is_empty() {
             self.extracting.lock().unwrap().remove(&pid);

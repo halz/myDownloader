@@ -266,21 +266,59 @@ fn is_later_volume(name: &str) -> bool {
 enum Where {
     /// Only the staged file exists.
     Staged,
-    /// Only the target exists: the move happened, the record did not follow.
-    Moved,
     /// Both exist; whether they hold the same bytes.
     Both(bool),
-    Neither,
+    /// The staged file is gone: what is at the planned place?
+    Gone(Gone),
 }
 
-fn classify(src: &Path, dst: &Path) -> std::io::Result<Where> {
+/// The planned place of a volume whose staged file is gone.
+enum Gone {
+    /// The finished book is there (or its verified temporary copy was just
+    /// given its name).
+    Adopted,
+    /// Something else is there (or only an unverifiable copy is left). It is
+    /// never adopted, replaced or deleted; the text says what to do.
+    Foreign(String),
+    Nothing,
+}
+
+fn classify(src: &Path, dst: &Path, sig: &str) -> std::io::Result<Where> {
     let (s, d) = (src.is_file(), dst.exists());
     Ok(match (s, d) {
         (true, false) => Where::Staged,
-        (false, true) => Where::Moved,
         (true, true) => Where::Both(mover::same_content(src, dst)?),
-        (false, false) => Where::Neither,
+        (false, _) => Where::Gone(settle(dst, sig)?),
     })
+}
+
+/// The staged file of a planned move is gone. The move had finished (the
+/// book is at its planned name), or it died after the copy was verified (only
+/// the temporary copy is left), or somebody else has put a file there. Only
+/// a file that matches the size and MD5 taken when the move was planned is
+/// taken for the book.
+fn settle(dst: &Path, sig: &str) -> std::io::Result<Gone> {
+    let tmp = mover::tmp_path(dst);
+    if dst.exists() {
+        if dst.is_file() && !sig.is_empty() && mover::signature(dst)? == sig {
+            return Ok(Gone::Adopted);
+        }
+        return Ok(Gone::Foreign(format!(
+            "A file named {} is at the place planned for this book, but it is not the book that was waiting in the AI folder. It was left untouched. Move or rename it, then check the AI folder.",
+            file_name_of(dst)
+        )));
+    }
+    if tmp.is_file() {
+        if !sig.is_empty() && mover::signature(&tmp)? == sig {
+            mover::promote(&tmp, dst)?;
+            return Ok(Gone::Adopted);
+        }
+        return Ok(Gone::Foreign(format!(
+            "The copy {} was kept: the original is gone and the copy cannot be checked against it. Look at it before deleting it.",
+            file_name_of(&tmp)
+        )));
+    }
+    Ok(Gone::Nothing)
 }
 
 impl Engine {
@@ -321,14 +359,13 @@ impl Engine {
     }
 
     /// Makes the records agree with the file system after an interrupted
-    /// move: temporary copies are removed, and a volume that is at its target
-    /// but still recorded in the AI folder is recorded where it is.
+    /// move. A temporary copy is removed only while its original is still in
+    /// the AI folder; when the original is gone the copy is the only one left
+    /// and is given its name (if it checks out) or kept. A volume at its
+    /// planned name counts as moved only if it is the book that was staged.
     fn ai_reconcile(&self) {
-        for t in self.db.ai_tmp_all().unwrap_or_default() {
-            let _ = std::fs::remove_file(&t);
-            let _ = self.db.ai_tmp_remove(&t);
-        }
         let pkgs = self.package_dests();
+        let mut keep: HashSet<String> = HashSet::new();
         for i in self.db.all_items().unwrap_or_default() {
             if i.ai_target.is_empty()
                 || i.state != ItemState::Completed
@@ -340,27 +377,57 @@ impl Engine {
                 continue;
             }
             let dst = PathBuf::from(&i.ai_target);
-            let _ = std::fs::remove_file(mover::tmp_path(&dst));
+            let tmp = mover::tmp_path(&dst);
             let src = path_of(
                 &i,
                 pkgs.get(&i.package_id).map(String::as_str).unwrap_or(""),
             );
-            if dst.is_file() && !src.exists() {
-                let state = i
-                    .ai_info
-                    .as_deref()
-                    .and_then(Decision::from_db)
-                    .map(|d| d.final_state())
-                    .unwrap_or(AiState::None);
-                let _ = self.db.ai_finish_member(
-                    i.id,
-                    &file_name_of(&dst),
-                    &dst.parent()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                    &dst.to_string_lossy(),
-                    state,
-                );
+            if src.is_file() {
+                // The original is intact: a temporary copy is just litter.
+                let _ = std::fs::remove_file(&tmp);
+                continue;
+            }
+            keep.insert(tmp.to_string_lossy().into_owned());
+            match settle(&dst, &i.ai_src) {
+                Ok(Gone::Adopted) => {
+                    keep.remove(tmp.to_string_lossy().as_ref());
+                    let state = i
+                        .ai_info
+                        .as_deref()
+                        .and_then(Decision::from_db)
+                        .map(|d| d.final_state())
+                        .unwrap_or(AiState::None);
+                    let _ = self.db.ai_finish_member(
+                        i.id,
+                        &file_name_of(&dst),
+                        &dst.parent()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        &dst.to_string_lossy(),
+                        state,
+                    );
+                }
+                Ok(Gone::Foreign(msg)) => {
+                    let _ = self.db.set_ai(i.id, AiState::Failed, Some(&msg));
+                }
+                Ok(Gone::Nothing) => {
+                    keep.remove(tmp.to_string_lossy().as_ref());
+                }
+                Err(e) => {
+                    let msg = format!(
+                        "Cannot check {} after the restart: {e}",
+                        file_name_of(&dst)
+                    );
+                    let _ = self.db.set_ai(i.id, AiState::Failed, Some(&msg));
+                }
+            }
+        }
+        for t in self.db.ai_tmp_all().unwrap_or_default() {
+            if !keep.contains(&t) {
+                let _ = std::fs::remove_file(&t);
+            }
+            if !keep.contains(&t) {
+                let _ = self.db.ai_tmp_remove(&t);
             }
         }
         self.changed();
@@ -376,24 +443,50 @@ impl Engine {
     }
 
     pub(crate) fn ai_retry(self: &Arc<Self>, ids: &[i64]) -> Result<(), String> {
-        let mut any = false;
-        for &id in ids {
-            let Ok(Some(i)) = self.db.get_item(id) else {
-                continue;
-            };
-            if i.state == ItemState::Completed && i.ai_state == AiState::Failed {
-                self.db
-                    .set_ai(id, AiState::Pending, None)
-                    .map_err(|e| e.to_string())?;
-                any = true;
+        let failed: Vec<ItemRow> = ids
+            .iter()
+            .filter_map(|id| self.db.get_item(*id).ok().flatten())
+            .filter(|i| i.state == ItemState::Completed && i.ai_state == AiState::Failed)
+            .collect();
+        if failed.is_empty() {
+            return Ok(());
+        }
+        if !self.settings().ai.enabled {
+            return Err(
+                "AI renaming is switched off, so there is nothing to retry. Switch it on in Settings, or enter the details by hand."
+                    .into(),
+            );
+        }
+        let all = self.db.all_items().map_err(|e| e.to_string())?;
+        for i in &failed {
+            // A book none of whose parts moved yet is planned again (the
+            // folder rules or the name template may have changed, a name may
+            // be taken); the AI's answer is kept, so nothing is asked twice.
+            // Once a part has moved the plan stays: the rest must follow it.
+            if i.ai_job != 0 {
+                let job: Vec<&ItemRow> = all.iter().filter(|x| x.ai_job == i.ai_job).collect();
+                let started = job.iter().any(|x| x.ai_target.is_empty());
+                let busy = {
+                    let a = self.ai.active.lock().unwrap();
+                    job.iter().any(|x| a.contains(&x.id))
+                };
+                if !started && !busy {
+                    let planned: Vec<i64> = job
+                        .iter()
+                        .filter(|x| !x.ai_target.is_empty())
+                        .map(|x| x.id)
+                        .collect();
+                    self.db.ai_clear_plan(&planned).map_err(|e| e.to_string())?;
+                }
             }
+            self.db
+                .set_ai(i.id, AiState::Pending, None)
+                .map_err(|e| e.to_string())?;
         }
         self.changed();
-        if any {
-            for &id in ids {
-                if matches!(self.db.get_item(id), Ok(Some(i)) if i.ai_state == AiState::Pending) {
-                    self.ai_kick(id);
-                }
+        for i in &failed {
+            if matches!(self.db.get_item(i.id), Ok(Some(r)) if r.ai_state == AiState::Pending) {
+                self.ai_kick(i.id);
             }
         }
         Ok(())
@@ -585,11 +678,15 @@ impl Engine {
         }
         let _guard = ActiveGuard(&self.ai.active, ids.clone());
         let _permit = self.ai.sem.acquire().await.map_err(|e| e.to_string())?;
-        // The state may have changed while waiting for a free slot.
+        // The settings (the AI may have been switched off) and the state may
+        // have changed while waiting for a free slot.
+        let settings = self.settings();
+        let release = !settings.ai.enabled;
         if ids.iter().any(|i| {
             !matches!(
                 self.db.get_item(*i),
                 Ok(Some(r)) if matches!(r.ai_state, AiState::Pending | AiState::Processing | AiState::Failed)
+                    && !(release && manual.is_none() && r.ai_state == AiState::Failed)
             )
         }) {
             return Ok(Run::Skipped);
@@ -703,7 +800,8 @@ impl Engine {
             .filter_map(|i| self.db.get_item(*i).ok().flatten())
             .collect();
         let members = if members.iter().all(|m| m.ai_target.is_empty()) {
-            self.ai_plan(settings, &members, &decision)?;
+            let sigs = self.ai_signatures(&members).await?;
+            self.ai_plan(settings, &members, &decision, &sigs)?;
             ids.iter()
                 .filter_map(|i| self.db.get_item(*i).ok().flatten())
                 .collect()
@@ -714,10 +812,19 @@ impl Engine {
             return Err(Fail::Crash);
         }
         // 3. the moves
+        let job = members.iter().map(|m| m.ai_job).find(|j| *j != 0).unwrap_or(0);
+        let started = job != 0
+            && self
+                .db
+                .all_items()
+                .map_err(|e| e.to_string())?
+                .iter()
+                .any(|i| i.ai_job == job && i.ai_target.is_empty());
         let mut released: Vec<(i64, PathBuf)> = vec![];
         for m in members.iter().filter(|m| !m.ai_target.is_empty()) {
             let dst = PathBuf::from(&m.ai_target);
-            self.ai_move_one(m, &dst, decision.final_state()).await?;
+            self.ai_move_one(m, &dst, decision.final_state(), started)
+                .await?;
             if decision.final_state() == AiState::None {
                 released.push((m.package_id, dst));
             }
@@ -768,6 +875,11 @@ impl Engine {
         let (mime, data) = tokio::task::spawn_blocking(move || image::prepare_cover(&cover.bytes))
             .await
             .map_err(|e| format!("Internal error: {e}"))??;
+        // Switched off while the cover was being read: nothing is sent, the
+        // file goes on as an ordinary one.
+        if !self.settings().ai.enabled {
+            return Ok(None);
+        }
         let key = self.ai_key(&settings.ai)?;
         let info = providers::read_cover_info(
             &self.ai.http,
@@ -793,6 +905,43 @@ impl Engine {
         Ok(Some(info))
     }
 
+    /// Size and MD5 of every staged volume (a verified download already has
+    /// its MD5). Stored with the plan.
+    async fn ai_signatures(&self, members: &[ItemRow]) -> Result<Vec<String>, Fail> {
+        let dests = self.package_dests();
+        let jobs: Vec<(PathBuf, Option<String>)> = members
+            .iter()
+            .map(|i| {
+                let p = path_of(
+                    i,
+                    dests.get(&i.package_id).map(String::as_str).unwrap_or(""),
+                );
+                let known = (i.verified && !i.hash.is_empty()).then(|| i.hash.to_lowercase());
+                (p, known)
+            })
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            let mut out = vec![];
+            for (p, known) in jobs {
+                let meta = std::fs::metadata(&p).map_err(|_| {
+                    Fail::Msg(format!(
+                        "The file {} is missing from the AI folder",
+                        file_name_of(&p)
+                    ))
+                })?;
+                out.push(match known {
+                    Some(h) => format!("{}:{h}", meta.len()),
+                    None => mover::signature(&p).map_err(|e| {
+                        Fail::Msg(format!("Cannot read {}: {e}", file_name_of(&p)))
+                    })?,
+                });
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| Fail::Msg(format!("Internal error: {e}")))?
+    }
+
     /// Chooses the final name of every volume of the book (one collision
     /// counter for the whole set) and records it, all before anything moves.
     fn ai_plan(
@@ -800,6 +949,7 @@ impl Engine {
         settings: &Settings,
         members: &[ItemRow],
         decision: &Decision,
+        sigs: &[String],
     ) -> Result<(), Fail> {
         let dests = self.package_dests();
         let cur: Vec<PathBuf> = members
@@ -884,10 +1034,17 @@ impl Engine {
                 })
             })
             .ok_or("No free file name was found in the destination folder")?;
-        let targets: Vec<(i64, String)> = members
+        let targets: Vec<(i64, String, String)> = members
             .iter()
             .zip(&split)
-            .map(|(m, (_, suf))| (m.id, cand(n, suf).to_string_lossy().into_owned()))
+            .zip(sigs)
+            .map(|((m, (_, suf)), sig)| {
+                (
+                    m.id,
+                    cand(n, suf).to_string_lossy().into_owned(),
+                    sig.clone(),
+                )
+            })
             .collect();
         self.db
             .ai_set_plan(members[0].id, &targets)
@@ -897,7 +1054,13 @@ impl Engine {
 
     /// Moves one volume to its planned place and records it there. Safe to
     /// run again after any interruption: it looks at what is on disk first.
-    async fn ai_move_one(&self, m: &ItemRow, dst: &Path, final_state: AiState) -> Result<(), Fail> {
+    async fn ai_move_one(
+        &self,
+        m: &ItemRow,
+        dst: &Path,
+        final_state: AiState,
+        started: bool,
+    ) -> Result<(), Fail> {
         if self.fault_at("move_start") {
             return Err(Fail::Crash);
         }
@@ -906,25 +1069,38 @@ impl Engine {
             m,
             dests.get(&m.package_id).map(String::as_str).unwrap_or(""),
         );
-        let (s2, d2) = (src.clone(), dst.to_path_buf());
-        let state = tokio::task::spawn_blocking(move || classify(&s2, &d2))
+        let (s2, d2, sig) = (src.clone(), dst.to_path_buf(), m.ai_src.clone());
+        let state = tokio::task::spawn_blocking(move || classify(&s2, &d2, &sig))
             .await
             .map_err(|e| format!("Internal error: {e}"))?
             .map_err(|e| format!("Cannot look at {}: {e}", file_name_of(dst)))?;
+        let in_the_way = |dst: &Path| {
+            if started {
+                format!(
+                    "The file {} is in the way of the rest of this archive (the other parts were already moved under their new names). Move it elsewhere, then press Retry.",
+                    file_name_of(dst)
+                )
+            } else {
+                format!(
+                    "A file named {} already exists; nothing was replaced",
+                    file_name_of(dst)
+                )
+            }
+        };
         match state {
-            Where::Moved => {}
-            Where::Neither => {
+            Where::Gone(Gone::Adopted) => {
+                let _ = self
+                    .db
+                    .ai_tmp_remove(&mover::tmp_path(dst).to_string_lossy());
+            }
+            Where::Gone(Gone::Foreign(msg)) => return Err(Fail::Msg(msg)),
+            Where::Gone(Gone::Nothing) => {
                 return Err(Fail::Msg(format!(
                     "The file {} is missing from the AI folder",
                     file_name_of(&src)
                 )))
             }
-            Where::Both(false) => {
-                return Err(Fail::Msg(format!(
-                    "A file named {} already exists; nothing was replaced",
-                    file_name_of(dst)
-                )))
-            }
+            Where::Both(false) => return Err(Fail::Msg(in_the_way(dst))),
             Where::Both(true) => {
                 std::fs::remove_file(&src).map_err(|e| {
                     format!(
@@ -951,10 +1127,7 @@ impl Engine {
                     let _ = self.db.ai_tmp_remove(&tmp);
                     return Err(Fail::Msg(
                         if e.kind() == std::io::ErrorKind::AlreadyExists {
-                            format!(
-                                "A file named {} already exists; nothing was replaced",
-                                file_name_of(dst)
-                            )
+                            in_the_way(dst)
                         } else {
                             format!(
                                 "Cannot move the file to {}: {e}",

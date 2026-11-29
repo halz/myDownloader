@@ -74,6 +74,44 @@ fn md5_of(p: &Path) -> io::Result<(u64, [u8; 16])> {
     Ok((n, h.finalize().into()))
 }
 
+/// `<size>:<md5>` of a file: what identifies the staged book across a crash.
+pub fn signature(p: &Path) -> io::Result<String> {
+    let (n, h) = md5_of(p)?;
+    Ok(format!("{n}:{}", hex(&h)))
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Makes a new directory entry durable (best effort: not every platform
+/// can sync a directory).
+pub fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    {
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+}
+
+/// Gives a verified temporary copy its real name (never replacing), makes
+/// the name durable and drops the temporary name.
+pub fn promote(tmp: &Path, dst: &Path) -> io::Result<()> {
+    publish(tmp, dst)?;
+    if let Some(dir) = dst.parent() {
+        sync_dir(dir);
+    }
+    if tmp.exists() {
+        std::fs::remove_file(tmp)?;
+    }
+    Ok(())
+}
+
 /// Do both files hold the same bytes?
 pub fn same_content(a: &Path, b: &Path) -> io::Result<bool> {
     if std::fs::metadata(a)?.len() != std::fs::metadata(b)?.len() {
@@ -141,6 +179,9 @@ pub fn move_with(
         match std::fs::hard_link(src, dst) {
             Ok(()) => {
                 hit(fault, "linked")?;
+                if let Some(dir) = dst.parent() {
+                    sync_dir(dir);
+                }
                 if let Err(e) = std::fs::remove_file(src) {
                     let _ = std::fs::remove_file(dst);
                     return Err(e);
@@ -178,6 +219,10 @@ pub fn move_with(
         }
         hit(fault, "verified")?;
         publish(&tmp, dst)?;
+        // The new name must be durable before the original can go.
+        if let Some(dir) = dst.parent() {
+            sync_dir(dir);
+        }
         hit(fault, "linked")?;
         // (after a rename fallback the temporary name is already gone)
         if tmp.exists() {
