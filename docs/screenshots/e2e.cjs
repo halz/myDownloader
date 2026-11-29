@@ -531,6 +531,130 @@ const ok = (c, m) => { if (!c) throw new Error('FAIL: ' + m); console.log('ok  '
   ok((await lastCheck()).readPages === true, 'the check button on typed text uses readPages: true');
   await page3.keyboard.press('Escape');
 
+  // ======================================================================
+  // 0.2.1: package folder, batch rename, watch default, duplicate volumes
+  // ======================================================================
+  const page6 = await (await browser.newContext({ viewport: { width: 1200, height: 1000 } })).newPage();
+  page6.on('pageerror', (e) => errs.push(e.message));
+  page6.on('console', (m) => m.type() === 'error' && errs.push(m.text()));
+  await page6.goto(`${BASE}?loggedin=1&speed=1&watchtimer=0`);
+  await page6.waitForSelector('[role=row]');
+  const log6 = (cmd) => page6.evaluate((c) => window.__mock.callLog.filter((x) => x.cmd === c).pop()?.args, cmd);
+
+  // ---- package-name folder
+  await page6.getByRole('button', { name: 'リンクを追加' }).first().click();
+  await page6.fill('#add-text', ['https://rapidgator.net/file/pf001/Trip.Video.part1.rar.html', 'https://rapidgator.net/file/pf002/Trip.Video.part2.rar.html'].join('\n'));
+  await page6.keyboard.press('Control+Enter');
+  await page6.locator('[role=table] label').first().waitFor();
+  const subBox = page6.getByLabel('パッケージ名のフォルダに保存');
+  const dest6 = page6.getByTestId('pkg-destination');
+  ok(await subBox.isChecked(), 'the package-name folder box starts from the setting (on)');
+  ok((await dest6.textContent()).includes('/home/user/Downloads/Trip.Video'), 'the destination line shows 保存先/パッケージ名: ' + (await dest6.locator('div').first().textContent()).trim());
+  await page6.getByLabel('パッケージ名', { exact: true }).fill('夜明けの測量士');
+  ok((await dest6.textContent()).includes('/home/user/Downloads/夜明けの測量士'), 'the line follows the package name');
+  await subBox.uncheck();
+  ok(!(await dest6.textContent()).includes('Downloads/夜明けの測量士') && (await dest6.textContent()).includes('Downloads'), 'and the checkbox (unchecked: the plain destination)');
+  ok((await dest6.textContent()).includes('フォルダのルールに合うファイルは'), 'it says folder rules take precedence');
+  await subBox.check();
+  await page6.getByRole('button', { name: 'ダウンロードに追加' }).click();
+  await page6.getByRole('dialog').waitFor({ state: 'detached' });
+  ok((await log6('add_package')).packageSubfolder === true, 'add_package is called with packageSubfolder: true');
+  ok(await page6.evaluate(() => window.__mock.packages().some((p) => p.name === '夜明けの測量士' && p.destDir === '/home/user/Downloads/夜明けの測量士')), 'the mock saved the package into the package-name folder');
+  // My Files dialog has it too
+  await page6.getByRole('button', { name: 'マイファイル' }).click();
+  await page6.getByText(/^Backups$/).waitFor();
+  await page6.getByText(/^Videos$/).click();
+  await page6.waitForTimeout(900);
+  await page6.locator('input[type=checkbox]').nth(2).check();
+  await page6.getByRole('button', { name: '選択をダウンロード' }).click();
+  const rbox = page6.getByRole('dialog').getByLabel('パッケージ名のフォルダに保存');
+  await rbox.waitFor();
+  await rbox.uncheck();
+  await page6.getByRole('dialog').getByRole('button', { name: 'ダウンロードに追加' }).click();
+  await page6.getByRole('dialog').waitFor({ state: 'detached' });
+  ok((await log6('add_remote')).packageSubfolder === false, 'add_remote is called with the chosen packageSubfolder (false)');
+  // settings: both new settings are there; turning the folder off changes the initial value
+  await page6.getByRole('button', { name: '設定', exact: true }).click();
+  await page6.getByLabel('同じ巻の重複はダウンロードしない').waitFor();
+  ok(await page6.getByLabel('同じ巻の重複はダウンロードしない').isChecked(), 'the duplicate-volume setting is on and listed');
+  ok((await page6.getByText('フォルダのルールに合うファイルはルールの保存先が優先され、ルールでは {package} も使えます').count()) === 1, 'the package-folder setting explains rule precedence and {package}');
+  ok((await page6.getByText('{publisher} {package}', { exact: false }).count()) >= 1, '{package} is in the rule placeholder legend');
+  await page6.getByLabel('パッケージ名のフォルダに保存').uncheck();
+  await page6.getByRole('button', { name: '保存', exact: true }).click();
+  await page6.getByText('設定を保存しました').waitFor();
+  await page6.getByRole('button', { name: 'ダウンロード', exact: true }).click();
+  await page6.getByRole('button', { name: 'リンクを追加' }).first().click();
+  await page6.fill('#add-text', 'https://rapidgator.net/file/pf003/Other.Book.zip.html');
+  await page6.keyboard.press('Control+Enter');
+  await page6.locator('[role=table] label').first().waitFor();
+  ok(!(await page6.getByLabel('パッケージ名のフォルダに保存').isChecked()), 'the add dialog now starts with the box off');
+  await page6.keyboard.press('Escape');
+
+  // ---- duplicate volumes
+  await page6.getByRole('button', { name: 'リンクを追加' }).first().click();
+  await page6.fill('#add-text', 'https://scans.example.test/list/twoservices');
+  await page6.keyboard.press('Control+Enter');
+  await page6.locator('[role=table] label').first().waitFor();
+  const drows = page6.locator('[role=table] label');
+  ok((await drows.count()) === 3, 'three links from the two-service page');
+  ok((await drows.nth(1).getByTestId('dup-badge').textContent()).includes('重複'), 'the duplicate row carries a 重複 mark (text)');
+  ok((await drows.nth(1).getByTestId('dup-badge').getAttribute('title')).includes('[スキャンA] 夜明けの測量士 第01巻.zip'), 'it names the row it duplicates: ' + (await drows.nth(1).getByTestId('dup-badge').getAttribute('title')));
+  ok(!(await drows.nth(1).locator('input').isChecked()) && (await drows.nth(0).locator('input').isChecked()) && (await drows.nth(2).locator('input').isChecked()), 'the duplicate starts unchecked, the others checked');
+  ok((await page6.getByTestId('dup-count').textContent()).includes('重複 1'), 'the summary line counts duplicates');
+  await drows.nth(0).locator('input').uncheck();
+  await drows.nth(1).locator('input').check();
+  ok((await drows.nth(2).locator('input').isChecked()), 'swapping kept and duplicate changes nothing else');
+  await page6.keyboard.press('Escape');
+
+  // ---- batch rename (backend preview and result)
+  await page6.getByRole('button', { name: 'ダウンロード', exact: true }).click();
+  const pkg7 = page6.locator('[role=row][aria-expanded]', { hasText: '星降る図書館の司書 (スキャン)' });
+  await pkg7.first().click({ button: 'right' });
+  await page6.getByRole('menuitem', { name: '名前を置換…' }).click();
+  const rdlg = page6.getByRole('dialog');
+  ok((await rdlg.textContent()).includes('拡張子と、分割アーカイブの末尾') && (await rdlg.textContent()).includes('上書きしません'), 'the dialog says extensions and split suffixes are kept and nothing is overwritten');
+  ok(await rdlg.getByRole('button', { name: /名前を変更/ }).isDisabled(), 'apply is disabled with nothing to find');
+  const callsBefore = await page6.evaluate(() => window.__mock.calls.preview_rename ?? 0);
+  await rdlg.getByLabel('正規表現').check();
+  await rdlg.locator('#rn-find').fill('\\d\\d$');
+  await rdlg.locator('#rn-replace').fill('00');
+  const prev = rdlg.getByTestId('rename-preview');
+  await prev.waitFor();
+  const st = async () => rdlg.locator('[role=row][data-status]').evaluateAll((els) => els.map((e) => e.getAttribute('data-status')));
+  await page6.waitForFunction(() => document.querySelectorAll('[role=row][data-status]').length === 5);
+  ok(JSON.stringify(await st()) === JSON.stringify(['unchanged', 'ok', 'busy', 'conflict', 'unchanged']) || (await st()).sort().join() === ['busy', 'conflict', 'ok', 'unchanged', 'unchanged'].join(), 'preview statuses from the backend: ' + (await st()).join(','));
+  const txt = await prev.textContent();
+  ok(txt.includes('衝突') && txt.includes('処理中のため変更不可') && txt.includes('変更なし') && txt.includes('上書きしません'), 'each status is written out with its error text');
+  ok(txt.includes('scan_0000.zip'), 'the extension is kept in the new name');
+  ok(((await page6.evaluate(() => window.__mock.calls.preview_rename ?? 0)) - callsBefore) <= 6, 'the preview is debounced (few calls while typing)');
+  ok((await rdlg.getByRole('button', { name: '1 件の名前を変更' }).count()) === 1, 'the apply button says how many will be renamed (1)');
+  await page6.keyboard.press('Enter');
+  await rdlg.getByText('変更しました', { exact: true }).waitFor();
+  ok((await page6.getByRole('dialog').count()) === 1, 'the dialog stays open because rows were not renamed');
+  const names6 = await page6.evaluate(() => window.__mock.packages().flatMap((p) => p.items).map((i) => i.name));
+  ok(names6.includes('scan_0000.zip') && names6.includes('scan_0019.zip') && names6.includes('scan_0018.zip'), 'the ok row was renamed on the backend; the conflicting and busy rows were left untouched');
+  ok(await rdlg.getByRole('button', { name: /名前を変更/ }).isDisabled(), 'apply is disabled after applying');
+  ok((await rdlg.getByTestId('rename-summary').textContent()).includes('1 件を変更しました'), 'the result summary is shown');
+  // an invalid pattern
+  await rdlg.locator('#rn-find').fill('(?=x)');
+  await page6.waitForFunction(() => [...document.querySelectorAll('[role=row][data-status]')].every((r) => r.getAttribute('data-status') === 'invalid'));
+  ok((await rdlg.textContent()).includes('使えない名前') && (await rdlg.getByRole('button', { name: /名前を変更/ }).isDisabled()), 'an invalid pattern marks every row 使えない名前 and disables apply');
+  await page6.keyboard.press('Escape');
+  ok((await page6.getByRole('dialog').count()) === 0, 'Escape closes the rename dialog');
+
+  // ---- watches start downloading when added
+  await page6.getByRole('button', { name: '監視', exact: true }).click();
+  await page6.getByRole('button', { name: '監視を追加' }).first().click();
+  const wd6 = page6.getByRole('dialog');
+  ok(await wd6.getByLabel('既にあるリンクもダウンロード').isChecked(), '既にあるリンクもダウンロード defaults to on');
+  ok((await wd6.textContent()).includes('オフにすると、いまのリンクは記録だけして'), 'the hint says what switching it off does');
+  await wd6.locator('#w-url').fill('https://scans.example.test/list/twoservices');
+  await wd6.getByRole('button', { name: '追加', exact: true }).click();
+  await page6.getByText('監視を追加しました。2 件をダウンロードに追加しました').first().waitFor();
+  ok((await page6.getByText('(既存または重複のため 1 件は見送り)').count()) >= 1, 'the toast says how many were queued and how many held back');
+  ok((await page6.getByTestId('watch-card').last().getByTestId('watch-counts').textContent()).includes('見送り 1'), 'the card shows the held-back link');
+  await page6.close();
+
   // ---- the AI step switched off with files waiting
   const page5 = await (await browser.newContext({ viewport: { width: 1200, height: 900 } })).newPage();
   page5.on('pageerror', (e) => errs.push(e.message));

@@ -33,6 +33,8 @@ import type {
   NewLink,
   RemoteFile,
   RemoteFolder,
+  RenameOptions,
+  RenameRow,
   Settings,
 } from '../lib/types';
 
@@ -726,13 +728,22 @@ function runWatchCheck(w: WatchPage): number {
   const held = watchHeld.get(w.id) ?? new Set<string>();
   const candidates = [...def.links.filter((l) => held.has(l.id)), ...fresh];
   if (candidates.length && w.enabled) {
+    // held back: already exists, or (with skipDuplicateVolumes) the same volume as an earlier link of this run
+    const takenGroups = new Set<string>();
     const exists = (l: { name: string }) => {
       const k = parseKey(l.name);
-      return settings.skipExisting && !!k && existsIn(w.destDir, k);
+      if (settings.skipExisting && !!k && existsIn(w.destDir, k)) return true;
+      const g = settings.skipDuplicateVolumes ? dupGroup(k) : null;
+      if (g) {
+        if (takenGroups.has(g)) return true;
+        takenGroups.add(g);
+      }
+      return false;
     };
-    const take = candidates.filter((l) => !exists(l));
-    watchHeld.set(w.id, new Set(candidates.filter(exists).map((l) => l.id)));
-    w.skippedLinks = watchHeld.get(w.id)!.size;
+    const heldNow = new Set<string>();
+    const take = candidates.filter((l) => (exists(l) ? (heldNow.add(l.id), false) : true));
+    watchHeld.set(w.id, heldNow);
+    w.skippedLinks = heldNow.size;
     if (take.length) {
       addPackage(
         def.cleanTitle || def.title,
@@ -747,11 +758,12 @@ function runWatchCheck(w: WatchPage): number {
           sourceUrl: w.url,
         })),
         true,
+        settings.packageSubfolder,
       );
       queued = take.length;
       w.addedLinks += queued;
       w.lastAddedAt = now();
-      emit('watches:added', { watchId: w.id, title: def.cleanTitle || def.title, count: queued });
+      emit('watches:added', { watchId: w.id, title: def.cleanTitle || def.title, count: queued, skipped: w.skippedLinks });
     }
   }
   emit('watches:changed', null);
@@ -790,6 +802,71 @@ function watchTick() {
 
 function checkInterval(m: number) {
   if (!Number.isInteger(m) || m < 15) throw L('確認間隔は 15 分以上にしてください', 'The check interval must be at least 15 minutes');
+}
+
+// ----------------------------------------------------------- batch rename
+
+/** Splits a name into the part that is searched and the suffix that is kept (`.zip`, `.part2.rar`, `.7z.001`). */
+function splitSuffix(name: string): [string, string] {
+  const m = /(\.part\d+)?\.(zip|cbz|rar|cbr|7z|cb7|pdf|epub|[a-z0-9]{1,4})(\.\d{3})?$/i.exec(name) ?? /\.\d{3}$/.exec(name);
+  return m ? [name.slice(0, m.index), name.slice(m.index)] : [name, ''];
+}
+
+/** What `preview_rename` / `rename_items` answer; the pattern is interpreted here like the backend (Rust regex) would. */
+function renameRows(ids: number[], o: RenameOptions, apply: boolean): RenameRow[] {
+  const all = packages.flatMap((p) => p.items.map((it) => ({ p, it })));
+  const rows: RenameRow[] = [];
+  let re: RegExp | null = null;
+  let patternError: string | null = null;
+  if (o.find !== '') {
+    const why = o.regex ? rustRegexError(o.find) : null;
+    if (why) patternError = `invalid regular expression: ${why}`;
+    else {
+      try {
+        const src = o.regex ? o.find.replace(/\(\?[a-zA-Z-]+\)/g, '') : o.find.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        re = new RegExp(src, o.caseSensitive ? 'g' : 'gi');
+      } catch {
+        patternError = 'invalid regular expression';
+      }
+    }
+  }
+  const taken = new Map<number, Set<string>>(); // package id -> names in use (lower case)
+  for (const { p, it } of all) {
+    if (!taken.has(p.id)) taken.set(p.id, new Set());
+    if (!ids.includes(it.id)) taken.get(p.id)!.add(it.name.toLowerCase());
+  }
+  const fileOnDisk = (name: string) => /^_?existing_/i.test(name); // a pretend file already on disk
+  for (const id of ids) {
+    const f = all.find((x) => x.it.id === id);
+    if (!f) {
+      rows.push({ id, oldName: '', newName: '', status: 'failed', error: 'This item no longer exists' });
+      continue;
+    }
+    const { p, it } = f;
+    const [base, suffix] = splitSuffix(it.name);
+    const row = (status: RenameRow['status'], newName: string, error: string | null = null): RenameRow => ({ id, oldName: it.name, newName, status, error });
+    if (patternError) {
+      rows.push(row('invalid', it.name, patternError));
+      continue;
+    }
+    if (!re) {
+      rows.push(row('unchanged', it.name));
+      continue;
+    }
+    const newBase = o.regex ? base.replace(re, o.replace) : base.replace(re, () => o.replace);
+    const newName = newBase + suffix;
+    const busy = it.state === 'downloading' || it.state === 'verifying' || it.state === 'resolving' || it.aiState === 'processing';
+    if (newName === it.name) rows.push(row('unchanged', it.name));
+    else if (busy) rows.push(row('busy', newName, L('ダウンロード中・検証中・AI 処理中のファイルは、名前を変えられません', 'Files that are downloading, being verified or in the AI step cannot be renamed')));
+    else if (newBase.trim() === '' || /[\\/:*?"<>|]/.test(newBase)) rows.push(row('invalid', newName, L('ファイル名として使えない名前になります', 'The new name cannot be used as a file name')));
+    else if (taken.get(p.id)!.has(newName.toLowerCase()) || fileOnDisk(newName)) rows.push(row('conflict', newName, L('同じ名前のファイルがすでにあります (上書きしません)', 'A file with that name already exists (nothing is overwritten)')));
+    else {
+      taken.get(p.id)!.add(newName.toLowerCase());
+      if (apply) it.name = newName;
+      rows.push(row('ok', newName));
+    }
+  }
+  return rows;
 }
 
 // ------------------------------------------------------------------- AI
@@ -967,8 +1044,10 @@ function pushRecent(dir: string) {
   settings = { ...settings, recentDestDirs: [dir, ...settings.recentDestDirs.filter((d) => d !== dir)].slice(0, 10) };
 }
 
-function addPackage(name: string, destDir: string, password: string | null, links: NewLink[], autoStart: boolean) {
-  const p = mkPkg(name, destDir, 0, { hasPassword: !!password });
+function addPackage(name: string, destDir: string, password: string | null, links: NewLink[], autoStart: boolean, subfolder: boolean) {
+  // with the package-name folder on, the files go to <destDir>/<name>
+  const where = subfolder && name.trim() ? `${destDir.replace(/[\\/]+$/, '')}/${name.trim()}` : destDir;
+  const p = mkPkg(name, where, 0, { hasPassword: !!password });
   p.items = links.map((l) => {
     const nm = l.name ?? `${l.fileId}.bin`;
     return mkItem(p.id, nm, l.size ?? 0, autoStart ? 'queued' : 'paused', {
@@ -1144,9 +1223,9 @@ const impl: Impl = {
         }
     throw L('ファイルが見つかりません', 'Item not found');
   },
-  add_package: ({ name, destDir, password, links, autoStart }) => {
+  add_package: ({ name, destDir, password, links, autoStart, packageSubfolder }) => {
     requireLogin();
-    return addPackage(name, destDir, password, links, autoStart);
+    return addPackage(name, destDir, password, links, autoStart, packageSubfolder);
   },
 
   list_packages: () => clone(packages),
@@ -1215,7 +1294,7 @@ const impl: Impl = {
     if (params.get('fail') === 'browse') throw L('Rapidgator APIに接続できません (タイムアウト)', 'Cannot reach the Rapidgator API (timeout)');
     return browse(a);
   },
-  add_remote: ({ name, destDir, password, files, folderIds, autoStart }) => {
+  add_remote: ({ name, destDir, password, files, folderIds, autoStart, packageSubfolder }) => {
     requireLogin();
     const links: NewLink[] = files.map((f) => ({ url: f.url, fileId: f.fileId, name: f.name, size: f.size, relativeDir: '', sourceUrl: null }));
     for (const fid of folderIds) {
@@ -1224,7 +1303,14 @@ const impl: Impl = {
       for (const f of filesOf({ ...def, files: Math.min(def.files, 4) }))
         links.push({ url: f.url, fileId: f.fileId, name: f.name, size: f.size, relativeDir: def.name, sourceUrl: null });
     }
-    return addPackage(name, destDir, password, links, autoStart);
+    return addPackage(name, destDir, password, links, autoStart, packageSubfolder);
+  },
+
+  preview_rename: ({ ids, options }) => renameRows(ids, options, false),
+  rename_items: ({ ids, options }) => {
+    const rows = renameRows(ids, options, true);
+    emit('downloads:changed', null);
+    return rows;
   },
 
   get_settings: () => clone(settings),

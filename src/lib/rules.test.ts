@@ -43,6 +43,10 @@ describe('validateRule', () => {
     }
     expect(validateRule(rule({ conditions: [{ field: 'fileName', op: 'regex', value: ' ' }] })).conditions).toEqual(['valueEmpty']);
   });
+  it('accepts the {package} placeholder in a destination', () => {
+    expect(validateRule(rule({ destDir: '/b/{package}/{title}' })).destDir).toBeUndefined();
+    expect(validateRule(rule({ destDir: '/b/{packge}' })).detail).toBe('{packge}');
+  });
   it('accepts a ~ destination', () => {
     expect(validateRule(rule({ destDir: '~/books/{title}' })).destDir).toBeUndefined();
   });
