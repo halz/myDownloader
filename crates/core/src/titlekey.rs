@@ -480,6 +480,8 @@ struct Parsed {
     part: String,
     /// Folded author / circle / category bracket in front (may be empty).
     prefix: String,
+    /// The `(n)` at the end of a name that has a real volume (may be empty).
+    counter: String,
 }
 
 /// Normalises and bounds the input: NFKC, at most [`MAX_NAME_CHARS`] chars.
@@ -567,6 +569,9 @@ fn parse(name: &str) -> Parsed {
     let base = strip_trailing_tags(&base);
     let (mut volume, rest) = take_volume(&base);
     let mut back: Vec<&VolGroup> = vec![];
+    // A bare `(n)` at the end beside a real volume: a collision counter, or
+    // one half of two uploads of the volume. Kept as a qualifier of the key.
+    let mut counter = String::new();
     if volume.is_empty() {
         // `Title (3)`, `Title [v03]`: only when no other volume was found.
         let pick = vol_groups
@@ -585,6 +590,9 @@ fn parse(name: &str) -> Parsed {
         // counter and goes; any other bracketed number or marker (`(第2部)`,
         // `[2期]`, `(v2)`) says something about which book it is and stays.
         back.extend(vol_groups.iter().filter(|g| !g.counter));
+        if let Some(g) = vol_groups.iter().rev().find(|g| g.counter) {
+            counter = norm_num(&g.text);
+        }
     }
     let mut title_src = rest;
     for g in back {
@@ -597,6 +605,7 @@ fn parse(name: &str) -> Parsed {
         volume,
         part,
         prefix: fold(&prefix.join(" ")),
+        counter,
     }
 }
 
@@ -732,7 +741,7 @@ pub fn title_key(name: &str) -> Option<TitleKey> {
         title: p.title,
         volume: p.volume,
         part: p.part,
-        variant: p.prefix,
+        variant: make_variant(&p.prefix, &p.counter),
     })
 }
 
@@ -787,26 +796,62 @@ pub fn is_weak(k: &TitleKey) -> bool {
     short || generic * 2 > toks.len()
 }
 
-/// Do both keys denote the same book (volume, split part) of the same work?
-/// Never true for keys that are not [`is_meaningful`]. A name with an
-/// author / category bracket in front equals the same name without one, but
-/// not the same name with a different one.
-pub fn keys_equal(a: &TitleKey, b: &TitleKey) -> bool {
-    is_meaningful(a)
-        && is_meaningful(b)
-        && (a.variant.is_empty() || b.variant.is_empty() || a.variant == b.variant)
-        && fold(&a.title) == fold(&b.title)
-        && canon_volume(&a.volume) == canon_volume(&b.volume)
-        && canon_part(&a.part) == canon_part(&b.part)
+/// `prefix` and `counter` as stored in `TitleKey.variant` (`|` cannot occur
+/// in a folded prefix; a value without it is a prefix alone).
+fn make_variant(prefix: &str, counter: &str) -> String {
+    if counter.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix}|{counter}")
+    }
 }
 
-/// Hashable form of a key for set lookups: folded title (with the bracket
-/// in front), volume, part (with the file size for weak titles).
+fn split_variant(v: &str) -> (&str, &str) {
+    v.split_once('|').unwrap_or((v, ""))
+}
+
+/// One short word (`短編集`, `画集`): it says little about which book it is.
+fn is_short_word(k: &TitleKey) -> bool {
+    tokens_of(&k.title).len() == 1 && fold(&k.title).chars().count() <= 4
+}
+
+/// Do both keys denote the same book (volume, split part) of the same work,
+/// judged by the names alone? Never true for keys that are not
+/// [`is_meaningful`], nor where only the file size could tell (see
+/// [`contains_key`]): a weak title, a bracket in front on one side only of a
+/// short title, a `(n)` at the end on one side only. A bracket in front on
+/// one side only is otherwise noise; two different ones are two books; so
+/// are two different counters.
+pub fn keys_equal(a: &TitleKey, b: &TitleKey) -> bool {
+    if !(is_meaningful(a)
+        && is_meaningful(b)
+        && fold(&a.title) == fold(&b.title)
+        && canon_volume(&a.volume) == canon_volume(&b.volume)
+        && canon_part(&a.part) == canon_part(&b.part))
+    {
+        return false;
+    }
+    let ((pa, ca), (pb, cb)) = (split_variant(&a.variant), split_variant(&b.variant));
+    if is_weak(a) {
+        return false;
+    }
+    if !pa.is_empty() && !pb.is_empty() && pa != pb {
+        return false;
+    }
+    if (pa.is_empty() != pb.is_empty()) && (is_short_word(a) || is_weak(a)) {
+        return false;
+    }
+    ca == cb
+}
+
+/// Hashable form of a key for set lookups: folded title with the bracket in
+/// front and the counter, volume, part (with the file size where the size
+/// has to agree).
 pub type KeyId = (String, String, String);
 
-fn id_of(k: &TitleKey, variant_slot: &str, size: Option<u64>) -> KeyId {
+fn id_of(k: &TitleKey, pslot: &str, cslot: &str, size: Option<u64>) -> KeyId {
     (
-        format!("{}\u{1}{variant_slot}", fold(&k.title)),
+        format!("{}\u{1}{pslot}\u{1}{cslot}", fold(&k.title)),
         canon_volume(&k.volume),
         match size {
             Some(n) => format!("{}\u{2}{n}", canon_part(&k.part)),
@@ -816,31 +861,40 @@ fn id_of(k: &TitleKey, variant_slot: &str, size: Option<u64>) -> KeyId {
 }
 
 /// Records a key found on disk (`size`: the file's size, `None` for a
-/// folder). A weak title is recorded only with a size. The bracket in front
-/// is recorded twice, as itself and as "some bracket", so a name without one
-/// finds it.
+/// folder). Entries are made for every way a link may be compared with it:
+/// by name alone and, where the size must agree, with the size. The bracket
+/// in front and the counter are each stored as themselves and as "some".
 pub fn insert_key(set: &mut std::collections::HashSet<KeyId>, k: &TitleKey, size: Option<u64>) {
     if !is_meaningful(k) {
         return;
     }
-    let size = if is_weak(k) {
-        match size {
-            Some(n) => Some(n),
-            None => return,
+    let weak = is_weak(k);
+    if weak && size.is_none() {
+        return;
+    }
+    let (p, c) = split_variant(&k.variant);
+    let slots = |v: &str| -> Vec<String> {
+        if v.is_empty() {
+            vec![String::new()]
+        } else {
+            vec![v.to_string(), "*".to_string()]
         }
-    } else {
-        None
     };
-    if k.variant.is_empty() {
-        set.insert(id_of(k, "", size));
-    } else {
-        set.insert(id_of(k, &k.variant, size));
-        set.insert(id_of(k, "*", size));
+    for ps in slots(p) {
+        for cs in slots(c) {
+            if !weak {
+                set.insert(id_of(k, &ps, &cs, None));
+            }
+            if let Some(n) = size {
+                set.insert(id_of(k, &ps, &cs, Some(n)));
+            }
+        }
     }
 }
 
 /// Is the key (of a link of `size` bytes, if known) among those recorded?
-/// A weak title needs its size.
+/// A weak title, a bracket in front on one side only (of a short title) and
+/// a counter on one side only each need both sizes known and equal.
 pub fn contains_key(
     set: &std::collections::HashSet<KeyId>,
     k: &TitleKey,
@@ -849,20 +903,34 @@ pub fn contains_key(
     if !is_meaningful(k) {
         return false;
     }
-    let size = if is_weak(k) {
-        match size {
-            Some(n) => Some(n),
-            None => return false,
+    let weak = is_weak(k);
+    let needs_for_prefix = weak || is_short_word(k);
+    let (p, c) = split_variant(&k.variant);
+    // (slot to look in, does the size have to agree because of it)
+    let cands = |v: &str, needs: bool| -> Vec<(String, bool)> {
+        if v.is_empty() {
+            vec![(String::new(), false), ("*".to_string(), needs)]
+        } else {
+            vec![(v.to_string(), false), (String::new(), needs)]
         }
-    } else {
-        None
     };
-    let slots: Vec<&str> = if k.variant.is_empty() {
-        vec!["", "*"]
-    } else {
-        vec!["", k.variant.as_str()]
-    };
-    slots.iter().any(|slot| set.contains(&id_of(k, slot, size)))
+    for (ps, pn) in cands(p, needs_for_prefix) {
+        for (cs, cn) in cands(c, true) {
+            let sized = weak || pn || cn;
+            let want = if sized {
+                match size {
+                    Some(n) => Some(n),
+                    None => continue,
+                }
+            } else {
+                None
+            };
+            if set.contains(&id_of(k, &ps, &cs, want)) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
