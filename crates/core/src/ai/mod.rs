@@ -1077,7 +1077,7 @@ impl Engine {
         let in_the_way = |dst: &Path| {
             if started {
                 format!(
-                    "The file {} is in the way of the rest of this archive (the other parts were already moved under their new names). Move it elsewhere, then press Retry.",
+                    "The file {} already exists and is in the way of the rest of this archive (the other parts were already moved under their new names). Move it elsewhere, then press Retry.",
                     file_name_of(dst)
                 )
             } else {

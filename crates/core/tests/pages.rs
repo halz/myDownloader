@@ -523,3 +523,100 @@ async fn a_huge_hostile_page_title_is_cheap_and_bounded() {
         t.elapsed()
     );
 }
+
+/// Names the word list does not know, and short ones: a different file under
+/// such a name must not be taken for the one that is already there.
+#[tokio::test]
+async fn generic_and_short_names_are_judged_by_size_and_kept_apart() {
+    let env = setup(Opts::default()).await;
+    let pages = start_pages().await;
+    // on the server: different sizes than the files at the destination
+    env.mock
+        .state
+        .add_file("5801", "book_01.zip", payload(3000, 1));
+    env.mock
+        .state
+        .add_file("5802", "Ab 3.zip", payload(3000, 2));
+    env.mock
+        .state
+        .add_file("5803", "Ab 4.zip", payload(2500, 3));
+    env.mock
+        .state
+        .add_file("5804", "[作者B] 短編集.zip", payload(2000, 4));
+    env.mock
+        .state
+        .add_file("5805", "Sample Saga 3 [続編].zip", payload(2000, 5));
+    env.mock
+        .state
+        .add_file("5806", "Sample Saga 第3巻 V 4.zip", payload(2000, 6));
+    env.mock
+        .state
+        .add_file("5807", "Sample Saga (2).zip", payload(2000, 7));
+    env.mock
+        .state
+        .add_file("5808", "Sample Saga 第1巻.zip", payload(2000, 8));
+    pages.set(
+        "l",
+        PageSpec::html(
+            &[
+                "5801", "5802", "5803", "5804", "5805", "5806", "5807", "5808",
+            ]
+            .iter()
+            .map(|i| rg(i, "x.zip"))
+            .collect::<Vec<_>>()
+            .join(" "),
+        ),
+    );
+    let dest = env.dest();
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(dest.join("book_01.zip"), payload(1000, 9)).unwrap();
+    std::fs::write(dest.join("Ab 3.zip"), payload(1500, 9)).unwrap();
+    std::fs::write(dest.join("Ab 4.zip"), payload(2500, 3)).unwrap();
+    std::fs::write(dest.join("[作者A] 短編集.zip"), payload(2000, 9)).unwrap();
+    std::fs::write(dest.join("Sample Saga 3.zip"), payload(2000, 9)).unwrap();
+    std::fs::write(dest.join("Sample Saga 第3巻 4.zip"), payload(2000, 9)).unwrap();
+    // the app's own duplicate of a volume-less book
+    std::fs::write(dest.join("Sample Saga.zip"), payload(2000, 9)).unwrap();
+    std::fs::write(dest.join("Sample Saga (1).zip"), payload(2000, 9)).unwrap();
+    let res = env
+        .core
+        .check_links(&pages.url("l"), Some(&env.dest_str()), true)
+        .await
+        .unwrap();
+    let got: Vec<(String, bool)> = res
+        .links
+        .iter()
+        .map(|l| (l.file_id.clone(), l.exists_locally))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            // generic name: never existing, whatever the sizes
+            ("5801".into(), false),
+            // short name, other size
+            ("5802".into(), false),
+            // short name, the same size: it is there
+            ("5803".into(), true),
+            // another author's book of the same title
+            ("5804".into(), false),
+            // a sequel marker: not the plain volume
+            ("5805".into(), false),
+            // a lone V is part of the title
+            ("5806".into(), false),
+            // `Sample Saga (1).zip` is the duplicate of Sample Saga.zip,
+            // so volume 2 is not there
+            ("5807".into(), false),
+            // and neither is volume 1
+            ("5808".into(), false),
+        ]
+    );
+    // find_existing has no sizes: a short title is never "existing" there
+    let keys: Vec<TitleKey> = ["Ab 4.zip", "Sample Saga 3.zip"]
+        .iter()
+        .map(|n| mydownloader_core::titlekey::title_key(n).unwrap())
+        .collect();
+    assert_eq!(
+        env.core.find_existing(&env.dest_str(), keys).await.unwrap(),
+        vec![false, true]
+    );
+}

@@ -291,7 +291,9 @@ mod tests {
         );
         assert_eq!(r, vec![true, false, true, true, false, false]);
         assert!(is_app_duplicate(&d.path().join("Sample Tale (1).zip")));
-        assert!(is_app_duplicate(&d.path().join("Third Tale 第2巻 (1).part1.rar")));
+        assert!(is_app_duplicate(
+            &d.path().join("Third Tale 第2巻 (1).part1.rar")
+        ));
         assert!(!is_app_duplicate(&d.path().join("Other Tale (2).zip")));
         assert!(!is_app_duplicate(&d.path().join("Sample Tale.zip")));
     }

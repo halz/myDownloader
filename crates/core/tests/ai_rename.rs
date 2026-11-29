@@ -33,7 +33,7 @@ struct CoverFake {
     default: Mutex<Cover>,
     calls: Mutex<Vec<CoverCall>>,
     /// The first read waits for this (restart test).
-    gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    gate: Mutex<Vec<std::sync::mpsc::Receiver<()>>>,
 }
 
 fn png(w: u32, h: u32) -> Vec<u8> {
@@ -54,7 +54,7 @@ impl CoverFake {
             covers: Mutex::new(HashMap::new()),
             default: Mutex::new(Cover::Image(png(400, 600))),
             calls: Mutex::new(vec![]),
-            gate: Mutex::new(None),
+            gate: Mutex::new(vec![]),
         })
     }
     fn set(&self, first_volume_name: &str, c: Cover) {
@@ -93,7 +93,10 @@ impl Extractor for CoverFake {
             volumes: set.volumes.iter().map(name).collect(),
             passwords: passwords.to_vec(),
         });
-        let gate = self.gate.lock().unwrap().take();
+        let gate = {
+            let mut g = self.gate.lock().unwrap();
+            (!g.is_empty()).then(|| g.remove(0))
+        };
         if let Some(rx) = gate {
             let _ = rx.recv();
         }
@@ -772,7 +775,7 @@ async fn an_unfinished_ai_step_is_resumed_after_a_restart() {
     keys.set(AiProvider::Anthropic, Some(KEY)).unwrap();
     let fake = CoverFake::new();
     let (tx, rx) = std::sync::mpsc::channel::<()>();
-    *fake.gate.lock().unwrap() = Some(rx);
+    fake.gate.lock().unwrap().push(rx);
     let opts = provider_opts(AiProvider::Anthropic, keys, &ai, fake.clone(), None);
     let mut env = setup(Opts { ..opts }).await;
     env.mock
@@ -1541,7 +1544,11 @@ async fn a_failed_part_never_marks_the_moved_ones_failed_and_a_retry_asks_nothin
     assert_eq!(p1.name, "Sample Saga 第03巻.part1.rar");
     assert_eq!(p2.ai_state, AiState::Failed, "{p2:?}");
     assert_eq!(p3.ai_state, AiState::Failed, "{p3:?}");
-    assert!(p2.ai_error.unwrap().contains("already exists"));
+    let msg = p2.ai_error.unwrap();
+    assert!(msg.contains("already exists"), "{msg}");
+    // it names the file in the way and says what to do
+    assert!(msg.contains("Sample Saga 第03巻.part2.rar"), "{msg}");
+    assert!(msg.contains("Retry"), "{msg}");
     assert_eq!(
         std::fs::read(env.dest().join("Sample Saga 第03巻.part2.rar")).unwrap(),
         b"SOMEONE ELSE"
@@ -2015,4 +2022,303 @@ async fn the_key_never_appears_in_stored_or_shown_error_text() {
         )
         .unwrap();
     assert_eq!(found, 0);
+}
+
+// ------------------------------------------------- follow-ups of the review
+
+/// "Already extracted" is remembered for the file that was extracted, not for
+/// its path for the rest of the session: remove the package with its files,
+/// add the same link again, and the new file is extracted too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_archive_downloaded_again_in_one_session_is_extracted_again() {
+    let env = setup(Opts {
+        tweak: Some(Box::new(|s| s.auto_extract = true)),
+        ..Default::default()
+    })
+    .await;
+    let z = zip_bytes(&[("readme.txt", b"hello")]);
+    env.mock.state.add_file("7101", "tools.zip", z.clone());
+    for round in 1..=3 {
+        let pid = env
+            .add(
+                vec![env.link("7101", "tools.zip", Some(z.len() as u64))],
+                true,
+            )
+            .await;
+        let t = Instant::now();
+        loop {
+            let p = env
+                .core
+                .list_packages()
+                .unwrap()
+                .into_iter()
+                .find(|p| p.id == pid)
+                .unwrap();
+            if p.extract_state == ExtractState::Done && env.dest().join("tools/readme.txt").exists()
+            {
+                break;
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(15),
+                "round {round}: not extracted: {:?} {:?}",
+                p.extract_state,
+                files_under(&env.dest())
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        // the user removes the package with its files and the folder
+        env.core.remove_packages(&[pid], true).await.unwrap();
+        let _ = std::fs::remove_dir_all(env.dest().join("tools"));
+    }
+}
+
+/// Runs a single staged archive up to the point where the move is planned
+/// and "kills the process" there. Returns the env (not yet restarted), the
+/// planned target and the staged file.
+async fn planned_then_dead(ai: &MockAi, fake: &Arc<CoverFake>) -> (Env, PathBuf, PathBuf) {
+    let died = Arc::new(Flag::new(false));
+    let d2 = died.clone();
+    let fault = Fault::new(1000, move |p| p == "planned" && !d2.swap(true, Ord::SeqCst));
+    let env = journal_env(ai, fake, Some(fault), true).await;
+    add_set(&env, 1).await;
+    let t = Instant::now();
+    while !died.load(Ord::SeqCst) {
+        assert!(t.elapsed() < Duration::from_secs(20));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let staged = env.dest().join("_AI未処理").join("scan_0017.zip");
+    assert!(staged.exists(), "{:?}", files_under(&env.dest()));
+    let target = env.dest().join("Sample Saga 第03巻.zip");
+    (env, target, staged)
+}
+
+async fn restart_plain(env: &mut Env, ai: &MockAi, fake: &Arc<CoverFake>) {
+    let keys = Arc::new(MemoryKeyStore::new());
+    keys.set(AiProvider::Anthropic, Some(KEY)).unwrap();
+    let o = provider_opts(AiProvider::Anthropic, keys, ai, fake.clone(), None);
+    env.reopen(&Opts {
+        tweak: None,
+        tuning: Some(Box::new(|t| t.ai_force_copy = true)),
+        ..o
+    })
+    .await;
+}
+
+/// The staged file is gone and something else has the planned name: it is not
+/// the book, so it is neither recorded as the book nor ever deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_foreign_file_at_the_planned_name_is_never_adopted_or_deleted() {
+    let ai = start_ai().await;
+    let fake = CoverFake::new();
+    let (mut env, target, staged) = planned_then_dead(&ai, &fake).await;
+    // while the app is closed
+    std::fs::remove_file(&staged).unwrap();
+    std::fs::write(&target, b"the user's own, different file").unwrap();
+    restart_plain(&mut env, &ai, &fake).await;
+    wait_all(&env, "failed", |i| i.ai_state == AiState::Failed).await;
+    let it = &env.items()[0];
+    let msg = it.ai_error.clone().unwrap();
+    assert!(msg.contains("Sample Saga 第03巻.zip"), "{msg}");
+    assert!(msg.contains("not the book"), "{msg}");
+    assert_ne!(it.name, "Sample Saga 第03巻.zip", "not recorded as moved");
+    // removing the package with its files must not touch the foreign file
+    let pids: Vec<i64> = env
+        .core
+        .list_packages()
+        .unwrap()
+        .iter()
+        .map(|p| p.id)
+        .collect();
+    env.core.remove_packages(&pids, true).await.unwrap();
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        b"the user's own, different file"
+    );
+    assert_eq!(ai.count(), 1);
+}
+
+/// The same file at the planned name (checked by size and MD5 against what
+/// was staged) is the book: the move is recorded, nothing is copied again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_staged_book_found_at_its_planned_name_is_adopted() {
+    let ai = start_ai().await;
+    let fake = CoverFake::new();
+    let (mut env, target, staged) = planned_then_dead(&ai, &fake).await;
+    std::fs::rename(&staged, &target).unwrap();
+    restart_plain(&mut env, &ai, &fake).await;
+    wait_all(&env, "done", |i| i.ai_state == AiState::Done).await;
+    assert_eq!(std::fs::read(&target).unwrap(), content(1));
+    assert_eq!(env.items()[0].name, "Sample Saga 第03巻.zip");
+    assert_eq!(ai.count(), 1);
+}
+
+/// The original is gone, only the verified temporary copy is left (the
+/// directory entry of the new name did not survive the power cut): the copy is
+/// given its name, not deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_temp_copy_whose_original_is_gone_is_finished_not_deleted() {
+    let ai = start_ai().await;
+    let fake = CoverFake::new();
+    let (mut env, target, staged) = planned_then_dead(&ai, &fake).await;
+    let tmp = env.dest().join(".Sample Saga 第03巻.zip.aitmp");
+    std::fs::copy(&staged, &tmp).unwrap();
+    std::fs::remove_file(&staged).unwrap();
+    restart_plain(&mut env, &ai, &fake).await;
+    wait_all(&env, "done", |i| i.ai_state == AiState::Done).await;
+    assert_eq!(std::fs::read(&target).unwrap(), content(1));
+    assert!(!tmp.exists());
+    assert_eq!(files_under(&env.dest()), vec!["Sample Saga 第03巻.zip"]);
+    assert_eq!(ai.count(), 1);
+}
+
+/// A temporary copy that cannot be checked against the original (which is
+/// gone) is kept, and the item says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_temp_copy_that_does_not_match_is_kept_and_reported() {
+    let ai = start_ai().await;
+    let fake = CoverFake::new();
+    let (mut env, target, staged) = planned_then_dead(&ai, &fake).await;
+    let tmp = env.dest().join(".Sample Saga 第03巻.zip.aitmp");
+    std::fs::write(&tmp, b"half a book").unwrap();
+    std::fs::remove_file(&staged).unwrap();
+    restart_plain(&mut env, &ai, &fake).await;
+    wait_all(&env, "failed", |i| i.ai_state == AiState::Failed).await;
+    assert_eq!(std::fs::read(&tmp).unwrap(), b"half a book");
+    assert!(!target.exists());
+    let msg = env.items()[0].ai_error.clone().unwrap();
+    assert!(msg.contains(".Sample Saga 第03巻.zip.aitmp"), "{msg}");
+    // and it is still there after another start
+    restart_plain(&mut env, &ai, &fake).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(tmp.exists());
+}
+
+/// A temporary copy beside an intact original is litter and goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_temp_copy_beside_an_intact_original_is_removed_at_start() {
+    let ai = start_ai().await;
+    let fake = CoverFake::new();
+    let (mut env, _target, staged) = planned_then_dead(&ai, &fake).await;
+    let tmp = env.dest().join(".Sample Saga 第03巻.zip.aitmp");
+    std::fs::write(&tmp, b"half a book").unwrap();
+    restart_plain(&mut env, &ai, &fake).await;
+    wait_all(&env, "done", |i| i.ai_state == AiState::Done).await;
+    assert!(!tmp.exists());
+    assert!(!staged.exists());
+    assert_eq!(files_under(&env.dest()), vec!["Sample Saga 第03巻.zip"]);
+}
+
+/// Retry plans again while no part has moved: a changed folder rule is
+/// followed, and the AI's answer is kept (nothing is asked twice).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retry_plans_again_when_nothing_moved_yet() {
+    let ai = start_ai().await;
+    let fake = CoverFake::new();
+    let env = journal_env(&ai, &fake, None, true).await;
+    let blocker = env.dest().join("blocked");
+    std::fs::create_dir_all(env.dest()).unwrap();
+    std::fs::write(&blocker, b"x").unwrap();
+    let rule = |dir: &Path| FolderRule {
+        id: "r".into(),
+        name: "books".into(),
+        enabled: true,
+        conditions: vec![RuleCondition {
+            field: RuleField::WorkTitle,
+            op: RuleOp::Contains,
+            value: "Sample Saga".into(),
+        }],
+        dest_dir: dir.to_string_lossy().into_owned(),
+    };
+    let mut s = env.core.get_settings();
+    s.folder_rules.push(rule(&blocker.join("inner")));
+    env.core.set_settings(s).unwrap();
+    add_set(&env, 1).await;
+    wait_all(&env, "failed", |i| i.ai_state == AiState::Failed).await;
+    assert_eq!(ai.count(), 1);
+    // the user points the rule somewhere that works, then retries
+    let good = env.dest().join("shelf");
+    let mut s = env.core.get_settings();
+    s.folder_rules = vec![rule(&good)];
+    env.core.set_settings(s).unwrap();
+    let id = env.items()[0].id;
+    env.core.ai_retry_items(&[id]).unwrap();
+    wait_all(&env, "done", |i| i.ai_state == AiState::Done).await;
+    assert_eq!(
+        std::fs::read(good.join("Sample Saga 第03巻.zip")).unwrap(),
+        content(1)
+    );
+    assert!(blocker.is_file(), "the old plan was not followed");
+    assert_eq!(ai.count(), 1, "the answer was kept");
+    assert_eq!(fake.calls().len(), 1);
+}
+
+/// With the AI off, Retry is refused with a clear text (it used to release
+/// the file un-renamed); entering the details by hand still works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retry_is_refused_while_the_ai_is_off_and_manual_entry_still_works() {
+    let r = rig().await;
+    r.fake.set("bad.zip", Cover::Corrupt("broken".into()));
+    r.add("9951", "bad.zip").await;
+    let it = r.wait_ai("9951", AiState::Failed).await;
+    let mut s = r.env.core.get_settings();
+    s.ai.enabled = false;
+    r.env.core.set_settings(s).unwrap();
+    let err = r.env.core.ai_retry_items(&[it.id]).unwrap_err();
+    assert!(err.contains("switched off"), "{err}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after = r.env.item_by_file("9951");
+    assert_eq!(after.ai_state, AiState::Failed);
+    assert!(r.staging().join("bad.zip").exists());
+    assert_eq!(r.ai.count(), 0);
+    // the details by hand
+    r.env
+        .core
+        .ai_resolve_item(
+            it.id,
+            BookInfo {
+                title: "Hand Made".into(),
+                volume: "2".into(),
+                author: String::new(),
+                publisher: String::new(),
+                confidence: 1.0,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(r.env.dest().join("Hand Made 第02巻.zip").exists());
+    assert_eq!(r.ai.count(), 0);
+}
+
+/// Runs that wait for a slot (or are reading the cover) when the AI is
+/// switched off send nothing: their files go on as ordinary ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_is_sent_after_the_ai_is_switched_off() {
+    let r = rig().await;
+    let (tx1, rx1) = std::sync::mpsc::channel::<()>();
+    let (tx2, rx2) = std::sync::mpsc::channel::<()>();
+    r.fake.gate.lock().unwrap().push(rx1);
+    r.fake.gate.lock().unwrap().push(rx2);
+    for (id, n) in [("9961", "a.zip"), ("9962", "b.zip"), ("9963", "c.zip")] {
+        r.add(id, n).await;
+    }
+    // two covers are being read (every slot is taken), the third waits
+    let t = Instant::now();
+    while r.fake.calls().len() < 2 {
+        assert!(t.elapsed() < Duration::from_secs(15));
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    r.env.wait_state("9963", ItemState::Completed).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut s = r.env.core.get_settings();
+    s.ai.enabled = false;
+    r.env.core.set_settings(s).unwrap();
+    let _ = tx1.send(());
+    let _ = tx2.send(());
+    for id in ["9961", "9962", "9963"] {
+        r.wait_ai(id, AiState::None).await;
+    }
+    assert_eq!(r.ai.count(), 0, "a request was sent after the AI was off");
+    assert_eq!(r.fake.calls().len(), 2, "the third cover was never read");
+    assert_eq!(files_under(&r.env.dest()), vec!["a.zip", "b.zip", "c.zip"]);
 }
