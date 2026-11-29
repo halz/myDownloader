@@ -308,6 +308,8 @@ async fn dl(
             }
             if let Some(d) = drop_at {
                 if sent >= d {
+                    // Let the client drain what was sent before the reset.
+                    tokio::time::sleep(Duration::from_millis(150)).await;
                     return Some((
                         Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "drop")),
                         (end, sent, st, data, guard),

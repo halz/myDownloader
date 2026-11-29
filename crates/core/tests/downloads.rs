@@ -332,21 +332,25 @@ async fn concurrency_is_limited_and_adjustable() {
     let mut links = vec![];
     for i in 0..5 {
         let id = format!("{}", 2000 + i);
-        env.mock.state.add_file(&id, &format!("c{i}.bin"), payload(60_000, i as u8));
+        env.mock.state.add_file(&id, &format!("c{i}.bin"), payload(300_000, i as u8));
         links.push(env.link(&id, &format!("c{i}.bin"), None));
     }
-    env.mock.state.chunk_delay_ms.store(4, Ordering::SeqCst);
+    env.mock.state.chunk_delay_ms.store(20, Ordering::SeqCst);
     env.add(links, true).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
     let active = env.items().iter().filter(|i| i.state.is_active_like()).count();
     assert_eq!(active, 2);
+    assert_eq!(env.mock.state.max_dl_active.load(Ordering::SeqCst), 2);
     // raise live
     let mut s = env.core.get_settings();
     s.max_concurrent_downloads = 4;
     env.core.set_settings(s).unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let active = env.items().iter().filter(|i| i.state.is_active_like()).count();
-    assert!(active >= 3, "active {active}");
+    let t = Instant::now();
+    while env.mock.state.max_dl_active.load(Ordering::SeqCst) < 3 {
+        assert!(t.elapsed() < Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    env.mock.state.chunk_delay_ms.store(0, Ordering::SeqCst);
     for i in 0..5 {
         env.wait_state(&format!("{}", 2000 + i), ItemState::Completed).await;
     }

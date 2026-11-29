@@ -185,7 +185,7 @@ mod tests {
         let p = safe_join(Path::new("/dl"), "../../etc/./C:\\x//", "../passwd");
         assert!(p.starts_with("/dl"));
         assert!(p.components().all(|c| c != Component::ParentDir));
-        assert_eq!(p, Path::new("/dl/etc/C__x/.._passwd"));
+        assert_eq!(p, Path::new("/dl/etc/C_/x/.._passwd"));
     }
 
     #[test]

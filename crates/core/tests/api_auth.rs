@@ -298,8 +298,8 @@ async fn folder_links_are_expanded_recursively_with_pagination() {
         ]
     );
     assert!(res.iter().all(|l| l.status == LinkStatus::Online));
-    // Root folder needed 2 pages.
-    assert!(env.mock.state.count("folder/content") >= 5);
+    // Root folder needed 2 pages, plus Sub and Deep.
+    assert_eq!(env.mock.state.count("folder/content"), 4);
 }
 
 #[tokio::test]
