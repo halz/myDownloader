@@ -6,8 +6,8 @@
 
 use mydownloader_core::{
     AccountState, AiKeyStatus, AiProvider, ApiStatus, BookInfo, Core, DownloadPackage,
-    FolderListing, LinkCheckResult, NewLink, RemoteFile, RevealTarget, Settings, SortColumn,
-    SortDirection, TitleKey, WatchPage,
+    FolderListing, LinkCheckResult, NewLink, RemoteFile, RenameOptions, RenameRow, RevealTarget,
+    Settings, SortColumn, SortDirection, TitleKey, WatchPage,
 };
 use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -337,6 +337,25 @@ pub async fn add_remote(
         .await
     })
     .await
+}
+
+#[tauri::command]
+pub fn preview_rename(
+    core: State<'_, Core>,
+    ids: Vec<i64>,
+    options: RenameOptions,
+) -> R<Vec<RenameRow>> {
+    core.preview_rename(&ids, &options)
+}
+
+#[tauri::command]
+pub async fn rename_items(
+    core: State<'_, Core>,
+    ids: Vec<i64>,
+    options: RenameOptions,
+) -> R<Vec<RenameRow>> {
+    let core = core.inner().clone();
+    guarded(async move { core.rename_items(&ids, &options).await }).await
 }
 
 #[tauri::command]

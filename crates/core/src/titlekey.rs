@@ -904,9 +904,7 @@ pub fn contains_key(
 /// the only kind of name for which two different brackets in front are taken
 /// as two services' names for one book (see [`contains_key_with`]).
 pub fn is_clear_volume(k: &TitleKey) -> bool {
-    is_meaningful(k)
-        && !is_weak(k)
-        && k.volume.bytes().any(|b| b.is_ascii_digit())
+    is_meaningful(k) && !is_weak(k) && k.volume.bytes().any(|b| b.is_ascii_digit())
 }
 
 /// What makes two links the same volume of the same work whatever bracket

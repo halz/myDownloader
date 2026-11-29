@@ -974,7 +974,8 @@ impl Engine {
                 };
                 match res {
                     Ok(info) => {
-                        let name = if info.name.is_empty() {
+                        // (a name the user chose is kept)
+                        let name = if info.name.is_empty() || item.name_locked {
                             item.name.clone()
                         } else {
                             info.name

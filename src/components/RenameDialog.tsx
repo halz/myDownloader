@@ -146,10 +146,10 @@ export function RenameDialog({ ids, onClose, onDone }: { ids: number[]; onClose:
           <div className="scroll-thin max-h-[clamp(120px,32vh,320px)] overflow-auto" role="table">
             {rows.map((r) => (
               <div key={r.id} role="row" data-status={r.status} className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,190px)] items-start gap-x-2 border-b border-line/60 px-2 py-1 last:border-b-0">
-                <span className="selectable break-all text-muted" title={r.oldName}>
+                <span className="selectable [overflow-wrap:anywhere] text-muted" title={r.oldName}>
                   {r.oldName}
                 </span>
-                <span className={`selectable break-all ${r.status === 'ok' ? 'font-medium' : 'text-muted'}`} title={r.newName}>
+                <span className={`selectable [overflow-wrap:anywhere] ${r.status === 'ok' ? 'font-medium' : 'text-muted'}`} title={r.newName}>
                   {r.status === 'unchanged' ? '—' : r.newName}
                 </span>
                 <span className="min-w-0">

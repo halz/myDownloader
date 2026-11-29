@@ -15,6 +15,7 @@ pub mod extract;
 pub mod links;
 mod pages;
 mod plan;
+mod rename;
 mod rules;
 pub mod session;
 pub mod titlekey;

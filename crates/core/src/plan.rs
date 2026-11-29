@@ -220,7 +220,10 @@ mod tests {
             "/dl/sample saga"
         );
         // grouping alone is as before
-        assert_eq!(plan(&s, "Weekly scans", false, name).dest_dir, "/dl/Sample Saga");
+        assert_eq!(
+            plan(&s, "Weekly scans", false, name).dest_dir,
+            "/dl/Sample Saga"
+        );
         // the AI staging folder is not a package folder
         s.ai.enabled = true;
         let p = plan(&s, "Weekly scans", true, "x.zip");

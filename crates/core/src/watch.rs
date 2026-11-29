@@ -472,7 +472,7 @@ impl Core {
                         source_url: Some(w.url.clone()),
                         title_key: None,
                         exists_locally: false,
-                duplicate_of: None,
+                        duplicate_of: None,
                     }),
                     _ => unanswered = true,
                 }

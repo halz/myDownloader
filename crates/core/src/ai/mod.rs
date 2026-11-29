@@ -600,7 +600,7 @@ impl Engine {
             .map_err(|e| self.ai_redact(&e))
     }
 
-    fn fault_at(&self, point: &str) -> bool {
+    pub(crate) fn fault_at(&self, point: &str) -> bool {
         self.ai.fault.as_ref().is_some_and(|f| f.crash_at(point))
     }
 

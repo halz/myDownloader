@@ -174,6 +174,8 @@ pub fn run() {
             commands::test_ai,
             commands::ai_retry_items,
             commands::ai_resolve_item,
+            commands::preview_rename,
+            commands::rename_items,
             commands::add_package,
             commands::list_packages,
             commands::start_items,

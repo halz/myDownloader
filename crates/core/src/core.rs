@@ -9,9 +9,7 @@ use crate::extract::{Extractor, RealExtractor};
 use crate::links::{extract_links, ParsedLink};
 use crate::pages::{fetch_page, page_urls, PageClient, PageOutcome};
 use crate::session::{CredentialStore, Session};
-use crate::titlekey::{
-    contains_key_with, duplicate_signature, insert_key, title_key, KeyId,
-};
+use crate::titlekey::{contains_key_with, duplicate_signature, insert_key, title_key, KeyId};
 use crate::types::*;
 use crate::util::now_secs;
 use std::collections::{HashSet, VecDeque};
@@ -338,6 +336,7 @@ impl Core {
             ai,
         );
         engine.start();
+        engine.rename_reconcile();
         engine.ai_resume().await;
         let guard = Guard(engine.root.clone());
         let inner = Arc::new(Inner {
@@ -523,7 +522,7 @@ impl Core {
                                 source_url: source.clone(),
                                 title_key: None,
                                 exists_locally: false,
-                duplicate_of: None,
+                                duplicate_of: None,
                             }));
                         }
                     }
@@ -539,7 +538,7 @@ impl Core {
                         source_url: source,
                         title_key: None,
                         exists_locally: false,
-                duplicate_of: None,
+                        duplicate_of: None,
                     })),
                 },
             }
@@ -574,7 +573,7 @@ impl Core {
                     source_url: p.source.clone(),
                     title_key: None,
                     exists_locally: false,
-                duplicate_of: None,
+                    duplicate_of: None,
                 };
                 match &res {
                     Err(e) if e.is_session_error() => return Err(e.details.clone()),
@@ -746,7 +745,8 @@ impl Core {
             .iter()
             // No size is known here: a weak title is never "existing".
             .map(|k| {
-                contains_key_with(&have, k, None, loose) || contains_key_with(&extra, k, None, loose)
+                contains_key_with(&have, k, None, loose)
+                    || contains_key_with(&extra, k, None, loose)
             })
             .collect())
     }
@@ -1147,6 +1147,18 @@ impl Core {
             auto_start,
             package_subfolder,
         )
+    }
+
+    // ------------------------------------------------------ batch rename
+
+    /// What `rename_items` would do with `ids`, changing nothing.
+    pub fn preview_rename(&self, ids: &[i64], options: &RenameOptions) -> R<Vec<RenameRow>> {
+        Ok(self.eng().preview_rename(ids, options)?)
+    }
+
+    /// Replaces text in the names of the items (see `RenameOptions`).
+    pub async fn rename_items(&self, ids: &[i64], options: &RenameOptions) -> R<Vec<RenameRow>> {
+        Ok(self.eng().rename_items(ids, options).await?)
     }
 
     // ---------------------------------------------------------- AI rename
