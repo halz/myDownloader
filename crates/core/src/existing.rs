@@ -264,4 +264,55 @@ mod tests {
             vec![true, false, false]
         );
     }
+
+    #[test]
+    fn the_apps_own_duplicate_is_not_volume_one() {
+        let d = tempfile::tempdir().unwrap();
+        // a one-shot book and the copy the app made when it found the name
+        // taken
+        touch(d.path(), "Sample Tale.zip");
+        touch(d.path(), "Sample Tale (1).zip");
+        // a series that is numbered like that, with nothing beside it
+        touch(d.path(), "Other Tale (1).zip");
+        touch(d.path(), "Other Tale (2).zip");
+        // the counter goes in front of a compound suffix
+        touch(d.path(), "Third Tale 第2巻.part1.rar");
+        touch(d.path(), "Third Tale 第2巻 (1).part1.rar");
+        let r = find_existing(
+            d.path(),
+            &[
+                key("Sample Tale", ""),
+                key("Sample Tale", "1"),
+                key("Other Tale", "1"),
+                key("Other Tale", "2"),
+                key("Third Tale", "1"),
+                key("Third Tale", "2"),
+            ],
+        );
+        assert_eq!(r, vec![true, false, true, true, false, false]);
+        assert!(is_app_duplicate(&d.path().join("Sample Tale (1).zip")));
+        assert!(is_app_duplicate(&d.path().join("Third Tale 第2巻 (1).part1.rar")));
+        assert!(!is_app_duplicate(&d.path().join("Other Tale (2).zip")));
+        assert!(!is_app_duplicate(&d.path().join("Sample Tale.zip")));
+    }
+
+    #[test]
+    fn short_and_generic_looking_titles_need_equal_sizes() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("Ab 3.zip"), vec![0u8; 120]).unwrap();
+        std::fs::write(d.path().join("Sample Saga 3.zip"), vec![0u8; 120]).unwrap();
+        let have = collect_keys(d.path());
+        let weak = title_key("Ab 3.zip").unwrap();
+        let strong = title_key("Sample Saga 3.zip").unwrap();
+        use crate::titlekey::contains_key;
+        assert!(contains_key(&have, &weak, Some(120)));
+        assert!(!contains_key(&have, &weak, Some(121)));
+        assert!(!contains_key(&have, &weak, None));
+        assert!(contains_key(&have, &strong, Some(5)));
+        assert!(contains_key(&have, &strong, None));
+        // a folder of that name has no size to compare
+        std::fs::create_dir_all(d.path().join("Cd 1")).unwrap();
+        let folder = title_key("Cd 1").unwrap();
+        assert!(!contains_key(&collect_keys(d.path()), &folder, Some(1)));
+    }
 }
