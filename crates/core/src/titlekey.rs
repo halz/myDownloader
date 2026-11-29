@@ -1415,6 +1415,62 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_signatures_ignore_the_bracket_in_front_only() {
+        let sig = |n: &str| title_key(n).and_then(|k| duplicate_signature(&k));
+        let a = sig("[ServiceA] Sample Saga 第03巻.zip");
+        assert!(a.is_some());
+        assert_eq!(a, sig("[ServiceB] Sample Saga v3 [Raw].rar"));
+        assert_eq!(a, sig("Sample Saga 3.cbz"));
+        for other in [
+            "Sample Saga 第04巻.zip",
+            "Sample Saga 第03巻 特装版.zip",
+            "Sample Saga 第03巻.part1.rar",
+            "Sample Saga 第03巻 (1).zip",
+            "Sample Saga 第3話.zip",
+            "Sample Saga Gaiden 第03巻.zip",
+        ] {
+            assert_ne!(a, sig(other), "{other}");
+        }
+        // no clear volume, generic or weak title: never grouped
+        for n in [
+            "Sample Saga.zip",
+            "book_01.zip",
+            "Ab 3.zip",
+            "第3巻.zip",
+            "[A] 短編集.zip",
+        ] {
+            assert_eq!(sig(n), None, "{n}");
+        }
+        // loose lookups: two different brackets on a clear volume
+        let mut set = std::collections::HashSet::new();
+        insert_key(
+            &mut set,
+            &title_key("[ServiceA] Sample Saga 第05巻.zip").unwrap(),
+            Some(1),
+        );
+        let has =
+            |n: &str, loose: bool| contains_key_with(&set, &title_key(n).unwrap(), Some(9), loose);
+        assert!(has("[ServiceB] Sample Saga 第05巻.zip", true));
+        assert!(!has("[ServiceB] Sample Saga 第05巻.zip", false));
+        assert!(!has("[ServiceB] Sample Saga 第06巻.zip", true));
+        assert!(!has("[ServiceB] Sample Saga 第05巻 特装版.zip", true));
+        let mut set = std::collections::HashSet::new();
+        insert_key(
+            &mut set,
+            &title_key("[ServiceA] 短編集 第05巻.zip").unwrap(),
+            Some(1),
+        );
+        // a short single word is not weak by itself, but a volume-less
+        // name never gets the loose rule
+        assert!(!contains_key_with(
+            &set,
+            &title_key("[ServiceB] 短編集.zip").unwrap(),
+            Some(1),
+            true
+        ));
+    }
+
+    #[test]
     fn the_bracket_in_front_is_a_wildcard_for_set_lookups_too() {
         let mut set = std::collections::HashSet::new();
         insert_key(&mut set, &title_key("[作者A] 短編集.zip").unwrap(), Some(5));

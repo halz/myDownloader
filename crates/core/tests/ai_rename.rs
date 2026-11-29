@@ -2483,3 +2483,63 @@ async fn a_temp_copy_no_plan_accounts_for_is_kept() {
     wait_all(&env, "done", |i| i.ai_state == AiState::Done).await;
     assert_eq!(std::fs::read(&orphan).unwrap(), b"the only copy");
 }
+
+/// The AI step's final destination follows the same decision as any other
+/// file: the package's folder (a work folder that only repeats it is not
+/// nested).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_ai_step_ends_in_the_package_folder() {
+    let r = rig().await;
+    r.fake.set("scan_0001.zip", Cover::Image(png(300, 400)));
+    r.env
+        .mock
+        .state
+        .add_file("9970", "scan_0001.zip", payload(3000, 5));
+    r.env
+        .core
+        .add_package(
+            "Weekly scans".into(),
+            r.env.dest_str(),
+            None,
+            vec![r.env.link("9970", "scan_0001.zip", Some(3000))],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let it = r.wait_ai("9970", AiState::Done).await;
+    assert_eq!(it.name, "Sample Saga 第03巻.zip");
+    assert_eq!(
+        files_under(&r.env.dest()),
+        vec!["Weekly scans/Sample Saga 第03巻.zip"]
+    );
+    // grouping by work: below the package folder, unless it repeats it
+    let mut s = r.env.core.get_settings();
+    s.group_by_work_title = true;
+    r.env.core.set_settings(s).unwrap();
+    r.env
+        .mock
+        .state
+        .add_file("9971", "scan_0002.zip", payload(3000, 6));
+    r.env
+        .core
+        .add_package(
+            "Sample Saga".into(),
+            r.env.dest_str(),
+            None,
+            vec![r.env.link("9971", "scan_0002.zip", Some(3000))],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    r.wait_ai("9971", AiState::Done).await;
+    assert!(
+        r.env
+            .dest()
+            .join("Sample Saga/Sample Saga 第03巻.zip")
+            .exists(),
+        "{:?}",
+        files_under(&r.env.dest())
+    );
+}

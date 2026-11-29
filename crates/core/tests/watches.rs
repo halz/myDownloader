@@ -1071,3 +1071,134 @@ async fn unreadable_pages_and_switched_off_watches_are_rejected_with_a_clear_tex
         "{e}"
     );
 }
+
+/// One new link, one that exists already and a second service's copy of the
+/// new one: queued 1, held back 2, and the first check is reported by what
+/// `add_watch` returns, not by an event. Later checks do emit the event.
+#[tokio::test]
+async fn duplicate_volumes_in_a_watch_queue_one_and_count_the_others_as_skipped() {
+    let (env, pages) = env_with_pages().await;
+    std::fs::create_dir_all(env.dest()).unwrap();
+    std::fs::write(
+        env.dest().join("[ServiceA] Sample Saga 第01巻.zip"),
+        payload(3000, 9),
+    )
+    .unwrap();
+    add_file(&env, "7001", "[ServiceA] Sample Saga 第02巻.zip");
+    add_file(&env, "7002", "[ServiceB] Sample Saga 第01巻.zip");
+    add_file(&env, "7003", "[ServiceB] Sample Saga 第02巻.zip");
+    pages.set(
+        "w",
+        PageSpec::html(&page("Sample Saga", &["7001", "7002", "7003"])),
+    );
+    let w = env
+        .core
+        .add_watch(&pages.url("w"), &env.dest_str(), 15, true)
+        .await
+        .unwrap();
+    assert_eq!((w.added_links, w.skipped_links), (1, 2), "{w:?}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        env.events_named("watches:added").is_empty(),
+        "the first check is reported by add_watch itself"
+    );
+    env.wait_state("7001", ItemState::Completed).await;
+    assert!(env
+        .dest()
+        .join("[ServiceA] Sample Saga 第02巻.zip")
+        .exists());
+    assert_eq!(env.items().len(), 1);
+    // a later check: two new volumes, each from two services, the second
+    // service first on the page
+    add_file(&env, "7011", "[ServiceB] Sample Saga 第03巻.zip");
+    add_file(&env, "7012", "[ServiceA] Sample Saga 第03巻.zip");
+    add_file(&env, "7013", "[ServiceA] Sample Saga 第04巻.zip");
+    pages.set(
+        "w",
+        PageSpec::html(&page(
+            "Sample Saga",
+            &["7001", "7002", "7003", "7011", "7012", "7013"],
+        )),
+    );
+    let w = env.core.check_watch_now(w.id).await.unwrap();
+    assert_eq!((w.added_links, w.skipped_links), (3, 3), "{w:?}");
+    env.wait_event(|e| e.name() == "watches:added").await;
+    let ev = env.events_named("watches:added");
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert_eq!(
+        ev[0].payload(),
+        serde_json::json!({"watchId": w.id, "title": "Sample Saga", "count": 2, "skipped": 1})
+    );
+    env.wait_state("7011", ItemState::Completed).await;
+    env.wait_state("7013", ItemState::Completed).await;
+    // the second service's copy was not queued
+    assert!(env.items().iter().all(|i| i.file_id != "7012"));
+    // held links are judged again later: still held while their volume is there
+    let w = env.core.check_watch_now(w.id).await.unwrap();
+    assert_eq!((w.added_links, w.skipped_links), (3, 3), "{w:?}");
+    assert_eq!(env.items().len(), 3);
+    // and released when the volume is gone (the file and the list entry)
+    let it = env.item_by_file("7011");
+    env.core.remove_items(&[it.id], true).await.unwrap();
+    let w = env.core.check_watch_now(w.id).await.unwrap();
+    assert_eq!(w.skipped_links, 2, "{w:?}");
+    assert_eq!(env.items().len(), 3);
+    assert!(env.items().iter().any(|i| i.file_id == "7012"));
+}
+
+/// With the setting off, nothing of this applies.
+#[tokio::test]
+async fn duplicate_volumes_are_all_queued_when_the_setting_is_off() {
+    let (env, pages) = env_with_pages().await;
+    let mut s = env.core.get_settings();
+    s.skip_duplicate_volumes = false;
+    env.core.set_settings(s).unwrap();
+    add_file(&env, "7101", "[ServiceA] Sample Saga 第02巻.zip");
+    add_file(&env, "7102", "[ServiceB] Sample Saga 第02巻.zip");
+    pages.set("w", PageSpec::html(&page("Sample Saga", &["7101", "7102"])));
+    let w = env
+        .core
+        .add_watch(&pages.url("w"), &env.dest_str(), 15, true)
+        .await
+        .unwrap();
+    assert_eq!((w.added_links, w.skipped_links), (2, 0), "{w:?}");
+}
+
+/// A watch's packages follow the `packageSubfolder` setting.
+#[tokio::test]
+async fn a_watch_package_follows_the_package_folder_setting() {
+    let env = setup(Opts::default()).await;
+    let pages = start_pages().await;
+    add_file(&env, "7201", "Sample Saga 第01巻.zip");
+    pages.set(
+        "w",
+        PageSpec::html(&page("Sample Saga 第1-3巻 [Raw]", &["7201"])),
+    );
+    env.core
+        .add_watch(&pages.url("w"), &env.dest_str(), 15, true)
+        .await
+        .unwrap();
+    env.wait_state("7201", ItemState::Completed).await;
+    // the package is named after the clean page title
+    assert!(
+        env.dest()
+            .join("Sample Saga/Sample Saga 第01巻.zip")
+            .exists(),
+        "{:?}",
+        std::fs::read_dir(env.dest()).map(|r| r.flatten().map(|e| e.path()).collect::<Vec<_>>())
+    );
+    let env = setup(Opts {
+        tweak: Some(Box::new(|s| s.package_subfolder = false)),
+        ..Default::default()
+    })
+    .await;
+    let pages = start_pages().await;
+    add_file(&env, "7202", "Sample Saga 第01巻.zip");
+    pages.set("w", PageSpec::html(&page("Sample Saga", &["7202"])));
+    env.core
+        .add_watch(&pages.url("w"), &env.dest_str(), 15, true)
+        .await
+        .unwrap();
+    env.wait_state("7202", ItemState::Completed).await;
+    assert!(env.dest().join("Sample Saga 第01巻.zip").exists());
+}

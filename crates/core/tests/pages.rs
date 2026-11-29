@@ -694,3 +694,171 @@ async fn one_sided_brackets_and_counters_are_judged_by_size() {
         ]
     );
 }
+
+fn dups(res: &LinkCheckResult) -> Vec<(String, Option<String>)> {
+    res.links
+        .iter()
+        .map(|l| (l.file_id.clone(), l.duplicate_of.clone()))
+        .collect()
+}
+
+fn link_url(res: &LinkCheckResult, id: &str) -> String {
+    res.links
+        .iter()
+        .find(|l| l.file_id == id)
+        .unwrap()
+        .url
+        .clone()
+}
+
+/// The same volume under another service's tag: the first link that is online
+/// is kept, the others point at it.
+#[tokio::test]
+async fn duplicate_volumes_of_one_result_point_at_the_first_online_link() {
+    let env = setup(Opts::default()).await;
+    // 6101 is not on the server at all: offline, so it cannot be the keeper
+    for (id, name, seed) in [
+        ("6102", "[ServiceA] Sample Saga 第03巻.zip", 1u8),
+        ("6103", "[ServiceB] Sample Saga 第03巻 [Raw].zip", 2),
+        ("6104", "Sample Saga v03.zip", 3),
+        ("6105", "[ServiceA] Sample Saga 第04巻.zip", 4),
+        // not duplicates: edition marker, other part, another counter
+        ("6106", "[ServiceB] Sample Saga 第03巻 特装版.zip", 5),
+        ("6107", "[ServiceA] Sample Saga 第05巻.part1.rar", 6),
+        ("6108", "[ServiceB] Sample Saga 第05巻.part2.rar", 7),
+        ("6109", "[ServiceB] Sample Saga 第05巻.part1.rar", 8),
+        ("6110", "Sample Saga 第03巻 (1).zip", 9),
+        // weak and generic titles are never grouped
+        ("6111", "[ServiceA] Ab 3.zip", 10),
+        ("6112", "[ServiceB] Ab 3.zip", 11),
+        ("6113", "[ServiceA] book_01.zip", 12),
+        ("6114", "[ServiceB] book_01.zip", 13),
+        // no volume: not a "clear volume"
+        ("6115", "[ServiceA] Sample Tale.zip", 14),
+        ("6116", "[ServiceB] Sample Tale.zip", 15),
+    ] {
+        env.mock.state.add_file(id, name, payload(2000, seed));
+    }
+    let ids = [
+        "6101", "6102", "6103", "6104", "6105", "6106", "6107", "6108", "6109", "6110", "6111",
+        "6112", "6113", "6114", "6115", "6116",
+    ];
+    let text = ids
+        .iter()
+        .map(|i| rg(i, "x.zip"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let res = env.core.check_links(&text, None, true).await.unwrap();
+    let keeper = link_url(&res, "6102");
+    let got = dups(&res);
+    let d = |id: &str| got.iter().find(|(i, _)| i == id).unwrap().1.clone();
+    assert_eq!(res.links[0].status, LinkStatus::Offline);
+    assert_eq!(d("6101"), None);
+    assert_eq!(d("6102"), None);
+    assert_eq!(d("6103"), Some(keeper.clone()));
+    assert_eq!(d("6104"), Some(keeper.clone()));
+    assert_eq!(d("6105"), None);
+    for id in [
+        "6106", "6107", "6108", "6110", "6111", "6112", "6113", "6114", "6115", "6116",
+    ] {
+        assert_eq!(d(id), None, "{id}");
+    }
+    // the same part of a split archive from two services is a duplicate
+    assert_eq!(d("6109"), Some(link_url(&res, "6107")));
+    // with the setting off nothing is marked
+    let mut s = env.core.get_settings();
+    s.skip_duplicate_volumes = false;
+    env.core.set_settings(s).unwrap();
+    let res = env.core.check_links(&text, None, true).await.unwrap();
+    assert!(res.links.iter().all(|l| l.duplicate_of.is_none()));
+}
+
+/// A copy of a link that exists locally exists locally too, and a different
+/// bracket in front no longer keeps a clear volume apart from the file that
+/// is there; short titles and other cases keep the old rules.
+#[tokio::test]
+async fn another_services_name_of_a_volume_that_is_there_exists_locally() {
+    let env = setup(Opts::default()).await;
+    for (id, name, seed) in [
+        ("6201", "[ServiceB] Sample Saga 第05巻.zip", 1u8),
+        ("6202", "[ServiceC] Sample Saga 第05巻.zip", 2),
+        ("6203", "[ServiceB] Sample Saga 第06巻.zip", 3),
+        ("6204", "[ServiceB] 短編集.zip", 4),
+        ("6205", "[ServiceB] Sample Saga 第05巻 特装版.zip", 5),
+    ] {
+        env.mock.state.add_file(id, name, payload(2000, seed));
+    }
+    let dest = env.dest();
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(
+        dest.join("[ServiceA] Sample Saga 第05巻.zip"),
+        payload(2000, 9),
+    )
+    .unwrap();
+    std::fs::write(dest.join("[ServiceA] 短編集.zip"), payload(2000, 9)).unwrap();
+    let text = ["6201", "6202", "6203", "6204", "6205"]
+        .iter()
+        .map(|i| rg(i, "x.zip"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let got = |res: &LinkCheckResult| {
+        res.links
+            .iter()
+            .map(|l| (l.file_id.clone(), l.exists_locally))
+            .collect::<Vec<_>>()
+    };
+    let res = env
+        .core
+        .check_links(&text, Some(&env.dest_str()), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        got(&res),
+        vec![
+            ("6201".into(), true),
+            // a copy of a link that exists
+            ("6202".into(), true),
+            ("6203".into(), false),
+            // a short title: a different bracket keeps it apart (same size
+            // would not help: the brackets differ)
+            ("6204".into(), false),
+            // an edition marker stays distinguishing
+            ("6205".into(), false),
+        ]
+    );
+    // find_existing is the same local check
+    let keys: Vec<TitleKey> = ["[ServiceB] Sample Saga 第05巻.zip", "[ServiceB] 短編集.zip"]
+        .iter()
+        .map(|n| mydownloader_core::titlekey::title_key(n).unwrap())
+        .collect();
+    assert_eq!(
+        env.core
+            .find_existing(&env.dest_str(), keys.clone())
+            .await
+            .unwrap(),
+        vec![true, false]
+    );
+    // with the setting off: as before
+    let mut s = env.core.get_settings();
+    s.skip_duplicate_volumes = false;
+    env.core.set_settings(s).unwrap();
+    let res = env
+        .core
+        .check_links(&text, Some(&env.dest_str()), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        got(&res),
+        vec![
+            ("6201".into(), false),
+            ("6202".into(), false),
+            ("6203".into(), false),
+            ("6204".into(), false),
+            ("6205".into(), false),
+        ]
+    );
+    assert_eq!(
+        env.core.find_existing(&env.dest_str(), keys).await.unwrap(),
+        vec![false, false]
+    );
+}
