@@ -91,7 +91,7 @@ export function LoginDialog() {
           maxLength={8}
         />
       </Field>
-      <div className="grid grid-cols-[110px_minmax(0,1fr)] gap-x-3">
+      <div className="grid grid-cols-[128px_minmax(0,1fr)] gap-x-3">
         <span />
         <label className="flex items-center gap-2">
           <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />

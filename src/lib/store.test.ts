@@ -1,0 +1,119 @@
+import { describe, expect, it } from 'vitest';
+import { applyExtractEvent, applyProgressDelta, computeAgg, initialDownloads, replacePackages } from './store';
+import type { DownloadItem, DownloadPackage } from './types';
+
+const item = (id: number, packageId: number, over: Partial<DownloadItem> = {}): DownloadItem => ({
+  id,
+  packageId,
+  fileId: `f${id}`,
+  url: `https://rapidgator.net/file/f${id}`,
+  name: `file${id}.rar`,
+  relativeDir: '',
+  size: 1000,
+  downloaded: 0,
+  state: 'queued',
+  error: null,
+  speed: 0,
+  ...over,
+});
+const pkg = (id: number, items: DownloadItem[]): DownloadPackage => ({
+  id,
+  name: `pkg${id}`,
+  destDir: '/dl',
+  createdAt: 1,
+  hasPassword: false,
+  extractState: 'none',
+  extractProgress: 0,
+  extractError: null,
+  items,
+});
+
+const base = () =>
+  replacePackages(initialDownloads, [
+    pkg(1, [item(1, 1, { state: 'downloading', downloaded: 100, speed: 10 }), item(2, 1)]),
+    pkg(2, [item(3, 2, { state: 'completed', downloaded: 1000 })]),
+  ]);
+
+describe('replacePackages', () => {
+  it('normalises items and computes aggregates', () => {
+    const s = base();
+    expect(s.loaded).toBe(true);
+    expect(s.packages.map((p) => p.itemIds)).toEqual([[1, 2], [3]]);
+    expect(s.aggs[1]).toMatchObject({ size: 2000, downloaded: 100, speed: 10, status: 'downloading', total: 2 });
+    expect(s.aggs[2]!.status).toBe('completed');
+    expect(s.totalSpeed).toBe(10);
+  });
+  it('reuses identities when nothing changed', () => {
+    const s = base();
+    const again = replacePackages(s, [
+      pkg(1, [item(1, 1, { state: 'downloading', downloaded: 100, speed: 10 }), item(2, 1)]),
+      pkg(2, [item(3, 2, { state: 'completed', downloaded: 1000 })]),
+    ]);
+    expect(again.packages).toBe(s.packages);
+    expect(again.itemsById[1]).toBe(s.itemsById[1]);
+    expect(again.aggs[1]).toBe(s.aggs[1]);
+  });
+});
+
+describe('applyProgressDelta', () => {
+  it('updates only the touched items and their package aggregate', () => {
+    const s = base();
+    const n = applyProgressDelta(s, {
+      totalSpeed: 50,
+      items: [{ id: 1, downloaded: 400, speed: 50, state: 'downloading' }],
+    });
+    expect(n.itemsById[1]).toMatchObject({ downloaded: 400, speed: 50 });
+    expect(n.itemsById[2]).toBe(s.itemsById[2]);
+    expect(n.itemsById[3]).toBe(s.itemsById[3]);
+    expect(n.aggs[1]!.downloaded).toBe(400);
+    expect(n.aggs[2]).toBe(s.aggs[2]);
+    expect(n.packages).toBe(s.packages);
+    expect(n.totalSpeed).toBe(50);
+    // the input state is not mutated
+    expect(s.itemsById[1]!.downloaded).toBe(100);
+  });
+  it('applies state changes and ignores unknown ids', () => {
+    const s = base();
+    const n = applyProgressDelta(s, {
+      totalSpeed: 0,
+      items: [
+        { id: 1, downloaded: 1000, speed: 0, state: 'completed' },
+        { id: 999, downloaded: 1, speed: 1, state: 'downloading' },
+      ],
+    });
+    expect(n.itemsById[1]!.state).toBe('completed');
+    expect(n.itemsById[999]).toBeUndefined();
+    expect(n.aggs[1]!.counts.completed).toBe(1);
+    expect(n.aggs[1]!.status).toBe('queued');
+  });
+  it('returns the same state for an identical tick', () => {
+    const s = base();
+    const n = applyProgressDelta(s, { totalSpeed: s.totalSpeed, items: [{ id: 1, downloaded: 100, speed: 10, state: 'downloading' }] });
+    expect(n).toBe(s);
+  });
+});
+
+describe('applyExtractEvent', () => {
+  it('updates the package extraction fields and current file', () => {
+    const s = base();
+    const n = applyExtractEvent(s, { packageId: 2, state: 'extracting', progress: 0.5, currentFile: 'a.bin', error: null });
+    expect(n.packages[1]).toMatchObject({ extractState: 'extracting', extractProgress: 0.5 });
+    expect(n.packages[0]).toBe(s.packages[0]);
+    expect(n.extractFile[2]).toBe('a.bin');
+    expect(applyExtractEvent(s, { packageId: 77, state: 'done', progress: 1, currentFile: null, error: null })).toBe(s);
+  });
+});
+
+describe('computeAgg', () => {
+  it('derives the package status', () => {
+    const mk = (states: DownloadItem['state'][]) => {
+      const items = states.map((st, i) => item(i + 1, 1, { state: st }));
+      return computeAgg(items.map((i) => i.id), Object.fromEntries(items.map((i) => [i.id, i])));
+    };
+    expect(mk(['completed', 'completed']).status).toBe('completed');
+    expect(mk(['completed', 'failed']).status).toBe('failed');
+    expect(mk(['paused', 'paused']).status).toBe('paused');
+    expect(mk(['queued', 'paused']).status).toBe('queued');
+    expect(mk(['failed', 'downloading']).status).toBe('downloading');
+  });
+});

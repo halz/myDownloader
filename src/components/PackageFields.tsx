@@ -51,7 +51,7 @@ export function PackageFields({
           autoComplete="off"
         />
       </Field>
-      <div className="grid grid-cols-[110px_minmax(0,1fr)] gap-x-3">
+      <div className="grid grid-cols-[128px_minmax(0,1fr)] gap-x-3">
         <span />
         <label className="flex items-center gap-2">
           <input type="checkbox" checked={value.autoStart} onChange={(e) => onChange({ ...value, autoStart: e.target.checked })} />

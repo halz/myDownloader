@@ -165,8 +165,8 @@ export function AddLinksDialog() {
           <button type="button" className="btn" onClick={close}>
             {t('common.cancel')}
           </button>
-          {pending ? (
-            <button type="submit" className="btn btn-primary">
+          {pending || rows.length === 0 ? (
+            <button type="submit" className="btn btn-primary" disabled={!pending}>
               <Icon name="check" size={14} />
               {t('add.check')}
             </button>
@@ -218,7 +218,7 @@ export function AddLinksDialog() {
             <span className="text-right">{t('col.size')}</span>
             <span>{t('col.status')}</span>
           </div>
-          <div className="scroll-thin max-h-[220px] overflow-auto" role="table" aria-label={t('add.results')}>
+          <div className="scroll-thin max-h-[clamp(110px,26vh,300px)] overflow-auto" role="table" aria-label={t('add.results')}>
             {rows.map((r) => {
               const off = r.link.status === 'offline';
               return (

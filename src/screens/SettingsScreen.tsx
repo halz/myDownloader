@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { DirField, Icon, Spinner } from '../components/common';
 import { invoke } from '../lib/ipc';
-import { run, saveSettings } from '../lib/actions';
+import { logout, run, saveSettings } from '../lib/actions';
 import { daysUntil, formatBytes, formatDate } from '../lib/format';
 import { useT } from '../lib/i18n';
 import { useApp } from '../lib/store';
@@ -85,9 +85,15 @@ export function SettingsScreen() {
   };
 
   const check = (k: 'speedLimitEnabled' | 'autoStart' | 'verifyMd5' | 'clipboardMonitor' | 'autoExtract' | 'extractToSubfolder' | 'deleteArchivesAfterExtract' | 'notifyOnComplete' | 'apiLog', label: string, hint?: string) => (
-    <Row label={label} hint={hint} htmlFor={`s-${k}`}>
-      <input id={`s-${k}`} type="checkbox" checked={draft[k]} onChange={(e) => set(k, e.target.checked)} />
-    </Row>
+    <div className="border-b border-line/60 py-2 last:border-b-0">
+      <label className="flex items-start gap-3">
+        <input className="mt-[2px]" type="checkbox" checked={draft[k]} onChange={(e) => set(k, e.target.checked)} />
+        <span>
+          {label}
+          {hint && <span className="block text-[12px] text-muted">{hint}</span>}
+        </span>
+      </label>
+    </div>
   );
 
   return (
@@ -97,7 +103,7 @@ export function SettingsScreen() {
           <Group title={t('settings.account')}>
             <Row label={account?.loggedIn ? (account.email ?? '') : t('account.loggedOut')} hint={account?.loggedIn ? accountHint(account, t) : undefined}>
               {account?.loggedIn ? (
-                <button className="btn" onClick={() => void run(() => invoke('logout'))}>
+                <button className="btn" onClick={() => void logout()}>
                   {t('settings.logout')}
                 </button>
               ) : (

@@ -40,7 +40,7 @@ function emit<K extends keyof Events>(name: K, payload: Events[K]) {
 
 const params = new URLSearchParams(typeof location !== 'undefined' ? location.search : '');
 const speedMul = Number(params.get('speed')) || 1;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms / Math.min(speedMul, 4)));
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms / Math.max(1, Math.min(speedMul, 4))));
 const now = () => Math.floor(Date.now() / 1000);
 
 // ------------------------------------------------------------------ state
@@ -221,7 +221,6 @@ function itemBase(id: number): number {
 }
 
 function tick() {
-  const dt = 0.25 * speedMul;
   let structural = false;
   const changed = new Map<number, DownloadItem>();
   const all = packages.flatMap((p) => p.items);

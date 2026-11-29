@@ -1,7 +1,7 @@
 //! Rapidgator API v2 client: envelope handling, retries, redacted API log.
 
 use crate::util::{de_bool, de_i64, de_opt_i64, de_opt_string, de_string, de_u64};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::Write;
 use std::path::PathBuf;
@@ -292,7 +292,7 @@ struct Envelope {
 
 // ------------------------------------------------------------- models
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Traffic {
     #[serde(default, deserialize_with = "de_opt_i64")]
     pub total: Option<i64>,
@@ -300,7 +300,7 @@ pub struct Traffic {
     pub left: Option<i64>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UserInfo {
     #[serde(default, deserialize_with = "de_string")]
     pub email: String,

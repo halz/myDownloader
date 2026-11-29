@@ -61,6 +61,14 @@ export async function saveSettings(patch: Partial<import('./types').Settings>): 
   }
 }
 
+/** Logs out and shows the login dialog (whether or not the backend emits `account:changed`). */
+export async function logout(): Promise<void> {
+  if (!(await run(() => invoke('logout')))) return;
+  const a = await invoke('get_account').catch(() => null);
+  if (a) useApp.getState().setAccount(a);
+  if (!a || !a.loggedIn) useUi.getState().openLogin();
+}
+
 /** Loads initial state and subscribes to backend events. Returns the cleanup function. */
 export async function initApp(): Promise<() => void> {
   const app = useApp.getState();
@@ -80,6 +88,7 @@ export async function initApp(): Promise<() => void> {
     await listen('account:changed', (a) => {
       useApp.getState().setAccount(a);
       if (a.loggedIn) useUi.getState().closeLogin();
+      else if (!useUi.getState().login.open) useUi.getState().openLogin();
     }),
     await listen('auth:required', (ev) => {
       useUi.getState().openLogin(ev.message, useApp.getState().account?.email ?? null);

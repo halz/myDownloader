@@ -380,7 +380,7 @@ export function DirField({
 
 export function Field({ label, htmlFor, children, hint }: { label: string; htmlFor?: string; children: ReactNode; hint?: string }) {
   return (
-    <div className="mb-3 grid grid-cols-[110px_minmax(0,1fr)] items-start gap-x-3 gap-y-1">
+    <div className="mb-3 grid grid-cols-[128px_minmax(0,1fr)] items-start gap-x-3 gap-y-1">
       <label htmlFor={htmlFor} className="pt-1.5 text-muted">
         {label}
       </label>

@@ -14,7 +14,7 @@ import type { DownloadItem } from '../lib/types';
 
 const ROW_H = 32;
 const OVERSCAN = 8;
-const GRID = 'grid grid-cols-[minmax(0,1fr)_72px_150px_76px_58px_112px] items-center gap-x-3 px-3';
+const GRID = 'grid grid-cols-[minmax(0,1fr)_68px_128px_74px_52px_108px] items-center gap-x-3 px-3';
 
 type Row = { key: string; kind: 'pkg'; pkg: PkgMeta } | { key: string; kind: 'item'; id: number; pkgId: number };
 
@@ -445,7 +445,10 @@ export function DownloadsScreen() {
       {confirm && (
         <ConfirmDialog
           title={t('dl.delete.title')}
-          message={t('dl.delete.message', { p: confirm.packageIds.length, i: confirm.itemIds.length })}
+          message={t(
+            confirm.itemIds.length === 0 ? 'dl.delete.messagePkgs' : confirm.packageIds.length === 0 ? 'dl.delete.messageItems' : 'dl.delete.messageBoth',
+            { p: confirm.packageIds.length, i: confirm.itemIds.length },
+          )}
           checkbox={t('dl.delete.files')}
           confirmLabel={t('dl.delete')}
           danger

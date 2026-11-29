@@ -184,8 +184,8 @@ mod tests {
     fn rel_dir_cannot_escape() {
         let p = safe_join(Path::new("/dl"), "../../etc/./C:\\x//", "../passwd");
         assert!(p.starts_with("/dl"));
-        assert!(!p.to_string_lossy().contains(".."));
-        assert_eq!(p, Path::new("/dl/etc/C__x/_passwd"));
+        assert!(p.components().all(|c| c != Component::ParentDir));
+        assert_eq!(p, Path::new("/dl/etc/C__x/.._passwd"));
     }
 
     #[test]

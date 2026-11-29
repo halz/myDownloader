@@ -22,22 +22,23 @@ function Sidebar() {
   const route = useUi((s) => s.route);
   const setRoute = useUi((s) => s.setRoute);
   return (
-    <nav className="flex w-[164px] shrink-0 flex-col gap-0.5 border-r border-line bg-surface2 p-2" aria-label="Main">
-      <div className="mb-2 flex items-center gap-2 px-2 py-1.5 font-semibold">
+    <nav className="flex w-[164px] shrink-0 flex-col gap-0.5 border-r border-line bg-surface2 p-2 max-[1100px]:w-[52px]" aria-label="Main">
+      <div className="mb-2 flex items-center gap-2 px-1 py-1.5 font-semibold">
         <span className="flex h-6 w-6 items-center justify-center rounded-md bg-accent text-accent-fg">
           <Icon name="download" size={14} />
         </span>
-        myDownloader
+        <span className="max-[1100px]:hidden">myDownloader</span>
       </div>
       {NAV.map((n) => (
         <button
           key={n.route}
           onClick={() => setRoute(n.route)}
           aria-current={route === n.route ? 'page' : undefined}
-          className={`flex items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left ${route === n.route ? 'bg-accent-bg font-semibold text-accent' : 'hover:bg-hover'}`}
+          title={t(n.key)}
+          className={`flex items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left max-[1100px]:justify-center max-[1100px]:px-0 ${route === n.route ? 'bg-accent-bg font-semibold text-accent' : 'hover:bg-hover'}`}
         >
           <Icon name={n.icon} size={16} />
-          {t(n.key)}
+          <span className="max-[1100px]:sr-only">{t(n.key)}</span>
         </button>
       ))}
     </nav>
@@ -56,14 +57,14 @@ function Header() {
   return (
     <header className="flex h-11 shrink-0 items-center gap-4 border-b border-line bg-surface px-3">
       <button
-        className="flex min-w-0 items-center gap-2 rounded-md px-1.5 py-1 hover:bg-hover"
+        className="flex min-w-0 shrink items-center gap-2 rounded-md px-1.5 py-1 hover:bg-hover"
         onClick={() => (account?.loggedIn ? setRoute('settings') : openLogin())}
         title={t('header.account')}
       >
         <Icon name="user" size={16} className="text-muted" />
         {account?.loggedIn ? (
           <span className="flex min-w-0 items-center gap-2">
-            <span className="selectable truncate font-medium">{account.email}</span>
+            <span className="selectable max-w-[220px] truncate font-medium max-[1000px]:max-w-[150px]">{account.email}</span>
             {account.isPremium ? (
               <span className="badge bg-ok-bg text-ok">
                 <Icon name="check" size={11} />
@@ -81,7 +82,7 @@ function Header() {
         )}
       </button>
       {account?.loggedIn && (
-        <div className="flex min-w-0 items-center gap-4 text-[12px] text-muted tnum max-[1080px]:hidden">
+        <div className="flex shrink-0 items-center gap-4 whitespace-nowrap text-[12px] text-muted tnum max-[1000px]:gap-3">
           {account.premiumEndTime && (
             <span title={t('account.premiumExpiry')}>
               {t('account.until', { date: formatDate(account.premiumEndTime), days: daysUntil(account.premiumEndTime) })}
