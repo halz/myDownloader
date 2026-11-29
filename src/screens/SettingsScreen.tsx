@@ -1,36 +1,17 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { DirField, Icon, Spinner } from '../components/common';
+import { AiGroup } from '../components/AiGroup';
+import { RulesGroup } from '../components/RulesGroup';
+import { Group, Row } from '../components/SettingsParts';
+import { validateSettings } from '../lib/rules';
 import { invoke } from '../lib/ipc';
-import { logout, run, saveSettings } from '../lib/actions';
+import { logout, run, saveSettings, trySaveSettings } from '../lib/actions';
 import { daysUntil, formatBytes, formatDate } from '../lib/format';
 import { useT } from '../lib/i18n';
 import { useApp } from '../lib/store';
 import { useUi } from '../lib/ui';
 import type { AccountState, Language, Settings } from '../lib/types';
 import type { TFn } from '../lib/i18n';
-
-function Group({ title, children }: { title: string; children: ReactNode }) {
-  return (
-    <section className="mb-4 rounded-lg border border-line bg-surface">
-      <h3 className="m-0 border-b border-line px-4 py-2 text-[13px] font-semibold">{title}</h3>
-      <div className="px-4 py-2">{children}</div>
-    </section>
-  );
-}
-
-function Row({ label, hint, children, htmlFor }: { label: string; hint?: string; children: ReactNode; htmlFor?: string }) {
-  return (
-    <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,340px)] items-center gap-x-6 gap-y-0.5 border-b border-line/60 py-2 last:border-b-0 max-[1000px]:grid-cols-1">
-      <div className="min-w-0">
-        <label htmlFor={htmlFor} className="block">
-          {label}
-        </label>
-        {hint && <div className="text-[12px] text-muted">{hint}</div>}
-      </div>
-      <div className="min-w-0">{children}</div>
-    </div>
-  );
-}
 
 export function SettingsScreen() {
   const t = useT();
@@ -41,6 +22,7 @@ export function SettingsScreen() {
   const [draft, setDraft] = useState<Settings | null>(saved);
   const [busy, setBusy] = useState(false);
   const [newPw, setNewPw] = useState('');
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   const prevSaved = useRef(saved);
   useEffect(() => {
@@ -52,18 +34,33 @@ export function SettingsScreen() {
   if (!draft || !saved) return <div className="p-6 text-muted">{t('common.loading')}</div>;
   const set = <K extends keyof Settings>(k: K, v: Settings[K]) => setDraft({ ...draft, [k]: v });
   const dirty = JSON.stringify(draft) !== JSON.stringify(saved);
+  const validation = validateSettings(draft);
 
   const clampInt = (v: string, min: number, max: number, fallback: number) => {
     const n = Math.round(Number(v));
     return Number.isFinite(n) && v !== '' ? Math.max(min, Math.min(max, n)) : fallback;
   };
 
-  const save = async () => {
+  /** Saves the draft; invalid input is never sent, a backend rejection is shown inline. */
+  const persist = async (): Promise<boolean> => {
+    if (!validation.ok) {
+      setSaveError(t('settings.invalid'));
+      return false;
+    }
     setBusy(true);
-    const ok = await saveSettings(draft);
+    setSaveError(null);
+    const err = await trySaveSettings(draft);
     setBusy(false);
-    if (ok) toast('success', t('settings.saved'));
+    if (err) {
+      setSaveError(t('settings.rejected', { error: err }));
+      return false;
+    }
+    return true;
   };
+  const save = async () => {
+    if (await persist()) toast('success', t('settings.saved'));
+  };
+  const ensureSaved = async () => (dirty ? persist() : true);
 
   const setLanguage = async (language: Language) => {
     setDraft({ ...draft, language });
@@ -84,7 +81,7 @@ export function SettingsScreen() {
     set('extractPasswords', a);
   };
 
-  const check = (k: 'speedLimitEnabled' | 'autoStart' | 'verifyMd5' | 'clipboardMonitor' | 'autoExtract' | 'extractToSubfolder' | 'deleteArchivesAfterExtract' | 'notifyOnComplete' | 'apiLog', label: string, hint?: string) => (
+  const check = (k: 'speedLimitEnabled' | 'autoStart' | 'verifyMd5' | 'clipboardMonitor' | 'autoExtract' | 'extractToSubfolder' | 'deleteArchivesAfterExtract' | 'notifyOnComplete' | 'apiLog' | 'skipExisting' | 'packageNameFromPageTitle' | 'groupByWorkTitle', label: string, hint?: string) => (
     <div className="border-b border-line/60 py-2 last:border-b-0">
       <label className="flex items-start gap-3">
         <input className="mt-[2px]" type="checkbox" checked={draft[k]} onChange={(e) => set(k, e.target.checked)} />
@@ -145,6 +142,16 @@ export function SettingsScreen() {
               </div>
             </Row>
           </Group>
+
+          <Group title={t('settings.group.existing')}>
+            {check('skipExisting', t('settings.skipExisting'), t('settings.skipExistingHint'))}
+            {check('packageNameFromPageTitle', t('settings.packageNameFromPageTitle'), t('settings.packageNameFromPageTitleHint'))}
+            {check('groupByWorkTitle', t('settings.groupByWorkTitle'), t('settings.groupByWorkTitleHint'))}
+          </Group>
+
+          <RulesGroup rules={draft.folderRules} onChange={(r) => set('folderRules', r)} recent={draft.recentDestDirs} errors={validation.rules} />
+
+          <AiGroup ai={draft.ai} onChange={(a) => set('ai', a)} recent={draft.recentDestDirs} errors={validation.ai} ensureSaved={ensureSaved} />
 
           <Group title={t('settings.group.clipboard')}>{check('clipboardMonitor', t('settings.clipboardMonitor'), t('settings.clipboardMonitorHint'))}</Group>
 
@@ -219,13 +226,13 @@ export function SettingsScreen() {
       </div>
 
       <div className="flex items-center justify-end gap-2 border-t border-line bg-surface px-4 py-2">
-        <span className={`mr-auto text-[12px] ${dirty ? 'text-warn' : 'text-muted'}`} role="status">
-          {dirty ? t('settings.unsaved') : ''}
+        <span className={`mr-auto min-w-0 truncate text-[12px] ${saveError || !validation.ok ? 'text-err' : dirty ? 'text-warn' : 'text-muted'}`} role="status" title={saveError ?? undefined} data-testid="settings-status">
+          {saveError ?? (!validation.ok && dirty ? t('settings.invalid') : dirty ? t('settings.unsaved') : '')}
         </span>
-        <button className="btn" disabled={!dirty || busy} onClick={() => setDraft(saved)}>
+        <button className="btn" disabled={!dirty || busy} onClick={() => { setDraft(saved); setSaveError(null); }}>
           {t('settings.revert')}
         </button>
-        <button className="btn btn-primary" disabled={!dirty || busy} onClick={() => void save()}>
+        <button className="btn btn-primary" disabled={!dirty || busy || !validation.ok} onClick={() => void save()}>
           {busy ? <Spinner /> : <Icon name="check" size={14} />}
           {t('settings.save')}
         </button>

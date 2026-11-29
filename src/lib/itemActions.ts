@@ -17,3 +17,9 @@ export const retryableIds = (items: readonly DownloadItem[]): number[] => items.
 /** True for a finished file that is shown as 未検証: verification is on but this file was not checked. */
 export const isUnverified = (i: Pick<DownloadItem, 'state' | 'verified'>, verifyMd5: boolean): boolean =>
   verifyMd5 && i.state === 'completed' && !i.verified;
+
+/** AI step failed: the file waits in the staging folder and can be retried or finished by hand. */
+export const isAiRetryable = (i: Pick<DownloadItem, 'aiState'>): boolean => i.aiState === 'failed';
+export const aiRetryableIds = (items: readonly DownloadItem[]): number[] => items.filter(isAiRetryable).map((i) => i.id);
+/** Finishing by hand makes sense for failed files and for ones still waiting. */
+export const isAiResolvable = (i: Pick<DownloadItem, 'aiState'>): boolean => i.aiState === 'failed' || i.aiState === 'pending';

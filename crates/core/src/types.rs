@@ -102,6 +102,40 @@ pub struct DownloadItem {
     pub speed: u64,
     /// True once the finished file's MD5 matched the hash from the API.
     pub verified: bool,
+    pub ai_state: AiState,
+    pub ai_error: Option<String>,
+}
+
+/// Cover-based renaming of an item; see `AiState` in `types.ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AiState {
+    None,
+    Pending,
+    Processing,
+    Done,
+    Failed,
+}
+
+impl AiState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AiState::None => "none",
+            AiState::Pending => "pending",
+            AiState::Processing => "processing",
+            AiState::Done => "done",
+            AiState::Failed => "failed",
+        }
+    }
+    pub fn parse(s: &str) -> AiState {
+        match s {
+            "pending" => AiState::Pending,
+            "processing" => AiState::Processing,
+            "done" => AiState::Done,
+            "failed" => AiState::Failed,
+            _ => AiState::None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -136,6 +170,133 @@ pub struct CheckedLink {
     pub status: LinkStatus,
     pub relative_dir: String,
     pub error: Option<String>,
+    pub source_url: Option<String>,
+    pub title_key: Option<TitleKey>,
+    pub exists_locally: bool,
+}
+
+/// What a file "is", independent of how it is named.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TitleKey {
+    pub title: String,
+    pub volume: String,
+}
+
+/// A web page that was read for links.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageInfo {
+    pub url: String,
+    pub title: String,
+    pub clean_title: String,
+    pub link_count: u32,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkCheckResult {
+    pub links: Vec<CheckedLink>,
+    pub pages: Vec<PageInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchPage {
+    pub id: i64,
+    pub url: String,
+    pub title: String,
+    pub interval_minutes: u32,
+    pub dest_dir: String,
+    pub enabled: bool,
+    pub last_checked_at: Option<i64>,
+    pub last_added_at: Option<i64>,
+    pub last_error: Option<String>,
+    pub known_links: u32,
+    pub added_links: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RuleField {
+    FileName,
+    WorkTitle,
+    PackageName,
+    Extension,
+    SourceUrl,
+    Author,
+    Publisher,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RuleOp {
+    Contains,
+    Equals,
+    StartsWith,
+    EndsWith,
+    Regex,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleCondition {
+    pub field: RuleField,
+    pub op: RuleOp,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderRule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub conditions: Vec<RuleCondition>,
+    pub dest_dir: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProvider {
+    Anthropic,
+    OpenaiCompatible,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiSettings {
+    pub enabled: bool,
+    pub provider: AiProvider,
+    pub anthropic_model: String,
+    pub openai_base_url: String,
+    pub openai_model: String,
+    pub staging_dir: String,
+    pub rename_template: String,
+    pub rename_template_no_volume: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiKeyStatus {
+    pub anthropic: bool,
+    pub openai_compatible: bool,
+}
+
+/// What the AI read from a cover.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookInfo {
+    pub title: String,
+    #[serde(default)]
+    pub volume: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub publisher: String,
+    #[serde(default)]
+    pub confidence: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -147,6 +308,8 @@ pub struct NewLink {
     pub size: Option<u64>,
     #[serde(default)]
     pub relative_dir: String,
+    #[serde(default)]
+    pub source_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -243,12 +406,16 @@ pub struct Settings {
     pub notify_on_complete: bool,
     pub api_log: bool,
     pub language: Language,
+    pub skip_existing: bool,
+    pub package_name_from_page_title: bool,
+    pub group_by_work_title: bool,
+    pub folder_rules: Vec<FolderRule>,
+    pub ai: AiSettings,
 }
 
 impl Settings {
     pub fn with_defaults(default_dest_dir: String) -> Settings {
         Settings {
-            default_dest_dir,
             recent_dest_dirs: vec![],
             max_concurrent_downloads: 3,
             connections_per_file: 1,
@@ -264,6 +431,24 @@ impl Settings {
             notify_on_complete: true,
             api_log: false,
             language: Language::Ja,
+            skip_existing: true,
+            package_name_from_page_title: true,
+            group_by_work_title: false,
+            folder_rules: vec![],
+            ai: AiSettings {
+                enabled: false,
+                provider: AiProvider::Anthropic,
+                anthropic_model: "claude-opus-5-5".into(),
+                openai_base_url: "https://api.openai.com/v1".into(),
+                openai_model: String::new(),
+                staging_dir: std::path::Path::new(&default_dest_dir)
+                    .join("_AI未処理")
+                    .to_string_lossy()
+                    .into_owned(),
+                rename_template: "{title} 第{volume2}巻".into(),
+                rename_template_no_volume: "{title}".into(),
+            },
+            default_dest_dir,
         }
     }
 
@@ -365,6 +550,18 @@ pub enum CoreEvent {
     ApiStatus(ApiStatus),
     #[serde(rename = "auth:required")]
     AuthRequired(AuthRequiredEvent),
+    #[serde(rename = "watches:changed")]
+    WatchesChanged,
+    #[serde(rename = "watches:added")]
+    WatchesAdded(WatchesAddedEvent),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchesAddedEvent {
+    pub watch_id: i64,
+    pub title: String,
+    pub count: u32,
 }
 
 impl CoreEvent {
@@ -379,6 +576,8 @@ impl CoreEvent {
             CoreEvent::AccountChanged(_) => "account:changed",
             CoreEvent::ApiStatus(_) => "api:status",
             CoreEvent::AuthRequired(_) => "auth:required",
+            CoreEvent::WatchesChanged => "watches:changed",
+            CoreEvent::WatchesAdded(_) => "watches:added",
         }
     }
 

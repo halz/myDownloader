@@ -29,6 +29,27 @@ export async function refreshPackages(): Promise<void> {
   }
 }
 
+let wInflight = false;
+let wDirty = false;
+/** Refetches `list_watches` (coalescing bursts of `watches:changed`). */
+export async function refreshWatches(): Promise<void> {
+  if (wInflight) {
+    wDirty = true;
+    return;
+  }
+  wInflight = true;
+  try {
+    do {
+      wDirty = false;
+      useApp.getState().setWatches(await invoke('list_watches'));
+    } while (wDirty);
+  } catch (e) {
+    toastError(e);
+  } finally {
+    wInflight = false;
+  }
+}
+
 export async function refreshSettings(): Promise<void> {
   try {
     useApp.getState().setSettings(await invoke('get_settings'));
@@ -61,6 +82,16 @@ export async function saveSettings(patch: Partial<import('./types').Settings>): 
   }
 }
 
+/** Saves a full settings object; returns null on success or the backend's error text (nothing is saved then). */
+export async function trySaveSettings(settings: import('./types').Settings): Promise<string | null> {
+  try {
+    useApp.getState().setSettings(await invoke('set_settings', { settings }));
+    return null;
+  } catch (e) {
+    return errorMessage(e);
+  }
+}
+
 /** Logs out and shows the login dialog (whether or not the backend emits `account:changed`). */
 export async function logout(): Promise<void> {
   if (!(await run(() => invoke('logout')))) return;
@@ -90,6 +121,11 @@ export async function initApp(): Promise<() => void> {
       if (a.loggedIn) useUi.getState().closeLogin();
       else if (!useUi.getState().login.open) useUi.getState().openLogin();
     }),
+    await listen('watches:changed', () => void refreshWatches()),
+    await listen('watches:added', (ev) => {
+      useUi.getState().toast('info', tr('watch.added.toast', { title: ev.title, n: ev.count }));
+      void refreshPackages();
+    }),
     await listen('api:status', (st) => useApp.getState().setApiStatus(st)),
     await listen('auth:required', (ev) => {
       useUi.getState().openLogin(ev.message, useApp.getState().account?.email ?? null);
@@ -105,6 +141,7 @@ export async function initApp(): Promise<() => void> {
       })
       .catch(toastError),
     refreshPackages(),
+    refreshWatches(),
     invoke('get_api_status')
       .then((st) => {
         // an `api:status` event that arrived meanwhile is newer than this answer

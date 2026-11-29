@@ -61,7 +61,7 @@ fn entry_mtime<R: std::io::Read>(e: &zip::read::ZipFile<'_, R>) -> Option<System
     )
 }
 
-fn map_open_err(e: ZipError, set: &ArchiveSet) -> ExtractError {
+pub(crate) fn map_open_err(e: ZipError, set: &ArchiveSet) -> ExtractError {
     match e {
         ZipError::Io(e) => ExtractError::Io(e),
         ZipError::InvalidArchive(msg) => {
@@ -81,6 +81,20 @@ fn map_open_err(e: ZipError, set: &ArchiveSet) -> ExtractError {
         }
         ZipError::UnsupportedArchive(msg) => ExtractError::Unsupported(msg.to_string()),
         other => ExtractError::Corrupt(other.to_string()),
+    }
+}
+
+/// Maps a failure to open one entry (wrong / missing password, unsupported
+/// method, damage).
+pub(crate) fn map_entry_err(e: ZipError, name: &str) -> ExtractError {
+    match e {
+        ZipError::InvalidPassword => ExtractError::WrongPassword,
+        ZipError::UnsupportedArchive(m) if m == ZipError::PASSWORD_REQUIRED => {
+            ExtractError::WrongPassword
+        }
+        ZipError::UnsupportedArchive(m) => ExtractError::Unsupported(format!("{name}: {m}")),
+        ZipError::Io(e) => ExtractError::Io(e),
+        e => ExtractError::Corrupt(format!("{name}: {e}")),
     }
 }
 
@@ -142,15 +156,7 @@ pub(crate) fn extract(
         };
         let mut file = match opened {
             Ok(f) => f,
-            Err(ZipError::InvalidPassword) => return Err(ExtractError::WrongPassword),
-            Err(ZipError::UnsupportedArchive(m)) if m == ZipError::PASSWORD_REQUIRED => {
-                return Err(ExtractError::WrongPassword)
-            }
-            Err(ZipError::UnsupportedArchive(m)) => {
-                return Err(ExtractError::Unsupported(format!("{}: {m}", p.name)))
-            }
-            Err(ZipError::Io(e)) => return Err(ExtractError::Io(e)),
-            Err(e) => return Err(ExtractError::Corrupt(format!("{}: {e}", p.name))),
+            Err(e) => return Err(map_entry_err(e, &p.name)),
         };
         match ctx.write_file(&rel, &mut file, p.mtime) {
             Ok(_) => {

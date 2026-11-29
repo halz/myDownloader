@@ -8,6 +8,7 @@ import type {
   ItemState,
   ProgressEvent,
   Settings,
+  WatchPage,
 } from './types';
 
 /** A package without its items; items live in `itemsById` so progress ticks touch only what changed. */
@@ -77,7 +78,9 @@ function itemEqual(a: DownloadItem, b: DownloadItem): boolean {
     a.state === b.state &&
     a.error === b.error &&
     a.speed === b.speed &&
-    a.verified === b.verified
+    a.verified === b.verified &&
+    a.aiState === b.aiState &&
+    a.aiError === b.aiError
   );
 }
 
@@ -185,6 +188,20 @@ export function applyExtractEvent(prev: DownloadsState, ev: ExtractEvent): Downl
   return { ...prev, packages, extractFile: { ...prev.extractFile, [ev.packageId]: ev.currentFile } };
 }
 
+function watchEqual(a: WatchPage, b: WatchPage): boolean {
+  return (Object.keys(a) as (keyof WatchPage)[]).every((k) => a[k] === b[k]) && Object.keys(a).length === Object.keys(b).length;
+}
+
+/** Pure: replaces the watch list, keeping the identity of entries that did not change. */
+export function replaceWatches(prev: WatchPage[] | null, list: WatchPage[]): WatchPage[] {
+  if (!prev) return list;
+  const out = list.map((w) => {
+    const old = prev.find((x) => x.id === w.id);
+    return old && watchEqual(old, w) ? old : w;
+  });
+  return out.length === prev.length && out.every((w, i) => w === prev[i]) ? prev : out;
+}
+
 export function apiStatusEqual(a: ApiStatus | null, b: ApiStatus | null): boolean {
   return a === b || (!!a && !!b && a.available === b.available && a.message === b.message && a.retryAt === b.retryAt);
 }
@@ -194,6 +211,9 @@ interface AppState extends DownloadsState {
   settings: Settings | null;
   /** Rapidgator API hold; null until loaded. The banner shows while `available` is false. */
   apiStatus: ApiStatus | null;
+  /** Watched pages; null until loaded. */
+  watches: WatchPage[] | null;
+  setWatches: (list: WatchPage[]) => void;
   setApiStatus: (s: ApiStatus) => void;
   setAccount: (a: AccountState) => void;
   setSettings: (s: Settings) => void;
@@ -207,6 +227,8 @@ export const useApp = create<AppState>((set) => ({
   account: null,
   settings: null,
   apiStatus: null,
+  watches: null,
+  setWatches: (list) => set((s) => ({ watches: replaceWatches(s.watches, list) })),
   setApiStatus: (apiStatus) => set((s) => (apiStatusEqual(s.apiStatus, apiStatus) ? s : { apiStatus })),
   setAccount: (account) => set({ account }),
   setSettings: (settings) => set({ settings }),

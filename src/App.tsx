@@ -8,12 +8,15 @@ import { useT } from './lib/i18n';
 import { useApp } from './lib/store';
 import { useUi, type Route } from './lib/ui';
 import { DownloadsScreen } from './screens/DownloadsScreen';
+import { WatchDialog } from './components/WatchDialog';
+import { WatchesScreen } from './screens/WatchesScreen';
 import { MyFilesScreen } from './screens/MyFilesScreen';
 import { SettingsScreen } from './screens/SettingsScreen';
 
-const NAV: { route: Route; icon: IconName; key: 'nav.downloads' | 'nav.files' | 'nav.settings' }[] = [
+const NAV: { route: Route; icon: IconName; key: 'nav.downloads' | 'nav.files' | 'nav.watches' | 'nav.settings' }[] = [
   { route: 'downloads', icon: 'download', key: 'nav.downloads' },
   { route: 'files', icon: 'cloud', key: 'nav.files' },
+  { route: 'watches', icon: 'eye', key: 'nav.watches' },
   { route: 'settings', icon: 'settings', key: 'nav.settings' },
 ];
 
@@ -118,6 +121,7 @@ export function App() {
   const route = useUi((s) => s.route);
   const loginOpen = useUi((s) => s.login.open);
   const addOpen = useUi((s) => s.addLinks.open);
+  const watchOpen = useUi((s) => s.watchDialog.open);
   const lang = useApp((s) => s.settings?.language ?? 'ja');
 
   useEffect(() => {
@@ -139,13 +143,15 @@ export function App() {
       <Sidebar />
       <div className="flex min-w-0 flex-1 flex-col">
         <Header />
-        <main className="min-h-0 flex-1" aria-hidden={loginOpen || addOpen}>
+        <main className="min-h-0 flex-1" aria-hidden={loginOpen || addOpen || watchOpen}>
           {route === 'downloads' && <DownloadsScreen />}
           {route === 'files' && <MyFilesScreen />}
+          {route === 'watches' && <WatchesScreen />}
           {route === 'settings' && <SettingsScreen />}
         </main>
       </div>
       {addOpen && <AddLinksDialog />}
+      {watchOpen && <WatchDialog />}
       {loginOpen && <LoginDialog />}
       <ToastHost />
     </div>

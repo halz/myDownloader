@@ -20,7 +20,7 @@ fn missing_next(set: &ArchiveSet) -> ExtractError {
     }
 }
 
-fn map_err(
+pub(crate) fn map_err(
     e: UnrarError,
     set: &ArchiveSet,
     entry_encrypted: bool,
@@ -41,7 +41,7 @@ fn map_err(
 }
 
 /// An attribute value that marks a unix symbolic link (mode `S_IFLNK`).
-fn is_symlink(attr: u32, is_dir: bool) -> bool {
+pub(crate) fn is_symlink(attr: u32, is_dir: bool) -> bool {
     !is_dir && attr & 0xF000 == 0xA000 && attr & 0x10 == 0
 }
 

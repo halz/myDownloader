@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 
-export type Route = 'downloads' | 'files' | 'settings';
+export type Route = 'downloads' | 'files' | 'watches' | 'settings';
 export type ToastKind = 'info' | 'success' | 'error';
 export interface Toast {
   id: number;
@@ -23,6 +23,11 @@ interface UiState {
   openLogin: (message?: string | null, email?: string | null) => void;
   closeLogin: () => void;
 
+  /** Add/edit watch dialog. `editId` edits an existing watch; `prefill` seeds a new one. */
+  watchDialog: { open: boolean; editId: number | null; prefill: { url: string; destDir: string } | null };
+  openWatchDialog: (o?: { editId?: number; prefill?: { url: string; destDir: string } }) => void;
+  closeWatchDialog: () => void;
+
   addLinks: { open: boolean; incoming: IncomingLinks[] };
   openAddLinks: (text?: string, auto?: boolean) => void;
   consumeIncoming: (ids: number[]) => void;
@@ -42,6 +47,10 @@ export const useUi = create<UiState>((set, get) => ({
   login: { open: false, message: null, email: null },
   openLogin: (message = null, email = null) => set({ login: { open: true, message, email } }),
   closeLogin: () => set({ login: { open: false, message: null, email: null } }),
+
+  watchDialog: { open: false, editId: null, prefill: null },
+  openWatchDialog: (o = {}) => set({ watchDialog: { open: true, editId: o.editId ?? null, prefill: o.prefill ?? null } }),
+  closeWatchDialog: () => set({ watchDialog: { open: false, editId: null, prefill: null } }),
 
   addLinks: { open: false, incoming: [] },
   openAddLinks: (text, auto = false) =>

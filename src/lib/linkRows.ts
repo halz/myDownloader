@@ -1,0 +1,91 @@
+import type { CheckedLink, PageInfo } from './types';
+import { derivePackageNameFromLinks } from './names';
+
+/** One row of the add-links dialog. `touched` is set once the user ticked or unticked it by hand. */
+export interface Row {
+  link: CheckedLink;
+  checked: boolean;
+  touched: boolean;
+}
+
+export const rowId = (l: CheckedLink): string => l.fileId || l.url;
+
+/** Offline links are never selected; existing ones start unselected when `skipExisting` is on. */
+export function defaultChecked(link: CheckedLink, skipExisting: boolean): boolean {
+  if (link.status === 'offline') return false;
+  if (skipExisting && link.existsLocally) return false;
+  return true;
+}
+
+/** Merges newly checked links into the rows (deduplicated by file id). */
+export function mergeRows(rows: Row[], links: CheckedLink[], skipExisting: boolean): Row[] {
+  const seen = new Set(rows.map((r) => rowId(r.link)));
+  const added: Row[] = [];
+  for (const link of links) {
+    const id = rowId(link);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    added.push({ link, checked: defaultChecked(link, skipExisting), touched: false });
+  }
+  return added.length ? [...rows, ...added] : rows;
+}
+
+/** Rows that can be asked about with `find_existing` (those with a title key), with their indexes. */
+export function existingQuery(rows: Row[]): { index: number; key: NonNullable<CheckedLink['titleKey']> }[] {
+  const out: { index: number; key: NonNullable<CheckedLink['titleKey']> }[] = [];
+  rows.forEach((r, index) => {
+    if (r.link.titleKey) out.push({ index, key: r.link.titleKey });
+  });
+  return out;
+}
+
+/**
+ * Applies a `find_existing` answer (`flags[i]` belongs to `query[i]`). Rows the
+ * user already toggled by hand keep their selection; others get the default.
+ */
+export function applyExisting(
+  rows: Row[],
+  query: { index: number }[],
+  flags: boolean[],
+  skipExisting: boolean,
+): Row[] {
+  const next = rows.slice();
+  query.forEach((q, i) => {
+    const r = next[q.index];
+    const flag = flags[i];
+    if (!r || flag === undefined || r.link.existsLocally === flag) return;
+    const link = { ...r.link, existsLocally: flag };
+    next[q.index] = { ...r, link, checked: r.touched ? r.checked : defaultChecked(link, skipExisting) };
+  });
+  return next;
+}
+
+/**
+ * Package name prefill: with the setting on and every selected link coming
+ * from one single readable page, that page's clean title; otherwise the name
+ * derived from the first file.
+ */
+export function suggestPackageName(
+  selected: CheckedLink[],
+  pages: PageInfo[],
+  packageNameFromPageTitle: boolean,
+): string {
+  if (packageNameFromPageTitle && selected.length > 0) {
+    const sources = new Set(selected.map((l) => l.sourceUrl));
+    if (sources.size === 1) {
+      const [only] = [...sources];
+      const page = only ? pages.find((p) => p.url === only) : undefined;
+      if (page && !page.error && page.cleanTitle.trim()) return page.cleanTitle.trim();
+    }
+  }
+  return derivePackageNameFromLinks(selected);
+}
+
+/** Host part of a URL for compact display; the input itself when it does not parse. */
+export function hostOf(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
+}
