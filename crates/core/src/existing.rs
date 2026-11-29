@@ -111,17 +111,28 @@ pub fn collect_keys(dir: &Path) -> HashSet<KeyId> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    
+    use crate::titlekey::is_meaningful;
+    use crate::types::TitleKey;
+
     fn find_existing(dir: &Path, keys: &[TitleKey]) -> Vec<bool> {
         let have = collect_keys(dir);
-        keys.iter().map(|k| have.contains(&key_id(k))).collect()
+        keys.iter()
+            .map(|k| is_meaningful(k) && have.contains(&key_id(k)))
+            .collect()
     }
 
     fn key(t: &str, v: &str) -> TitleKey {
         TitleKey {
             title: t.into(),
             volume: v.into(),
+            part: String::new(),
         }
+    }
+
+    fn touch(dir: &Path, rel: &str) {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"x").unwrap();
     }
 
     #[test]
@@ -159,6 +170,70 @@ mod tests {
         assert_eq!(
             find_existing(&d.path().join("nope"), &[key("a", "1")]),
             vec![false]
+        );
+    }
+
+    #[test]
+    fn a_grouping_folder_is_not_the_work() {
+        let d = tempfile::tempdir().unwrap();
+        // a folder named after the work that holds its volumes
+        touch(d.path(), "Sample Saga/Sample Saga 第01巻.zip");
+        touch(d.path(), "Sample Saga/Sample Saga 第02巻.zip");
+        // one that holds volume folders, named by number only
+        touch(d.path(), "Other Epic/第1巻/001.jpg");
+        // a folder with the unpacked pages of a one-volume work
+        touch(d.path(), "Single Tale/001.jpg");
+        touch(d.path(), "Single Tale/002.jpg");
+        let r = find_existing(
+            d.path(),
+            &[
+                key("Sample Saga", ""),
+                key("Sample Saga", "1"),
+                key("Sample Saga", "3"),
+                key("Other Epic", ""),
+                key("Other Epic", "1"),
+                key("Single Tale", ""),
+            ],
+        );
+        assert_eq!(r, vec![false, true, false, false, false, true]);
+    }
+
+    #[test]
+    fn generic_names_and_unfinished_files_do_not_count() {
+        let d = tempfile::tempdir().unwrap();
+        touch(d.path(), "001.zip");
+        touch(d.path(), "scan_0017.part1.rar");
+        touch(d.path(), "IMG_1234.zip");
+        touch(d.path(), "Sample Saga 第3巻.zip.part");
+        touch(d.path(), ".Sample Saga 第4巻.zip.aitmp");
+        touch(d.path(), "Sample Saga 第5巻.zip.crdownload");
+        let r = find_existing(
+            d.path(),
+            &[
+                key("001", ""),
+                key("scan_0017", ""),
+                key("scan", "17"),
+                key("IMG_1234", ""),
+                key("Sample Saga", "3"),
+                key("Sample Saga", "4"),
+                key("Sample Saga", "5"),
+            ],
+        );
+        assert_eq!(r, vec![false; 7]);
+    }
+
+    #[test]
+    fn split_parts_are_told_apart() {
+        let d = tempfile::tempdir().unwrap();
+        touch(d.path(), "Sample Saga 第5巻.part1.rar");
+        let mut p1 = key("Sample Saga", "5");
+        p1.part = "1".into();
+        let mut p2 = p1.clone();
+        p2.part = "2".into();
+        let whole = key("Sample Saga", "5");
+        assert_eq!(
+            find_existing(d.path(), &[p1, p2, whole]),
+            vec![true, false, false]
         );
     }
 }

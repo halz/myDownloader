@@ -23,14 +23,14 @@ use unicode_normalization::UnicodeNormalization;
 pub const MAX_NAME_CHARS: usize = 400;
 
 /// Words removed from the end of a title (and recognised inside brackets).
-const TAGS: [&str; 12] = [
+const TAGS: &[&str] = &[
     "raw", "zip", "rar", "7z", "cbz", "cbr", "cb7", "pdf", "epub", "dl", "dl版", "scan",
 ];
 
 /// Further words that make a whole bracket a format / source / category tag.
 /// Edition and side-story markers (外伝, 特装版, 完全版 ...) are deliberately
 /// not here.
-const GROUP_TAGS: [&str; 24] = [
+const GROUP_TAGS: &[&str] = &[
     "hd",
     "hq",
     "jpg",
@@ -59,7 +59,7 @@ const GROUP_TAGS: [&str; 24] = [
 
 /// A bracket in front of the title that holds one of these is not the
 /// author / circle / category prefix but part of what the book is.
-const EDITION_MARKERS: [&str; 33] = [
+const EDITION_MARKERS: &[&str] = &[
     "外伝",
     "番外",
     "特装",
@@ -96,7 +96,7 @@ const EDITION_MARKERS: [&str; 33] = [
 ];
 
 /// Words that say nothing about which book a file is.
-const GENERIC_WORDS: [&str; 24] = [
+const GENERIC_WORDS: &[&str] = &[
     "img",
     "image",
     "images",
@@ -121,6 +121,11 @@ const GENERIC_WORDS: [&str; 24] = [
     "untitled",
     "new",
     "archive",
+    "新しいフォルダー",
+    "無題",
+    "名称未設定",
+    "画像",
+    "スキャン",
 ];
 
 fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
@@ -753,6 +758,39 @@ mod tests {
         );
         assert_eq!(k("サンプル物語3"), ("サンプル物語".into(), "3".into()));
         assert_eq!(k("Sample Saga"), ("Sample Saga".into(), "".into()));
+        // decimals and other units keep what they are
+        assert_eq!(
+            k("Sample Saga 第10.5巻.zip"),
+            ("Sample Saga".into(), "10.5".into())
+        );
+        assert_eq!(
+            k("Sample Saga 第3話.zip"),
+            ("Sample Saga".into(), "3話".into())
+        );
+    }
+
+    #[test]
+    fn brackets_numbers_and_parts() {
+        // a bracketed number is the volume when nothing else says so ...
+        assert_eq!(k("Sample Saga (3).zip"), ("Sample Saga".into(), "3".into()));
+        assert_eq!(k("Sample Saga（２）.zip"), ("Sample Saga".into(), "2".into()));
+        assert_eq!(k("Sample Saga [07]"), ("Sample Saga".into(), "7".into()));
+        // ... and only a collision counter when it does
+        assert_eq!(
+            k("Sample Saga 第3巻 (2).zip"),
+            ("Sample Saga".into(), "3".into())
+        );
+        assert_eq!(
+            k("[作者] Sample Saga (4).rar"),
+            ("Sample Saga".into(), "4".into())
+        );
+        let part = |n: &str| title_key(n).unwrap().part;
+        assert_eq!(part("Sample Saga 第3巻.part1.rar"), "1");
+        assert_eq!(part("Sample Saga 第3巻.part02.rar"), "2");
+        assert_eq!(part("Sample Saga 第3巻.7z.003"), "3");
+        assert_eq!(part("Sample Saga 第3巻.r05"), "r5");
+        assert_eq!(part("Sample Saga 第3巻.zip"), "");
+        assert_eq!(part("Sample Saga 第3巻"), "");
     }
 
     #[test]
@@ -786,6 +824,22 @@ mod tests {
             ("Sample Saga".into(), "6".into())
         );
         assert_eq!(k("Sample Saga [v03]"), ("Sample Saga".into(), "3".into()));
+        // a name that is only a bracket is read from its content
+        assert_eq!(
+            k("[Sample Saga 第3巻].zip"),
+            ("Sample Saga".into(), "3".into())
+        );
+        // edition and side-story markers stay
+        assert_eq!(
+            k("Sample Saga 第3巻 (Gaiden).zip"),
+            ("Sample Saga Gaiden".into(), "3".into())
+        );
+        assert_eq!(
+            k("【特装版】Sample Saga 3"),
+            ("特装版 Sample Saga".into(), "3".into())
+        );
+        // tag words are removed at the end only
+        assert_eq!(k("Scan Saga 3").0, "Scan Saga");
     }
 
     #[test]
@@ -795,17 +849,112 @@ mod tests {
         assert!(same("Sample-Saga 第3巻.zip", "Sample Saga 第3巻"));
         assert!(same("Ｓａｍｐｌｅ Ｓａｇａ 第３巻", "Sample Saga 3"));
         assert!(same("[A] Sample Saga 1-10", "Sample Saga 第01-10巻.zip"));
+        assert!(same("Sample Saga.zip", "Sample Saga"));
+        assert!(same("Sample Saga 03 (2).zip", "Sample Saga 03.zip"));
+        assert!(same(
+            "(一般コミック) [作者] Sample Saga 第03巻.zip",
+            "Sample Saga v03.rar"
+        ));
+        assert!(same("Sample Saga volume 3.zip", "Sample Saga Vol.03 (完).zip"));
+        assert!(same("ＡＢＣ　第３巻.zip", "abc 3.zip"));
+        assert!(same("Sample Saga 003.zip", "Sample Saga 3.zip"));
+        assert!(same("Sample Saga (3).zip", "Sample Saga 3.zip"));
+        assert!(same(
+            "Sample Saga 第3巻.part1.rar",
+            "Sample Saga 第3巻.part01.rar"
+        ));
+        assert!(same("Sample Saga Raw.zip", "Sample Saga Scan.zip"));
+        assert!(same("Sample Saga ３ [DL版].zip", "Sample Saga 3.rar"));
     }
 
+    /// Pairs that must never get the same key: a false match makes a watch
+    /// drop a book without anyone noticing.
     #[test]
     fn different_keys() {
-        assert!(!same("Sample Saga 3", "Sample Saga 30"));
-        assert!(!same("Sample Saga 第3巻", "Sample Saga 第4巻"));
-        assert!(!same("Sample Saga Gaiden 3", "Sample Saga 3"));
-        assert!(!same("Sample Saga 第3巻", "Sample Saga"));
-        assert!(!same("Sample Saga 1-10", "Sample Saga 3"));
-        assert!(!same("Sample 3", "Sample Saga 3"));
-        assert!(!same("Sample Saga 2024", "Sample Saga 2023"));
+        let pairs = [
+            ("Sample Saga 3", "Sample Saga 30"),
+            ("Sample Saga 第3巻", "Sample Saga 第4巻"),
+            ("Sample Saga Gaiden 3", "Sample Saga 3"),
+            ("Sample Saga 第3巻", "Sample Saga"),
+            ("Sample Saga 1-10", "Sample Saga 3"),
+            ("Sample 3", "Sample Saga 3"),
+            ("Sample Saga 2024", "Sample Saga 2023"),
+            // bracketed volumes
+            ("Sample Saga（１）.zip", "Sample Saga（２）.zip"),
+            ("タイトル（１）.zip", "タイトル（２）.zip"),
+            ("Sample Saga (1).zip", "Sample Saga (2).zip"),
+            ("Sample Saga (01).zip", "Sample Saga (12).zip"),
+            ("[作者] タイトル (3).rar", "[作者] タイトル (4).rar"),
+            ("Sample Saga [1].zip", "Sample Saga [2].zip"),
+            // the quoted work title is part of the title
+            ("著者名『作品A』第3巻.zip", "著者名『作品B』第3巻.zip"),
+            // first / second half
+            ("Sample Saga 「前編」.zip", "Sample Saga 「後編」.zip"),
+            ("Sample Saga (上).zip", "Sample Saga (下).zip"),
+            ("Sample Saga 上.zip", "Sample Saga 下.zip"),
+            // 話 is not 巻
+            ("Sample Saga 第3話.zip", "Sample Saga 第3巻.zip"),
+            ("Sample Saga 第12話.zip", "Sample Saga 12.zip"),
+            ("Sample Saga 12話.zip", "Sample Saga 13話.zip"),
+            // side stories and editions
+            ("Sample Saga 第3巻 (Gaiden).zip", "Sample Saga 第3巻.zip"),
+            ("Sample Saga 第3巻 [外伝].zip", "Sample Saga 第3巻.zip"),
+            ("Sample Saga [外伝] 第3巻.zip", "Sample Saga 第3巻.zip"),
+            ("Sample Saga 3 特装版.zip", "Sample Saga 3.zip"),
+            ("Sample Saga 第3巻 特装版.zip", "Sample Saga 第3巻.zip"),
+            ("Sample Saga 完全版 1.zip", "Sample Saga 1.zip"),
+            // split parts
+            ("Sample Saga 第3巻.part1.rar", "Sample Saga 第3巻.part2.rar"),
+            ("Sample Saga 第3巻.7z.001", "Sample Saga 第3巻.7z.002"),
+            ("Sample Saga 第3巻.rar", "Sample Saga 第3巻.r00"),
+            // a tag word inside a title is part of it
+            ("Scan Saga 3.zip", "Saga 3.zip"),
+            // punctuation counts
+            ("ほしぞら!.zip", "ほしぞら!!.zip"),
+            ("けいおん!.zip", "けいおん!!.zip"),
+            ("ほしぞら！.zip", "ほしぞら.zip"),
+            // numbers that look alike
+            ("Sample Saga 第10.5巻.zip", "Sample Saga 第10巻.zip"),
+            ("Sample Saga 10.5.zip", "Sample Saga 5.zip"),
+            ("Sample Saga 3.5.zip", "Sample Saga 5.zip"),
+            ("Sample Saga 第三巻.zip", "Sample Saga 第四巻.zip"),
+            ("Sample Saga Ⅱ 第1巻.zip", "Sample Saga 第1巻.zip"),
+            ("Sample Saga 2 第1巻.zip", "Sample Saga 第1巻.zip"),
+            ("Sample Saga v2 第1巻.zip", "Sample Saga 第1巻.zip"),
+            ("Sample Saga 第1巻 v2.zip", "Sample Saga 第2巻.zip"),
+            ("Sample Saga 第1-3巻.zip", "Sample Saga 第2巻.zip"),
+            ("Sample Saga 2024-05.zip", "Sample Saga 2024-06.zip"),
+            ("Sample Saga 2024年5月号.zip", "Sample Saga 2024年6月号.zip"),
+            ("Sample Saga 1000.zip", "Sample Saga 1001.zip"),
+            ("Sample Saga c001.zip", "Sample Saga c002.zip"),
+            ("Sample Saga ch.12.zip", "Sample Saga 12.zip"),
+            ("Sample Saga 3 a.zip", "Sample Saga 3 b.zip"),
+            ("Sample Saga 3a.zip", "Sample Saga 3b.zip"),
+            ("Sample Saga 第3巻a.zip", "Sample Saga 第3巻b.zip"),
+            ("Sample Saga_03.zip", "Sample Saga_04.zip"),
+            ("sample.saga.03.zip", "sample.saga.04.zip"),
+            ("Sample Saga season2 03.zip", "Sample Saga season3 03.zip"),
+            ("Sample Saga S2 03.zip", "Sample Saga S3 03.zip"),
+            ("Sample Saga 1st 03.zip", "Sample Saga 2nd 03.zip"),
+            ("Sample Saga 3 [DL版].zip", "Sample Saga 3 (紙).zip"),
+            // several volumes in one name
+            ("Sample Saga 1.zip", "Sample Saga 1 2.zip"),
+            ("Sample Saga 1,2.zip", "Sample Saga 2.zip"),
+            ("Sample Saga 1+2.zip", "Sample Saga 2.zip"),
+            ("Sample Saga 1・2.zip", "Sample Saga 2.zip"),
+            ("Sample Saga 1&2.zip", "Sample Saga 2.zip"),
+            ("Sample Saga 第1巻〜第3巻.zip", "Sample Saga 第3巻.zip"),
+            ("Sample Saga 3巻セット.zip", "Sample Saga 3巻.zip"),
+            ("Sample Saga 全3巻.zip", "Sample Saga 3巻.zip"),
+            ("Sample Saga 全3巻.zip", "Sample Saga 第3巻.zip"),
+            ("Sample Saga 第3巻 2.zip", "Sample Saga 第3巻.zip"),
+            // unfinished downloads are not the book
+            ("Sample Saga 第3巻.zip.part", "Sample Saga 第3巻.zip"),
+        ];
+        for (a, b) in pairs {
+            assert!(!same(a, b), "{a:?} and {b:?} must not match");
+            assert!(!same(b, a), "{b:?} and {a:?} must not match");
+        }
     }
 
     #[test]
@@ -818,6 +967,31 @@ mod tests {
     }
 
     #[test]
+    fn keys_of_empty_digit_or_generic_titles_never_match() {
+        for n in [
+            "001.zip",
+            "1984.zip",
+            "scan_0017.part1.rar",
+            "Scan_0017.zip",
+            "IMG_1234.zip",
+            "image 3.zip",
+            "page12.zip",
+            "新しいフォルダー.zip",
+            "a.zip",
+            "第3巻.zip",
+            "v02.zip",
+        ] {
+            if let Some(key) = title_key(n) {
+                assert!(!is_meaningful(&key), "{n} must be generic");
+                assert!(!keys_equal(&key, &key), "{n} must never equal itself");
+            }
+        }
+        for n in ["Sample Saga.zip", "Scan Saga 3.zip", "サンプル物語 3.zip"] {
+            assert!(is_meaningful(&title_key(n).unwrap()), "{n}");
+        }
+    }
+
+    #[test]
     fn clean_title_of_pages() {
         assert_eq!(
             clean_title("Sample Saga 第1-10巻 [Raw] [zip]"),
@@ -825,5 +999,58 @@ mod tests {
         );
         assert_eq!(clean_title("【DL版】Sample Saga"), "Sample Saga");
         assert_eq!(clean_title(""), "");
+    }
+
+    #[test]
+    fn hostile_input_is_cheap() {
+        use std::time::Instant;
+        // Unmatched openers used to cost a scan to the end each: quadratic.
+        let t = Instant::now();
+        for s in [
+            "[".repeat(300_000),
+            "(".repeat(300_000),
+            "[(".repeat(150_000),
+            format!("{}{}", "[".repeat(150_000), "]".repeat(150_000)),
+            "「".repeat(300_000),
+            "第".repeat(300_000),
+            "1".repeat(300_000),
+            "a ".repeat(300_000),
+            format!("{}x", ".part1".repeat(60_000)),
+        ] {
+            let _ = clean_title(&s);
+            let _ = title_key(&s);
+            let _ = fold(&s);
+            let _ = normalize_volume(&s);
+        }
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(3),
+            "too slow: {:?}",
+            t.elapsed()
+        );
+        // and the same inside the split scan itself, below the length cap
+        let t = Instant::now();
+        let s = "[".repeat(MAX_NAME_CHARS);
+        for _ in 0..2000 {
+            let _ = split_groups(&s);
+        }
+        assert!(t.elapsed() < std::time::Duration::from_secs(3));
+        // a multi-byte character at the cut is not split
+        let s = "あ".repeat(MAX_NAME_CHARS + 5) + " 第3巻";
+        assert!(title_key(&s).is_some());
+    }
+
+    #[test]
+    fn linear_bracket_split_pairs_like_before() {
+        let segs = split_groups("a [b (c) d] e (f");
+        let mut text = String::new();
+        let mut groups = vec![];
+        for s in segs {
+            match s {
+                Seg::Text(t) => text.push_str(&t),
+                Seg::Group { inner, .. } => groups.push(inner),
+            }
+        }
+        assert_eq!(groups, vec!["b (c) d".to_string()]);
+        assert_eq!(text, "a  e (f");
     }
 }

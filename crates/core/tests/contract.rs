@@ -265,7 +265,7 @@ async fn new_dtos_match_types_ts() {
         source_url: Some("p".into()),
         title_key: Some(TitleKey {
             title: "t".into(),
-            volume: "1".into(),
+            volume: "1".into(), part: String::new(),
         }),
         exists_locally: true,
     };

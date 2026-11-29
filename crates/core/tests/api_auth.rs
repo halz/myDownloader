@@ -265,7 +265,7 @@ async fn check_links_batches_of_25_and_statuses() {
     }
     // duplicate (different host spelling), an offline one, noise
     text.push_str("dup https://www.rg.to/file/5000 \n[URL]https://rapidgator.asia/file/9999/gone.rar.html[/URL] http://example.com/file/1\n");
-    let res = env.core.check_links(&text, None).await.unwrap().links;
+    let res = env.core.check_links(&text, None, true).await.unwrap().links;
     assert_eq!(res.len(), 53);
     assert_eq!(*env.mock.state.batches.lock().unwrap(), vec![25, 25, 3]);
     assert_eq!(res[0].file_id, "5000");
@@ -286,7 +286,7 @@ async fn check_links_failure_marks_unknown() {
     env.mock.state.fail_endpoint("file/check_link", 500, 100);
     let res = env
         .core
-        .check_links("https://rapidgator.net/file/77", None)
+        .check_links("https://rapidgator.net/file/77", None, true)
         .await
         .unwrap()
         .links;
@@ -322,7 +322,7 @@ async fn folder_links_are_expanded_recursively_with_pagination() {
     add_folder(&env, "12", "Deep", &["204"], &[]);
     env.mock.state.folder_page_size.store(1, Ordering::SeqCst);
     let text = "https://rapidgator.net/file/201 https://rapidgator.net/folder/10/Root.html";
-    let res = env.core.check_links(text, None).await.unwrap().links;
+    let res = env.core.check_links(text, None, true).await.unwrap().links;
     let got: Vec<(String, String)> = res
         .iter()
         .map(|l| (l.file_id.clone(), l.relative_dir.clone()))

@@ -37,7 +37,7 @@ async fn page_in_shift_jis_with_entities_yields_links_and_titles() {
     // no charset in the header: the <meta> decides
     pages.set("sjis", PageSpec::bytes("text/html", bytes.into_owned()));
     let url = pages.url("sjis");
-    let res = env.core.check_links(&url, None).await.unwrap();
+    let res = env.core.check_links(&url, None, true).await.unwrap();
     assert_eq!(res.pages.len(), 1);
     let p = &res.pages[0];
     assert_eq!(p.url, url);
@@ -78,7 +78,7 @@ async fn euc_jp_header_charset_and_numeric_entities() {
         "euc",
         PageSpec::bytes("text/html; charset=EUC-JP", bytes.into_owned()),
     );
-    let res = env.core.check_links(&pages.url("euc"), None).await.unwrap();
+    let res = env.core.check_links(&pages.url("euc"), None, true).await.unwrap();
     assert_eq!(res.pages[0].title, "日本語のページ");
     assert_eq!(res.links.len(), 1, "{:?}", res.links);
     assert_eq!(res.pages[0].link_count, 1);
@@ -111,7 +111,7 @@ async fn no_links_and_error_pages() {
         .map(|n| pages.url(n))
         .collect::<Vec<_>>()
         .join("\n");
-    let res = env.core.check_links(&text, None).await.unwrap();
+    let res = env.core.check_links(&text, None, true).await.unwrap();
     assert!(res.links.is_empty());
     assert_eq!(res.pages.len(), 6);
     assert_eq!(res.pages[0].error, None);
@@ -143,7 +143,7 @@ async fn unreachable_page_reports_an_error_and_other_pages_still_work() {
         PageSpec::html(&format!("<a href=\"{}\">x</a>", rg("5301", "a.zip"))),
     );
     let text = format!("http://127.0.0.1:1/nothing {}", pages.url("ok"));
-    let res = env.core.check_links(&text, None).await.unwrap();
+    let res = env.core.check_links(&text, None, true).await.unwrap();
     assert!(res.pages[0].error.as_deref().unwrap().contains("connect"));
     assert_eq!(res.pages[1].link_count, 1);
     assert_eq!(res.links.len(), 1);
@@ -162,7 +162,7 @@ async fn body_size_cap() {
     pages.set("fits", PageSpec::bytes("text/html", ok));
     let res = env
         .core
-        .check_links(&format!("{} {}", pages.url("big"), pages.url("fits")), None)
+        .check_links(&format!("{} {}", pages.url("big"), pages.url("fits")), None, true)
         .await
         .unwrap();
     assert!(res.pages[0]
@@ -186,14 +186,14 @@ async fn redirects_are_followed_up_to_a_limit() {
     pages.set("r3", PageSpec::redirect(&pages.url("final")));
     pages.set("r2", PageSpec::redirect(&pages.url("r3")));
     pages.set("r1", PageSpec::redirect(&pages.url("r2")));
-    let res = env.core.check_links(&pages.url("r1"), None).await.unwrap();
+    let res = env.core.check_links(&pages.url("r1"), None, true).await.unwrap();
     assert_eq!(res.pages[0].link_count, 1, "{:?}", res.pages[0]);
     // a loop never ends: the limit stops it
     pages.set("loop-a", PageSpec::redirect(&pages.url("loop-b")));
     pages.set("loop-b", PageSpec::redirect(&pages.url("loop-a")));
     let res = env
         .core
-        .check_links(&pages.url("loop-a"), None)
+        .check_links(&pages.url("loop-a"), None, true)
         .await
         .unwrap();
     assert!(
@@ -204,7 +204,7 @@ async fn redirects_are_followed_up_to_a_limit() {
     assert!(pages.hits("loop-a") + pages.hits("loop-b") <= 8);
     // a redirect to a non-http scheme is not followed
     pages.set("ftp", PageSpec::redirect("ftp://example.invalid/x"));
-    let res = env.core.check_links(&pages.url("ftp"), None).await.unwrap();
+    let res = env.core.check_links(&pages.url("ftp"), None, true).await.unwrap();
     assert!(res.pages[0].error.is_some());
 }
 
@@ -232,7 +232,7 @@ async fn shorteners_are_not_followed_and_pasted_links_come_first() {
         pages.url("list"),
         "https://rapidgator.net/file/5601"
     );
-    let res = env.core.check_links(&text, None).await.unwrap();
+    let res = env.core.check_links(&text, None, true).await.unwrap();
     assert_eq!(
         other.hits("short"),
         0,
@@ -260,7 +260,7 @@ async fn only_a_few_pages_are_read_per_call() {
         .map(|i| pages.url(&format!("n{i}")))
         .collect::<Vec<_>>()
         .join(" ");
-    let res = env.core.check_links(&text, None).await.unwrap();
+    let res = env.core.check_links(&text, None, true).await.unwrap();
     assert_eq!(res.pages.len(), 10);
     assert!((0..8).all(|i| res.pages[i].error.is_none()));
     assert!(res.pages[8].error.as_deref().unwrap().contains("first 8"));
@@ -296,7 +296,7 @@ async fn exists_locally_and_find_existing() {
     std::fs::write(dest.join("Manga/[Author] Sample Saga v01 [Raw].rar"), b"x").unwrap();
     let res = env
         .core
-        .check_links(&pages.url("l"), Some(&env.dest_str()))
+        .check_links(&pages.url("l"), Some(&env.dest_str()), true)
         .await
         .unwrap();
     let got: Vec<(String, bool)> = res
@@ -314,21 +314,21 @@ async fn exists_locally_and_find_existing() {
         ]
     );
     // without a destination nothing is known to exist
-    let res = env.core.check_links(&pages.url("l"), None).await.unwrap();
+    let res = env.core.check_links(&pages.url("l"), None, true).await.unwrap();
     assert!(res.links.iter().all(|l| !l.exists_locally));
     // find_existing is the same local check
     let keys = vec![
         TitleKey {
             title: "sample saga".into(),
-            volume: "1".into(),
+            volume: "1".into(), part: String::new(),
         },
         TitleKey {
             title: "Sample Saga".into(),
-            volume: "2".into(),
+            volume: "2".into(), part: String::new(),
         },
         TitleKey {
             title: "Other Tale".into(),
-            volume: "10".into(),
+            volume: "10".into(), part: String::new(),
         },
     ];
     assert_eq!(
@@ -377,7 +377,7 @@ async fn skip_existing_also_looks_at_the_download_list_and_staging() {
     let text = "https://rapidgator.net/file/5801 https://rapidgator.net/file/5802";
     let res = env
         .core
-        .check_links(text, Some(&env.dest_str()))
+        .check_links(text, Some(&env.dest_str()), true)
         .await
         .unwrap();
     assert!(res.links[0].exists_locally, "{:?}", res.links[0]);
@@ -388,7 +388,7 @@ async fn skip_existing_also_looks_at_the_download_list_and_staging() {
     env.core.set_settings(s).unwrap();
     let res = env
         .core
-        .check_links(text, Some(&env.dest_str()))
+        .check_links(text, Some(&env.dest_str()), true)
         .await
         .unwrap();
     assert!(!res.links[0].exists_locally);
@@ -405,7 +405,7 @@ async fn skip_existing_also_looks_at_the_download_list_and_staging() {
     env.core.set_settings(s).unwrap();
     let res = env
         .core
-        .check_links(text, Some(&env.dest_str()))
+        .check_links(text, Some(&env.dest_str()), true)
         .await
         .unwrap();
     assert!(res.links[1].exists_locally);

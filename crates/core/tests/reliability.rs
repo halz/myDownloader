@@ -282,7 +282,7 @@ async fn stale_stored_password_is_tried_once_not_at_every_launch() {
         let _ = env.core.refresh_account().await;
         let _ = env
             .core
-            .check_links("https://rapidgator.net/file/7201", None)
+            .check_links("https://rapidgator.net/file/7201", None, true)
             .await;
         assert_eq!(
             env.mock.state.count("user/login") - l0,
@@ -620,7 +620,7 @@ async fn check_links_with_japanese_text_settles() {
     env.mock.state.add_file("12345", "a.rar", vec![1; 10]);
     let text = "バックアップです。こちら→https://rapidgator.net/file/12345/a.rar.htmlです\n\
                 https://rapidgator.net/file/99999/バックアップ\nhttps://rapidgator.net/folder/777/旅行";
-    let res = tokio::time::timeout(Duration::from_secs(10), env.core.check_links(text, None))
+    let res = tokio::time::timeout(Duration::from_secs(10), env.core.check_links(text, None, true))
         .await
         .expect("must not hang")
         .unwrap()
@@ -806,7 +806,7 @@ async fn folder_walk_truncation_is_an_error_the_user_sees() {
     }
     let res = env
         .core
-        .check_links("https://rapidgator.net/folder/2000", None)
+        .check_links("https://rapidgator.net/folder/2000", None, true)
         .await
         .unwrap()
         .links;
