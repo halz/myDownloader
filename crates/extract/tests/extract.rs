@@ -414,22 +414,6 @@ fn zip_roundtrip_stored_and_deflate() {
 }
 
 #[test]
-fn zip_overwrites_existing_files() {
-    let tmp = tempfile::tempdir().unwrap();
-    let z = p(tmp.path(), "a.zip");
-    fs::write(
-        &z,
-        make_zip(&sample(), CompressionMethod::Deflated, None, &[]),
-    )
-    .unwrap();
-    let out = tmp.path().join("out");
-    fs::create_dir_all(&out).unwrap();
-    fs::write(out.join("hello.txt"), "OLD OLD OLD OLD OLD").unwrap();
-    run(&one(&z), &out, &ExtractOptions::default()).0.unwrap();
-    assert_sample(&out);
-}
-
-#[test]
 fn zip_aes_password_order_and_wrong_password() {
     let tmp = tempfile::tempdir().unwrap();
     let z = p(tmp.path(), "enc.zip");
@@ -1118,4 +1102,405 @@ fn rar_legacy_gap_names() {
         Err(ExtractError::MissingVolume(n)) => assert_eq!(n, "M.part02.rar"),
         other => panic!("{other:?}"),
     }
+}
+
+// ------------------------------------------- never touch pre-existing files
+
+fn plain_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut w = ZipWriter::new(Cursor::new(Vec::new()));
+    for (n, d) in entries {
+        w.start_file(*n, SimpleFileOptions::default()).unwrap();
+        w.write_all(d).unwrap();
+    }
+    w.finish().unwrap().into_inner()
+}
+
+fn subfolder() -> ExtractOptions {
+    ExtractOptions {
+        to_subfolder: true,
+        ..Default::default()
+    }
+}
+
+/// No `.mdl-extract-*.tmp` leftovers anywhere below `root`.
+fn assert_no_tmp(root: &Path) {
+    for t in tree(root) {
+        assert!(!t.contains(".mdl-extract-"), "leftover temp file {t}");
+    }
+}
+
+#[test]
+fn scenario_a_existing_subfolder_is_not_overwritten() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dl = tmp.path();
+    fs::create_dir_all(dl.join("photos-2024")).unwrap();
+    fs::write(dl.join("photos-2024/notes.txt"), "MY NEWER EDITS").unwrap();
+    let z = p(dl, "photos-2024.zip");
+    fs::write(&z, plain_zip(&[("notes.txt", b"old backup content")])).unwrap();
+
+    let r = run(&one(&z), dl, &subfolder()).0.unwrap();
+    assert_eq!(r.output_dir, dl.join("photos-2024 (1)"));
+    assert_eq!(
+        fs::read_to_string(dl.join("photos-2024/notes.txt")).unwrap(),
+        "MY NEWER EDITS"
+    );
+    assert_eq!(
+        fs::read_to_string(dl.join("photos-2024 (1)/notes.txt")).unwrap(),
+        "old backup content"
+    );
+    // a second run goes to (2)
+    let r = run(&one(&z), dl, &subfolder()).0.unwrap();
+    assert_eq!(r.output_dir, dl.join("photos-2024 (2)"));
+    // an existing but empty folder is reused
+    fs::create_dir(dl.join("empty-one")).unwrap();
+    let z2 = p(dl, "empty-one.zip");
+    fs::write(&z2, plain_zip(&[("x.txt", b"x")])).unwrap();
+    let r = run(&one(&z2), dl, &subfolder()).0.unwrap();
+    assert_eq!(r.output_dir, dl.join("empty-one"));
+    assert_no_tmp(dl);
+}
+
+#[test]
+fn scenario_b_failed_password_attempt_keeps_existing_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dl = tmp.path();
+    fs::create_dir_all(dl.join("docs")).unwrap();
+    fs::write(dl.join("docs/readme.txt"), "USER FILE THAT EXISTED BEFORE").unwrap();
+    let mut w = ZipWriter::new(Cursor::new(Vec::new()));
+    w.start_file(
+        "readme.txt",
+        SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+    )
+    .unwrap();
+    w.write_all(b"plain entry").unwrap();
+    w.start_file(
+        "secret.bin",
+        SimpleFileOptions::default().with_aes_encryption(AesMode::Aes256, "hunter2"),
+    )
+    .unwrap();
+    w.write_all(&vec![7u8; 5000]).unwrap();
+    let z = p(dl, "docs.zip");
+    fs::write(&z, w.finish().unwrap().into_inner()).unwrap();
+
+    // to_subfolder on and off, with and without wrong candidate passwords
+    for sub in [true, false] {
+        let o = ExtractOptions {
+            passwords: vec!["nope".into()],
+            to_subfolder: sub,
+            ..Default::default()
+        };
+        let before = tree(dl);
+        let target = if sub {
+            dl.to_path_buf()
+        } else {
+            dl.join("docs")
+        };
+        let (r, _) = run(&one(&z), &target, &o);
+        assert!(matches!(r, Err(ExtractError::WrongPassword)), "{r:?}");
+        assert_eq!(
+            fs::read_to_string(dl.join("docs/readme.txt")).unwrap(),
+            "USER FILE THAT EXISTED BEFORE"
+        );
+        assert_eq!(tree(dl), before, "failed run must leave no trace");
+    }
+}
+
+#[test]
+fn scenario_c_flat_extraction_writes_beside_existing_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dl = tmp.path();
+    fs::write(dl.join("report.pdf"), "the separately downloaded report").unwrap();
+    fs::create_dir(dl.join("sub")).unwrap();
+    fs::write(dl.join("sub/a.tar.gz"), "mine").unwrap();
+    let z = p(dl, "bundle.zip");
+    fs::write(
+        &z,
+        plain_zip(&[
+            ("report.pdf", b"from the zip"),
+            ("sub/a.tar.gz", b"zip a"),
+            ("noext", b"1"),
+        ]),
+    )
+    .unwrap();
+    let r = run(&one(&z), dl, &ExtractOptions::default()).0.unwrap();
+    assert_eq!(r.files, 3);
+    assert_eq!(
+        fs::read_to_string(dl.join("report.pdf")).unwrap(),
+        "the separately downloaded report"
+    );
+    assert_eq!(
+        fs::read_to_string(dl.join("report (1).pdf")).unwrap(),
+        "from the zip"
+    );
+    assert_eq!(fs::read_to_string(dl.join("sub/a.tar.gz")).unwrap(), "mine");
+    assert_eq!(
+        fs::read_to_string(dl.join("sub/a.tar (1).gz")).unwrap(),
+        "zip a"
+    );
+    assert_no_tmp(dl);
+    // extracting again keeps everything and adds (2)
+    run(&one(&z), dl, &ExtractOptions::default()).0.unwrap();
+    assert_eq!(
+        fs::read_to_string(dl.join("report (2).pdf")).unwrap(),
+        "from the zip"
+    );
+}
+
+#[test]
+fn failure_after_partial_extraction_removes_only_own_files() {
+    // second entry is corrupt (bad CRC) after the first was written
+    let tmp = tempfile::tempdir().unwrap();
+    let dl = tmp.path();
+    fs::write(dl.join("keep.txt"), "mine").unwrap();
+    let mut bytes = make_zip(
+        &[
+            ("keep.txt", b"zip".to_vec()),
+            ("b.txt", b"0123456789".to_vec()),
+        ],
+        CompressionMethod::Stored,
+        None,
+        &[],
+    );
+    let at = bytes.windows(10).position(|w| w == b"0123456789").unwrap();
+    bytes[at] = b'X'; // payload changed, CRC now wrong
+    let z = p(dl, "bad.zip");
+    fs::write(&z, bytes).unwrap();
+    let before = tree(dl);
+    let (r, _) = run(&one(&z), dl, &subfolder());
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(tree(dl), before);
+    let (r, _) = run(&one(&z), dl, &ExtractOptions::default());
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(tree(dl), before);
+    assert_eq!(fs::read_to_string(dl.join("keep.txt")).unwrap(), "mine");
+}
+
+// ------------------------------------------------------------ concurrency
+
+#[test]
+fn concurrent_extractions_into_same_folder() {
+    let big = |seed: u8| -> Vec<u8> {
+        (0..3_000_000u32)
+            .map(|i| (i.wrapping_mul(31).wrapping_add(seed as u32) % 251) as u8)
+            .collect()
+    };
+    for round in 0..4 {
+        let tmp = tempfile::tempdir().unwrap();
+        let dl = tmp.path().to_path_buf();
+        let (a_same, b_same) = (big(1), big(2));
+        let a_only = big(3);
+        let b_only = big(4);
+        fs::write(
+            dl.join("a.zip"),
+            make_zip(
+                &[("same.bin", a_same.clone()), ("a.bin", a_only.clone())],
+                CompressionMethod::Stored,
+                None,
+                &[],
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dl.join("b.zip"),
+            make_zip(
+                &[("same.bin", b_same.clone()), ("b.bin", b_only.clone())],
+                CompressionMethod::Stored,
+                None,
+                &[],
+            ),
+        )
+        .unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = ["a.zip", "b.zip"]
+            .into_iter()
+            .map(|n| {
+                let dl = dl.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let set = one(&dl.join(n));
+                    let o = ExtractOptions {
+                        delete_archives: true,
+                        ..Default::default()
+                    };
+                    barrier.wait();
+                    run(&set, &dl, &o).0
+                })
+            })
+            .collect();
+        for h in handles {
+            let r = h
+                .join()
+                .unwrap()
+                .unwrap_or_else(|e| panic!("round {round}: {e}"));
+            assert_eq!(r.files, 2);
+        }
+        assert_eq!(fs::read(dl.join("a.bin")).unwrap(), a_only);
+        assert_eq!(fs::read(dl.join("b.bin")).unwrap(), b_only);
+        let s1 = fs::read(dl.join("same.bin")).unwrap();
+        let s2 = fs::read(dl.join("same (1).bin")).unwrap();
+        assert!(
+            (s1 == a_same && s2 == b_same) || (s1 == b_same && s2 == a_same),
+            "round {round}: both contents must survive"
+        );
+        assert!(!dl.join("a.zip").exists() && !dl.join("b.zip").exists());
+        assert_no_tmp(&dl);
+    }
+}
+
+// ----------------------------------------------------------- empty folders
+
+#[test]
+fn failed_or_cancelled_extraction_leaves_no_empty_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dl = tmp.path();
+    // wrong password
+    let z = p(dl, "enc.zip");
+    fs::write(
+        &z,
+        make_zip(&sample(), CompressionMethod::Deflated, Some("pw"), &[]),
+    )
+    .unwrap();
+    let (r, _) = run(&one(&z), dl, &subfolder());
+    assert!(matches!(r, Err(ExtractError::WrongPassword)), "{r:?}");
+    assert!(!dl.join("enc").exists());
+    // corrupt archive, nested destination that did not exist
+    let bad = p(dl, "bad.zip");
+    fs::write(&bad, b"PK\x03\x04 not really a zip").unwrap();
+    let nested = dl.join("x/y");
+    let (r, _) = run(&one(&bad), &nested, &subfolder());
+    assert!(r.is_err());
+    assert!(!dl.join("x").exists(), "{:?}", tree(dl));
+    // cancel in the middle
+    let z = p(dl, "ok.zip");
+    fs::write(
+        &z,
+        make_zip(&sample(), CompressionMethod::Deflated, None, &["emptydir"]),
+    )
+    .unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut n = 0;
+    let r = extract_set(
+        &one(&z),
+        dl,
+        &subfolder(),
+        &mut |_| {
+            n += 1;
+            cancel.store(true, Ordering::Relaxed);
+        },
+        &cancel,
+    );
+    assert!(matches!(r, Err(ExtractError::Cancelled)), "{r:?}");
+    assert!(!dl.join("ok").exists(), "{:?}", tree(dl));
+    // a pre-existing empty destination folder is kept
+    fs::create_dir(dl.join("enc2")).unwrap();
+    fs::copy(dl.join("enc.zip"), dl.join("enc2.zip")).unwrap();
+    let (r, _) = run(&one(&dl.join("enc2.zip")), dl, &subfolder());
+    assert!(matches!(r, Err(ExtractError::WrongPassword)), "{r:?}");
+    assert!(dl.join("enc2").is_dir());
+}
+
+// -------------------------------------------------------------- timestamps
+
+fn secs(t: std::time::SystemTime) -> u64 {
+    t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+fn mtime(p: &Path) -> u64 {
+    secs(fs::metadata(p).unwrap().modified().unwrap())
+}
+
+#[test]
+fn zip_restores_utc_extended_timestamp_and_dos_local_time() {
+    use chrono::{Local, TimeZone};
+    let tmp = tempfile::tempdir().unwrap();
+    let dl = tmp.path();
+    let mut w = ZipWriter::new(Cursor::new(Vec::new()));
+    // 1) DOS time only (local wall clock): 2021-03-04 05:06:08
+    let dos = zip::DateTime::from_date_and_time(2021, 3, 4, 5, 6, 8).unwrap();
+    w.start_file(
+        "dos.txt",
+        SimpleFileOptions::default().last_modified_time(dos),
+    )
+    .unwrap();
+    w.write_all(b"d").unwrap();
+    // 2) extended timestamp (UTC, unix seconds) that disagrees with the DOS time
+    let ut: u32 = 1_600_000_000;
+    let mut o = zip::write::FullFileOptions::default().last_modified_time(dos);
+    let mut field = vec![1u8];
+    field.extend_from_slice(&ut.to_le_bytes());
+    o.add_extra_field(0x5455, field, false).unwrap();
+    w.start_file("ut.txt", o).unwrap();
+    w.write_all(b"u").unwrap();
+    // 3) a directory entry with a time
+    w.add_directory("adir", SimpleFileOptions::default().last_modified_time(dos))
+        .unwrap();
+    let z = p(dl, "t.zip");
+    fs::write(&z, w.finish().unwrap().into_inner()).unwrap();
+
+    let out = dl.join("out");
+    run(&one(&z), &out, &ExtractOptions::default()).0.unwrap();
+    let want_dos = secs(
+        Local
+            .with_ymd_and_hms(2021, 3, 4, 5, 6, 8)
+            .earliest()
+            .unwrap()
+            .into(),
+    );
+    assert_eq!(mtime(&out.join("dos.txt")), want_dos);
+    assert_eq!(mtime(&out.join("ut.txt")), ut as u64);
+    assert_eq!(mtime(&out.join("adir")), want_dos);
+}
+
+#[test]
+fn sevenz_restores_modification_time_of_files_and_dirs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dl = tmp.path();
+    let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000);
+    let nt = sevenz_rust2::NtTime::try_from(when).unwrap();
+    let mut w = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+    let mut d = ArchiveEntry::new_directory("sdir");
+    d.has_last_modified_date = true;
+    d.last_modified_date = nt;
+    w.push_archive_entry::<&[u8]>(d, None).unwrap();
+    let mut f = ArchiveEntry::new_file("sdir/f.txt");
+    f.has_last_modified_date = true;
+    f.last_modified_date = nt;
+    w.push_archive_entry(f, Some(&b"data"[..])).unwrap();
+    let z = p(dl, "t.7z");
+    fs::write(&z, w.finish().unwrap().into_inner()).unwrap();
+    let out = dl.join("out");
+    run(&one(&z), &out, &ExtractOptions::default()).0.unwrap();
+    assert_eq!(mtime(&out.join("sdir/f.txt")), 1_500_000_000);
+    assert_eq!(mtime(&out.join("sdir")), 1_500_000_000);
+}
+
+#[test]
+fn rar_fixture_files_get_archive_times_and_existing_files_survive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fixture("version.rar", tmp.path());
+    let out = tmp.path().join("out");
+    fs::create_dir_all(&out).unwrap();
+    fs::write(out.join("VERSION"), "MINE").unwrap();
+    let r = run(&one(&f), &out, &ExtractOptions::default()).0.unwrap();
+    assert_eq!(r.files, 1);
+    assert_eq!(fs::read_to_string(out.join("VERSION")).unwrap(), "MINE");
+    assert_eq!(
+        fs::read_to_string(out.join("VERSION (1)")).unwrap(),
+        "unrar-0.4.0"
+    );
+    let m = mtime(&out.join("VERSION (1)"));
+    let now = secs(std::time::SystemTime::now());
+    // the fixture was made years ago; the extracted copy must not carry "now"
+    assert!(m < now - 86_400 * 30, "mtime {m} not restored (now {now})");
+    assert!(m > 946_684_800, "mtime {m} implausible");
+    assert_no_tmp(&out);
+    // encrypted rar failing must not touch an existing file either
+    let c = fixture("crypted.rar", tmp.path());
+    fs::write(out.join(".gitignore"), "MINE TOO").unwrap();
+    let (r, _) = run(&one(&c), &out, &opts(&["bad"]));
+    assert!(matches!(r, Err(ExtractError::WrongPassword)), "{r:?}");
+    assert_eq!(
+        fs::read_to_string(out.join(".gitignore")).unwrap(),
+        "MINE TOO"
+    );
+    assert_no_tmp(&out);
 }

@@ -4,8 +4,11 @@ use crate::{ExtractError, ExtractProgress};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+/// Process-wide counter so temp names differ between concurrent extractions.
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const EMIT_INTERVAL: Duration = Duration::from_millis(250);
 const BUF_SIZE: usize = 256 * 1024;
@@ -34,6 +37,8 @@ pub(crate) struct Ctx<'a> {
     progress: &'a mut dyn FnMut(ExtractProgress),
     cancel: &'a AtomicBool,
     out_root: PathBuf,
+    /// Pick a fresh, empty-or-new directory for `out_root` (adds ` (n)`).
+    unique_root: bool,
     pub total: u64,
     done: u64,
     pub current: String,
@@ -42,7 +47,7 @@ pub(crate) struct Ctx<'a> {
     pub bytes: u64,
     created_files: Vec<PathBuf>,
     created_dirs: Vec<PathBuf>,
-    tmp_counter: u32,
+    dir_times: Vec<(PathBuf, SystemTime)>,
     buf: Vec<u8>,
 }
 
@@ -50,6 +55,7 @@ impl<'a> Ctx<'a> {
     pub(crate) fn new(
         archive: String,
         out_root: PathBuf,
+        unique_root: bool,
         progress: &'a mut dyn FnMut(ExtractProgress),
         cancel: &'a AtomicBool,
     ) -> Self {
@@ -58,6 +64,7 @@ impl<'a> Ctx<'a> {
             progress,
             cancel,
             out_root,
+            unique_root,
             total: 0,
             done: 0,
             current: String::new(),
@@ -66,7 +73,7 @@ impl<'a> Ctx<'a> {
             bytes: 0,
             created_files: Vec::new(),
             created_dirs: Vec::new(),
-            tmp_counter: 0,
+            dir_times: Vec::new(),
             buf: Vec::new(),
         }
     }
@@ -134,9 +141,17 @@ impl<'a> Ctx<'a> {
         self.bytes = 0;
         self.created_files.clear();
         self.created_dirs.clear();
+        self.dir_times.clear();
     }
 
-    /// Removes everything the current attempt created.
+    /// The directory the archive is extracted into (valid after `create_root`).
+    pub(crate) fn out_root(&self) -> &Path {
+        &self.out_root
+    }
+
+    /// Removes everything the current attempt created: only files this run
+    /// moved into place and directories this run made (and only while they are
+    /// empty, so nothing that appeared there meanwhile is touched).
     pub(crate) fn cleanup_attempt(&mut self) {
         for f in self.created_files.drain(..) {
             let _ = fs::remove_file(f);
@@ -144,12 +159,21 @@ impl<'a> Ctx<'a> {
         for d in self.created_dirs.drain(..).rev() {
             let _ = fs::remove_dir(d);
         }
+        self.dir_times.clear();
     }
 
-    /// Creates `out_root` (and parents) if needed.
-    pub(crate) fn create_root(&mut self) -> Result<(), ExtractError> {
+    /// Restores the modification time of directories this run created.
+    /// Best effort; deepest directories first.
+    pub(crate) fn apply_dir_times(&mut self) {
+        for (dir, t) in self.dir_times.drain(..).rev() {
+            set_dir_mtime(&dir, t);
+        }
+    }
+
+    /// Creates `path` and missing parents, remembering what was created.
+    fn mkdirs_tracked(&mut self, path: &Path) -> io::Result<()> {
         let mut missing = Vec::new();
-        let mut cur = Some(self.out_root.as_path());
+        let mut cur = Some(path);
         while let Some(p) = cur {
             if p.as_os_str().is_empty() || p.exists() {
                 break;
@@ -157,9 +181,56 @@ impl<'a> Ctx<'a> {
             missing.push(p.to_path_buf());
             cur = p.parent();
         }
-        fs::create_dir_all(&self.out_root)?;
-        self.created_dirs.extend(missing.into_iter().rev());
+        for p in missing.into_iter().rev() {
+            match fs::create_dir(&p) {
+                Ok(()) => self.created_dirs.push(p),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && p.is_dir() => {}
+                Err(e) => return Err(e),
+            }
+        }
         Ok(())
+    }
+
+    /// Creates `out_root` (and parents) if needed. With `unique_root` an
+    /// existing non-empty directory is never reused: `<name> (1)`, `(2)`... is
+    /// used instead and `out_root` updated to it.
+    pub(crate) fn create_root(&mut self) -> Result<(), ExtractError> {
+        if !self.unique_root {
+            let root = self.out_root.clone();
+            self.mkdirs_tracked(&root)?;
+            return Ok(());
+        }
+        let base = self.out_root.clone();
+        if let Some(parent) = base.parent() {
+            self.mkdirs_tracked(parent)?;
+        }
+        for n in 0..10_000u32 {
+            let cand = if n == 0 {
+                base.clone()
+            } else {
+                suffixed(&base, n)
+            };
+            match fs::create_dir(&cand) {
+                Ok(()) => {
+                    self.created_dirs.push(cand.clone());
+                    self.out_root = cand;
+                    return Ok(());
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    // An existing real directory with nothing in it is harmless to reuse.
+                    let md = fs::symlink_metadata(&cand)?;
+                    if md.is_dir() && fs::read_dir(&cand)?.next().is_none() {
+                        self.out_root = cand;
+                        return Ok(());
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(ExtractError::Io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("no free folder name next to {}", base.display()),
+        )))
     }
 
     /// Makes sure `rel_dir` exists below the output root as real directories.
@@ -191,59 +262,116 @@ impl<'a> Ctx<'a> {
         Ok(cur)
     }
 
-    pub(crate) fn make_dir(&mut self, rel: &Path) -> Result<(), ExtractError> {
-        self.ensure_dir(rel).map(|_| ())
+    pub(crate) fn make_dir(
+        &mut self,
+        rel: &Path,
+        mtime: Option<SystemTime>,
+    ) -> Result<(), ExtractError> {
+        let dir = self.ensure_dir(rel)?;
+        if let Some(t) = mtime {
+            // Only directories this run created get their time restored.
+            if self.created_dirs.contains(&dir) {
+                self.dir_times.push((dir, t));
+            }
+        }
+        Ok(())
     }
 
-    /// Reserves a temporary file next to the final destination of `rel`.
+    /// Reserves a uniquely named temporary file next to the final destination
+    /// of `rel` (created with create-new semantics, so it is ours alone).
+    /// Returns `(tmp, wanted destination)`.
     pub(crate) fn begin_file(&mut self, rel: &Path) -> Result<(PathBuf, PathBuf), ExtractError> {
         let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
         let parent = self.ensure_dir(parent_rel)?;
         let name = rel
             .file_name()
             .ok_or_else(|| ExtractError::UnsafePath(rel.display().to_string()))?;
-        self.tmp_counter += 1;
-        let tmp = parent.join(format!(".mdl-extract-{}.tmp", self.tmp_counter));
-        Ok((tmp, parent.join(name)))
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for _ in 0..1000 {
+            let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let tmp = parent.join(format!(
+                ".mdl-extract-{}-{:x}-{}.tmp",
+                std::process::id(),
+                nanos,
+                n
+            ));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+            {
+                Ok(_) => return Ok((tmp, parent.join(name))),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(ExtractError::Io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not reserve a temporary file name",
+        )))
     }
 
-    /// Moves a completely written temporary file onto its destination.
+    /// Moves a completely written temporary file to `dest` without ever
+    /// replacing something that already exists: if `dest` is taken (by a file
+    /// from before this run, by another extraction racing us, or by an earlier
+    /// entry of this archive) the file lands as `name (1).ext`, `name (2).ext`...
     pub(crate) fn commit_file(
         &mut self,
         tmp: &Path,
         dest: &Path,
         size: u64,
+        mtime: Option<SystemTime>,
     ) -> Result<(), ExtractError> {
         // Whatever the decoder produced must be a plain file.
-        if fs::symlink_metadata(tmp)?.file_type().is_symlink() {
-            let _ = fs::remove_file(tmp);
-            return Err(ExtractError::UnsafePath(format!(
-                "{} (symbolic link)",
-                dest.display()
-            )));
-        }
-        match fs::symlink_metadata(dest) {
-            Ok(md) if md.is_dir() => {
+        match fs::symlink_metadata(tmp) {
+            Ok(md) if md.file_type().is_symlink() => {
                 let _ = fs::remove_file(tmp);
-                return Err(ExtractError::Io(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("{} is a directory", dest.display()),
+                return Err(ExtractError::UnsafePath(format!(
+                    "{} (symbolic link)",
+                    dest.display()
                 )));
             }
-            Ok(_) => {
-                // Existing file or symlink: replace it, never write through it.
-                fs::remove_file(dest)?;
+            Ok(_) => {}
+            Err(e) => {
+                let _ = fs::remove_file(tmp);
+                return Err(e.into());
             }
-            Err(_) => {}
         }
-        if let Err(e) = fs::rename(tmp, dest) {
-            let _ = fs::remove_file(tmp);
-            return Err(e.into());
+        if let Some(t) = mtime {
+            set_file_mtime(tmp, t);
         }
-        self.created_files.push(dest.to_path_buf());
-        self.files += 1;
-        self.bytes += size;
-        Ok(())
+        let mut result = Err(io::Error::other("unreachable"));
+        for n in 0..10_000u32 {
+            let cand = if n == 0 {
+                dest.to_path_buf()
+            } else {
+                suffixed(dest, n)
+            };
+            match place_no_replace(tmp, &cand) {
+                Ok(()) => {
+                    result = Ok(cand);
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        let _ = fs::remove_file(tmp);
+        match result {
+            Ok(final_path) => {
+                self.created_files.push(final_path);
+                self.files += 1;
+                self.bytes += size;
+                Ok(())
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Streams `reader` into the file for `rel`.
@@ -251,11 +379,12 @@ impl<'a> Ctx<'a> {
         &mut self,
         rel: &Path,
         reader: &mut dyn Read,
+        mtime: Option<SystemTime>,
     ) -> Result<u64, CopyError> {
         let (tmp, dest) = self.begin_file(rel)?;
         match self.copy_into(&tmp, reader) {
             Ok(n) => {
-                self.commit_file(&tmp, &dest, n)?;
+                self.commit_file(&tmp, &dest, n, mtime)?;
                 Ok(n)
             }
             Err(e) => {
@@ -266,7 +395,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn copy_into(&mut self, tmp: &Path, reader: &mut dyn Read) -> Result<u64, CopyError> {
-        let mut file = File::create(tmp)?;
+        let mut file = File::create(tmp)?; // our own reserved temp file
         let mut buf = std::mem::take(&mut self.buf);
         buf.resize(BUF_SIZE, 0);
         let mut total = 0u64;
@@ -291,4 +420,78 @@ impl<'a> Ctx<'a> {
         file.flush()?;
         Ok(result)
     }
+}
+
+/// `name (n).ext` next to `path`.
+fn suffixed(path: &Path, n: u32) -> PathBuf {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let name = match path.extension() {
+        Some(ext) => format!("{stem} ({n}).{}", ext.to_string_lossy()),
+        None => format!("{stem} ({n})"),
+    };
+    path.with_file_name(name)
+}
+
+/// Gives `tmp` the name `dest` unless `dest` exists (`AlreadyExists`).
+/// A hard link is atomic and never replaces; where links are unsupported
+/// (exFAT, some network shares) the name is first claimed with create-new and
+/// our own empty claim file is then replaced by the finished file.
+fn place_no_replace(tmp: &Path, dest: &Path) -> io::Result<()> {
+    match fs::hard_link(tmp, dest) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
+        Err(_) => {}
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)?;
+    if let Err(e) = fs::rename(tmp, dest) {
+        let _ = fs::remove_file(dest); // remove only our own empty claim
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Best effort: failures are ignored on purpose.
+fn set_file_mtime(path: &Path, t: SystemTime) {
+    if let Ok(f) = fs::OpenOptions::new().write(true).open(path) {
+        let _ = f.set_modified(t);
+    }
+}
+
+/// Best effort: failures are ignored on purpose.
+fn set_dir_mtime(path: &Path, t: SystemTime) {
+    #[cfg(windows)]
+    let f = {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_BACKUP_SEMANTICS is required to open a directory.
+        fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(0x0200_0000)
+            .open(path)
+    };
+    #[cfg(not(windows))]
+    let f = File::open(path);
+    if let Ok(f) = f {
+        let _ = f.set_modified(t);
+    }
+}
+
+/// DOS date/time (local time, no zone) to a `SystemTime`.
+pub(crate) fn dos_local_to_system_time(
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    min: u32,
+    sec: u32,
+) -> Option<SystemTime> {
+    use chrono::{Local, NaiveDate, TimeZone};
+    let naive = NaiveDate::from_ymd_opt(year, month, day)?.and_hms_opt(hour, min, sec)?;
+    let local = Local.from_local_datetime(&naive).earliest()?;
+    Some(local.into())
 }

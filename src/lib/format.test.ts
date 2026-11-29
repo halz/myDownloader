@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { daysUntil, etaSeconds, formatBytes, formatDate, formatDateTime, formatEta, formatSpeed, percent } from './format';
+import { daysUntil, formatCountdown, etaSeconds, formatBytes, formatDate, formatDateTime, formatEta, formatSpeed, percent } from './format';
 
 describe('formatBytes', () => {
   it('uses binary units with adaptive precision', () => {
@@ -72,5 +72,14 @@ describe('dates', () => {
     const now = new Date(2025, 0, 1, 0, 0).getTime();
     expect(daysUntil(new Date(2025, 0, 11, 0, 0).getTime() / 1000, now)).toBe(10);
     expect(daysUntil(new Date(2024, 11, 30, 0, 0).getTime() / 1000, now)).toBe(-2);
+  });
+});
+
+describe('formatCountdown', () => {
+  it('formats m:ss and h:mm:ss, never negative', () => {
+    expect(formatCountdown(65)).toBe('1:05');
+    expect(formatCountdown(0.2)).toBe('0:01');
+    expect(formatCountdown(3725)).toBe('1:02:05');
+    expect(formatCountdown(-5)).toBe('0:00');
   });
 });

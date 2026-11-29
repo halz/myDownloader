@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyExtractEvent, applyProgressDelta, computeAgg, initialDownloads, replacePackages } from './store';
+import { useApp, applyExtractEvent, applyProgressDelta, computeAgg, initialDownloads, replacePackages } from './store';
 import type { DownloadItem, DownloadPackage } from './types';
 
 const item = (id: number, packageId: number, over: Partial<DownloadItem> = {}): DownloadItem => ({
@@ -14,6 +14,7 @@ const item = (id: number, packageId: number, over: Partial<DownloadItem> = {}): 
   state: 'queued',
   error: null,
   speed: 0,
+  verified: false,
   ...over,
 });
 const pkg = (id: number, items: DownloadItem[]): DownloadPackage => ({
@@ -115,5 +116,38 @@ describe('computeAgg', () => {
     expect(mk(['paused', 'paused']).status).toBe('paused');
     expect(mk(['queued', 'paused']).status).toBe('queued');
     expect(mk(['failed', 'downloading']).status).toBe('downloading');
+  });
+});
+
+describe('verified', () => {
+  it('is carried through and a change gives the item a new identity', () => {
+    const s = replacePackages(initialDownloads, [pkg(1, [item(1, 1, { state: 'completed', downloaded: 1000, verified: false })])]);
+    expect(s.itemsById[1]!.verified).toBe(false);
+    const again = replacePackages(s, [pkg(1, [item(1, 1, { state: 'completed', downloaded: 1000, verified: false })])]);
+    expect(again.itemsById[1]).toBe(s.itemsById[1]);
+    const n = replacePackages(s, [pkg(1, [item(1, 1, { state: 'completed', downloaded: 1000, verified: true })])]);
+    expect(n.itemsById[1]).not.toBe(s.itemsById[1]);
+    expect(n.itemsById[1]!.verified).toBe(true);
+  });
+  it('survives a progress delta', () => {
+    const s = replacePackages(initialDownloads, [pkg(1, [item(1, 1, { state: 'verifying', downloaded: 1000, verified: true })])]);
+    const n = applyProgressDelta(s, { totalSpeed: 0, items: [{ id: 1, downloaded: 1000, speed: 0, state: 'completed' }] });
+    expect(n.itemsById[1]).toMatchObject({ state: 'completed', verified: true });
+  });
+});
+
+describe('api status', () => {
+  it('starts unknown, follows api:status and clears when available', () => {
+    expect(useApp.getState().apiStatus).toBeNull();
+    const hold = { available: false, message: 'timeout', retryAt: 1000 };
+    useApp.getState().setApiStatus(hold);
+    expect(useApp.getState().apiStatus).toEqual(hold);
+    useApp.getState().setApiStatus({ ...hold });
+    expect(useApp.getState().apiStatus).toBe(useApp.getState().apiStatus);
+    const before = useApp.getState();
+    useApp.getState().setApiStatus({ ...hold });
+    expect(useApp.getState()).toBe(before);
+    useApp.getState().setApiStatus({ available: true, message: null, retryAt: null });
+    expect(useApp.getState().apiStatus!.available).toBe(true);
   });
 });

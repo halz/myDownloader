@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import type {
   AccountState,
+  ApiStatus,
   DownloadItem,
   DownloadPackage,
   ExtractEvent,
@@ -73,7 +74,8 @@ function itemEqual(a: DownloadItem, b: DownloadItem): boolean {
     a.downloaded === b.downloaded &&
     a.state === b.state &&
     a.error === b.error &&
-    a.speed === b.speed
+    a.speed === b.speed &&
+    a.verified === b.verified
   );
 }
 
@@ -181,9 +183,16 @@ export function applyExtractEvent(prev: DownloadsState, ev: ExtractEvent): Downl
   return { ...prev, packages, extractFile: { ...prev.extractFile, [ev.packageId]: ev.currentFile } };
 }
 
+export function apiStatusEqual(a: ApiStatus | null, b: ApiStatus | null): boolean {
+  return a === b || (!!a && !!b && a.available === b.available && a.message === b.message && a.retryAt === b.retryAt);
+}
+
 interface AppState extends DownloadsState {
   account: AccountState | null;
   settings: Settings | null;
+  /** Rapidgator API hold; null until loaded. The banner shows while `available` is false. */
+  apiStatus: ApiStatus | null;
+  setApiStatus: (s: ApiStatus) => void;
   setAccount: (a: AccountState) => void;
   setSettings: (s: Settings) => void;
   setPackages: (list: DownloadPackage[]) => void;
@@ -195,6 +204,8 @@ export const useApp = create<AppState>((set) => ({
   ...initialDownloads,
   account: null,
   settings: null,
+  apiStatus: null,
+  setApiStatus: (apiStatus) => set((s) => (apiStatusEqual(s.apiStatus, apiStatus) ? s : { apiStatus })),
   setAccount: (account) => set({ account }),
   setSettings: (settings) => set({ settings }),
   setPackages: (list) => set((s) => replacePackages(s, list)),

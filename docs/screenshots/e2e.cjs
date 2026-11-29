@@ -105,6 +105,78 @@ const ok = (c, m) => { if (!c) throw new Error('FAIL: ' + m); console.log('ok  '
   await page.getByRole('dialog').waitFor();
   ok(true, 'logout reopens the login dialog');
 
+  // ---- second session: seeded data (API hold, failed -> start, unverified mark, opening folders)
+  const page2 = await (await browser.newContext({ viewport: { width: 1200, height: 800 } })).newPage();
+  page2.on('pageerror', (e) => errs.push(e.message));
+  page2.on('console', (m) => m.type() === 'error' && errs.push(m.text()));
+  await page2.goto(`${BASE}?loggedin=1&speed=1`);
+  await page2.waitForSelector('[role=row]');
+  const row = (name) => page2.locator('[role=row]', { hasText: name }).first();
+
+  // unverified mark: text, tooltip; a verified file has none
+  const unv = row('Holiday.Footage.2024.part05.rar');
+  await unv.getByText('未検証').waitFor({ timeout: 5000 });
+  ok(await unv.getByText('未検証').isVisible(), '未検証 mark shown on a completed file that was not verified');
+  ok((await unv.getByText('未検証').getAttribute('title')).includes('MD5'), '未検証 tooltip explains the MD5 check');
+  ok((await row('01 - Opening.flac').getByText('未検証').count()) === 0, 'a verified file has no 未検証 mark');
+  ok(await row('01 - Opening.flac').locator('[title*="MD5"]').count() === 1, 'a verified file shows a quiet check with a tooltip');
+
+  // 開始 on a failed item re-queues it
+  const failed = row('03 - Finale.flac');
+  ok(await failed.getByText('失敗', { exact: true }).isVisible(), 'seed has a failed item');
+  await failed.click({ button: 'right' });
+  const startItem = page2.getByRole('menuitem', { name: '開始' });
+  ok(await startItem.isEnabled(), '開始 is enabled for a failed item');
+  ok(await page2.getByRole('menuitem', { name: '再試行' }).isEnabled(), '再試行 is still offered for a failed item');
+  await startItem.click();
+  await page2.waitForFunction(() => {
+    const r = [...document.querySelectorAll('[role=row]')].find((x) => x.textContent.includes('03 - Finale.flac'));
+    return r && !r.textContent.includes('失敗');
+  }, null, { timeout: 5000 });
+  ok(true, '開始 re-queued the failed item (no longer 失敗)');
+  await row('01 - Opening.flac').click({ button: 'right' });
+  ok(!(await page2.getByRole('menuitem', { name: '開始' }).isEnabled()), '開始 is disabled for a completed item');
+  await page2.keyboard.press('Escape');
+
+  // opening folders goes through the backend commands
+  await row('Holiday.Footage.2024.part01.rar').click({ button: 'right' });
+  await page2.getByRole('menuitem', { name: 'フォルダを開く' }).click();
+  await page2.waitForFunction(() => window.__mock.opened.length > 0);
+  const op = await page2.evaluate(() => window.__mock.opened.slice());
+  ok(op[0].kind === 'reveal' && op[0].path.endsWith('part01.rar.part'), 'reveal_item used for an item: ' + op[0].path);
+  await row('Music.Collection.FLAC').click({ button: 'right' });
+  await page2.getByRole('menuitem', { name: 'フォルダを開く' }).click();
+  await page2.waitForFunction(() => window.__mock.opened.length > 1);
+  ok((await page2.evaluate(() => window.__mock.opened[1].kind)) === 'open', 'open_package_dir used for a package');
+
+  // API hold banner
+  const banner = page2.getByTestId('api-hold');
+  ok((await banner.count()) === 0, 'no banner while the API is available');
+  await page2.evaluate(() => window.__mock.apiHold({ seconds: 60 }));
+  await banner.waitFor();
+  ok((await banner.textContent()).includes('タイムアウト'), 'banner shows the error text');
+  const next = page2.getByTestId('api-hold-next');
+  const t1 = await next.textContent();
+  await page2.waitForTimeout(2300);
+  const t2 = await next.textContent();
+  ok(t1 !== t2 && /あと \d+:\d\d/.test(t2), `countdown runs (${t1.trim()} -> ${t2.trim()})`);
+  await banner.getByRole('button', { name: '今すぐ再試行' }).click();
+  await banner.waitFor({ state: 'detached' });
+  ok(true, '今すぐ再試行 clears the banner');
+  await page2.evaluate(() => window.__mock.apiHold({ seconds: 2 }));
+  await banner.waitFor();
+  await banner.waitFor({ state: 'detached', timeout: 6000 });
+  ok(true, 'banner clears by itself when the hold ends');
+  await page2.evaluate(() => window.__mock.apiHold({ seconds: null }));
+  await banner.waitFor();
+  ok((await banner.textContent()).includes('自動再試行の予定はありません'), 'banner copes with no scheduled retry');
+  await page2.getByRole('button', { name: 'すべて開始' }).click();
+  await banner.waitFor({ state: 'detached' });
+  ok(true, 'すべて開始 lifts the hold');
+  await page2.goto(`${BASE}?loggedin=1&lang=en&apihold=1`);
+  await banner.waitFor();
+  ok((await banner.textContent()).includes('Retry now') && (await banner.textContent()).includes('Next automatic attempt'), 'banner is localised in English and loaded at startup');
+
   console.log(errs.length ? 'console errors:\n' + errs.join('\n') : 'no console errors');
   await browser.close();
   if (errs.length) process.exit(1);

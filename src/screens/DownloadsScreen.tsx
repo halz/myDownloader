@@ -3,10 +3,11 @@ import { ConfirmDialog, Icon, ProgressBar, StateBadge } from '../components/comm
 import { ContextMenu, type MenuItem } from '../components/ContextMenu';
 import { invoke } from '../lib/ipc';
 import { refreshPackages, run } from '../lib/actions';
-import { etaSeconds, formatBytes, formatEta, formatSpeed, percent } from '../lib/format';
+import { etaSeconds, formatBytes, formatClock, formatCountdown, formatEta, formatSpeed, percent } from '../lib/format';
 import { useT, type TFn } from '../lib/i18n';
 import { useList } from '../lib/listStore';
-import { copyText, itemPath, openPath, revealPath } from '../lib/platform';
+import { copyText } from '../lib/platform';
+import { isUnverified, pausableIds, retryableIds, startableIds } from '../lib/itemActions';
 import { itemKey, pkgKey, resolveSelection } from '../lib/selection';
 import { useApp, type PkgMeta } from '../lib/store';
 import { useUi } from '../lib/ui';
@@ -41,7 +42,10 @@ const ItemRow = memo(function ItemRow({
 }) {
   const t = useT();
   const it = useApp((s) => s.itemsById[id]);
+  const verifyMd5 = useApp((s) => s.settings?.verifyMd5 ?? false);
   if (!it) return null;
+  const unverified = isUnverified(it, verifyMd5);
+  const verified = verifyMd5 && it.state === 'completed' && it.verified;
   const pct = it.state === 'completed' ? 100 : percent(it.downloaded, it.size);
   const active = it.state === 'downloading';
   const tone = it.state === 'failed' ? 'err' : it.state === 'completed' ? 'ok' : it.state === 'paused' ? 'warn' : 'accent';
@@ -66,8 +70,20 @@ const ItemRow = memo(function ItemRow({
       <ProgressBar value={pct} tone={tone} label={it.name} />
       <div className="tnum text-right">{active ? formatSpeed(it.speed) : ''}</div>
       <div className="tnum text-right text-muted">{active ? formatEta(etaSeconds(it.size, it.downloaded, it.speed)) : ''}</div>
-      <div>
-        <StateBadge state={it.state} label={t(`state.${it.state}`)} />
+      <div className="flex min-w-0 items-center gap-1">
+        {unverified ? (
+          <span className="badge bg-warn-bg text-warn" title={t('dl.unverified.tip')}>
+            <Icon name="alert" size={11} />
+            {t(`state.${it.state}`)} · {t('dl.unverified')}
+          </span>
+        ) : (
+          <StateBadge state={it.state} label={t(`state.${it.state}`)} />
+        )}
+        {verified && (
+          <span className="shrink-0 text-muted" title={t('dl.verified.tip')} aria-label={t('dl.verified.tip')}>
+            <Icon name="check" size={11} />
+          </span>
+        )}
       </div>
     </div>
   );
@@ -169,6 +185,45 @@ function ExtractBadge({ state, t }: { state: PkgMeta['extractState']; t: TFn }) 
   );
 }
 
+// ------------------------------------------------------------ API hold
+
+function ApiHoldBanner() {
+  const t = useT();
+  const st = useApp((s) => s.apiStatus);
+  const [now, setNow] = useState(() => Date.now());
+  const held = !!st && !st.available;
+  useEffect(() => {
+    if (!held) return;
+    setNow(Date.now());
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [held]);
+  if (!st || st.available) return null;
+  const left = st.retryAt != null ? st.retryAt - now / 1000 : null;
+  return (
+    <div role="status" className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-line bg-warn-bg px-3 py-2" data-testid="api-hold">
+      <Icon name="alert" size={15} className="shrink-0 text-warn" />
+      <div className="min-w-0 flex-1">
+        <div className="font-medium text-warn">{t('api.hold.title')}</div>
+        <div className="truncate text-[12px] text-fg" title={st.message ?? undefined}>
+          {st.message || t('api.hold.noMessage')}
+        </div>
+        <div className="tnum text-[12px] text-muted" data-testid="api-hold-next">
+          {st.retryAt == null
+            ? t('api.hold.manual')
+            : left! > 0
+              ? t('api.hold.next', { time: formatClock(st.retryAt), left: formatCountdown(left!) })
+              : t('api.hold.now')}
+        </div>
+      </div>
+      <button className="btn" onClick={() => void run(async () => useApp.getState().setApiStatus(await invoke('resume_api')))}>
+        <Icon name="retry" size={13} />
+        {t('api.hold.retryNow')}
+      </button>
+    </div>
+  );
+}
+
 // ------------------------------------------------------------------ screen
 
 export function DownloadsScreen() {
@@ -236,21 +291,15 @@ export function DownloadsScreen() {
     return ids.map((i) => m[i]).filter((x): x is DownloadItem => !!x);
   };
   const doStart = () => {
-    const ids = itemsOf(getResolved().allItemIds)
-      .filter((i) => i.state === 'paused' || i.state === 'failed')
-      .map((i) => i.id);
+    const ids = startableIds(itemsOf(getResolved().allItemIds));
     if (ids.length) void run(() => invoke('start_items', { ids }));
   };
   const doPause = () => {
-    const ids = itemsOf(getResolved().allItemIds)
-      .filter((i) => ['queued', 'downloading', 'resolving'].includes(i.state))
-      .map((i) => i.id);
+    const ids = pausableIds(itemsOf(getResolved().allItemIds));
     if (ids.length) void run(() => invoke('pause_items', { ids }));
   };
   const doRetry = () => {
-    const ids = itemsOf(getResolved().allItemIds)
-      .filter((i) => i.state === 'failed')
-      .map((i) => i.id);
+    const ids = retryableIds(itemsOf(getResolved().allItemIds));
     if (ids.length) void run(() => invoke('retry_items', { ids }));
   };
   const doExtract = () => {
@@ -263,20 +312,10 @@ export function DownloadsScreen() {
   const doOpen = () => {
     const first = [...useList.getState().sel.selected].sort((a, b) => order.indexOf(a) - order.indexOf(b))[0];
     if (!first) return;
-    const app = useApp.getState();
     const id = Number(first.slice(2));
-    void run(async () => {
-      if (first.startsWith('p:')) {
-        const p = app.packages.find((x) => x.id === id);
-        if (p) await openPath(p.destDir);
-      } else {
-        const it = app.itemsById[id];
-        const p = it && app.packages.find((x) => x.id === it.packageId);
-        if (!it || !p) return;
-        if (it.downloaded > 0 || it.state === 'completed') await revealPath(itemPath(p.destDir, it.relativeDir, it.name));
-        else await openPath(it.relativeDir ? itemPath(p.destDir, it.relativeDir, '') : p.destDir);
-      }
-    });
+    // the backend knows the real file name (`.part`, sanitised, de-duplicated), so it resolves the path
+    if (first.startsWith('p:')) void run(() => invoke('open_package_dir', { packageId: id }));
+    else void run(() => invoke('reveal_item', { id }));
   };
   const doCopy = () => {
     const urls = itemsOf(getResolved().allItemIds).map((i) => i.url);
@@ -306,11 +345,15 @@ export function DownloadsScreen() {
   const hasSel = sel.selected.size > 0;
   const aggs = useApp.getState().aggs;
   const canExtract = resolved.packageIds.some((id) => aggs[id]?.status === 'completed');
+  const selItems = itemsOf(resolved.allItemIds);
+  const canStart = startableIds(selItems).length > 0;
+  const canPause = pausableIds(selItems).length > 0;
+  const canRetry = retryableIds(selItems).length > 0;
 
   const menuItems: MenuItem[] = [
-    { label: t('menu.start'), icon: 'play', onClick: doStart },
-    { label: t('menu.pause'), icon: 'pause', onClick: doPause },
-    { label: t('menu.retry'), icon: 'retry', onClick: doRetry },
+    { label: t('menu.start'), icon: 'play', onClick: doStart, disabled: !canStart },
+    { label: t('menu.pause'), icon: 'pause', onClick: doPause, disabled: !canPause },
+    { label: t('menu.retry'), icon: 'retry', onClick: doRetry, disabled: !canRetry },
     ...(resolved.packageIds.length ? ([{ label: t('menu.extract'), icon: 'archive', onClick: doExtract, disabled: !canExtract }] as MenuItem[]) : []),
     { separator: true },
     { label: t('menu.openFolder'), icon: 'folder', onClick: doOpen },
@@ -375,7 +418,7 @@ export function DownloadsScreen() {
           {t('dl.addLinks')}
         </button>
         <span className="mx-1 h-5 w-px bg-line" />
-        <button className="btn" onClick={() => void run(() => invoke('start_all'))}>
+        <button className="btn" title={t('dl.startAll.tip')} onClick={() => void run(() => invoke('start_all'))}>
           <Icon name="play" size={13} />
           {t('dl.startAll')}
         </button>
@@ -396,6 +439,8 @@ export function DownloadsScreen() {
           {t('dl.summary', { p: packages.length, n: totalItems })}
         </span>
       </div>
+
+      <ApiHoldBanner />
 
       <div className={`${GRID} h-7 border-b border-line bg-surface text-[12px] text-muted`} role="row">
         <div className="pl-7">{t('col.name')}</div>

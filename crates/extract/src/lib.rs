@@ -133,6 +133,8 @@ pub fn extract_set(
         .ok_or_else(|| ExtractError::Corrupt("archive set has no volumes".into()))?;
     check_volumes(set)?;
 
+    // With `to_subfolder` the real folder is chosen by `Ctx::create_root`
+    // (`<base>`, or `<base> (1)`... when that exists and is not empty).
     let out_root = if options.to_subfolder {
         let base = names::entry_rel_path(&detect::base_name(first))
             .ok()
@@ -148,7 +150,13 @@ pub fn extract_set(
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-    let mut ctx = common::Ctx::new(archive_name, out_root.clone(), progress, cancel);
+    let mut ctx = common::Ctx::new(
+        archive_name,
+        out_root,
+        options.to_subfolder,
+        progress,
+        cancel,
+    );
 
     let mut candidates: Vec<Option<&str>> = vec![None];
     for p in &options.passwords {
@@ -159,26 +167,36 @@ pub fn extract_set(
 
     let mut done = false;
     for pw in candidates {
-        ctx.check_cancel()?;
+        if let Err(e) = ctx.check_cancel() {
+            ctx.cleanup_attempt();
+            return Err(e);
+        }
         ctx.reset_attempt();
-        ctx.create_root()?;
-        let result = match set.kind {
-            ArchiveKind::Zip => zip_fmt::extract(set, &mut ctx, pw),
-            ArchiveKind::SevenZ => sevenz_fmt::extract(set, &mut ctx, pw),
-            ArchiveKind::Rar => rar_fmt::extract(set, &mut ctx, pw),
+        let result = match ctx.create_root() {
+            Ok(()) => match set.kind {
+                ArchiveKind::Zip => zip_fmt::extract(set, &mut ctx, pw),
+                ArchiveKind::SevenZ => sevenz_fmt::extract(set, &mut ctx, pw),
+                ArchiveKind::Rar => rar_fmt::extract(set, &mut ctx, pw),
+            },
+            Err(e) => Err(e),
         };
         match result {
             Ok(()) => {
                 done = true;
                 break;
             }
+            // Either way only what this run created is removed.
             Err(ExtractError::WrongPassword) => ctx.cleanup_attempt(),
-            Err(e) => return Err(e),
+            Err(e) => {
+                ctx.cleanup_attempt();
+                return Err(e);
+            }
         }
     }
     if !done {
         return Err(ExtractError::WrongPassword);
     }
+    ctx.apply_dir_times();
     ctx.finish_progress();
 
     if options.delete_archives {
@@ -187,7 +205,7 @@ pub fn extract_set(
         }
     }
     Ok(ExtractReport {
-        output_dir: out_root,
+        output_dir: ctx.out_root().to_path_buf(),
         files: ctx.files,
         bytes: ctx.bytes,
     })

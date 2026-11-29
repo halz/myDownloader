@@ -70,3 +70,17 @@ export function formatDateTime(unixSeconds: number | null | undefined): string {
 export function daysUntil(unixSeconds: number, nowMs: number = Date.now()): number {
   return Math.ceil((unixSeconds * 1000 - nowMs) / 86_400_000);
 }
+
+/** Local clock time HH:mm:ss from unix seconds. */
+export function formatClock(unixSeconds: number): string {
+  const d = new Date(unixSeconds * 1000);
+  return `${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`;
+}
+
+/** Remaining time as m:ss (h:mm:ss from one hour); 0:00 once reached. */
+export function formatCountdown(seconds: number): string {
+  const s = Math.max(0, Math.ceil(seconds));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return h > 0 ? `${h}:${p2(m)}:${p2(s % 60)}` : `${m}:${p2(s % 60)}`;
+}

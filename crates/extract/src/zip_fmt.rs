@@ -6,6 +6,8 @@ use crate::detect::next_volume_path;
 use crate::names::{decode_zip_name, entry_rel_path};
 use crate::{ArchiveSet, ExtractError};
 use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use zip::extra_fields::ExtraField;
 use zip::result::ZipError;
 use zip::ZipArchive;
 
@@ -17,6 +19,46 @@ struct Planned {
     skip: bool,
     size: u64,
     encrypted: bool,
+    mtime: Option<SystemTime>,
+}
+
+/// Modification time of an entry. Prefers the UTC fields (NTFS, extended
+/// timestamp); the plain DOS time has no zone and is read as local time.
+fn entry_mtime<R: std::io::Read>(e: &zip::read::ZipFile<'_, R>) -> Option<SystemTime> {
+    let mut ut = None;
+    let mut ntfs = None;
+    for f in e.extra_data_fields() {
+        match f {
+            ExtraField::ExtendedTimestamp(t) => {
+                ut = ut.or(t
+                    .mod_time()
+                    .map(|s| UNIX_EPOCH + Duration::from_secs(s as u64)))
+            }
+            ExtraField::Ntfs(n) => {
+                // FILETIME: 100 ns ticks since 1601-01-01.
+                const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+                let m = n.mtime();
+                if m >= EPOCH_DIFF_100NS {
+                    ntfs = ntfs.or(Some(
+                        UNIX_EPOCH + Duration::from_nanos((m - EPOCH_DIFF_100NS) * 100),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(t) = ut.or(ntfs) {
+        return Some(t);
+    }
+    let d = e.last_modified()?;
+    crate::common::dos_local_to_system_time(
+        d.year().into(),
+        d.month().into(),
+        d.day().into(),
+        d.hour().into(),
+        d.minute().into(),
+        d.second().into(),
+    )
 }
 
 fn map_open_err(e: ZipError, set: &ArchiveSet) -> ExtractError {
@@ -61,6 +103,12 @@ pub(crate) fn extract(
         let is_dir = e.is_dir() || name.ends_with('/') || name.ends_with('\\');
         let skip = e.is_symlink();
         let size = e.size();
+        let encrypted = e.encrypted();
+        drop(e);
+        let mtime = zip
+            .by_index_raw(index)
+            .ok()
+            .and_then(|raw| entry_mtime(&raw));
         if !is_dir && !skip && rel.is_some() {
             ctx.total += size;
         }
@@ -71,7 +119,8 @@ pub(crate) fn extract(
             is_dir,
             skip,
             size,
-            encrypted: e.encrypted(),
+            encrypted,
+            mtime,
         });
     }
 
@@ -83,7 +132,7 @@ pub(crate) fn extract(
             continue;
         }
         if p.is_dir {
-            ctx.make_dir(&rel)?;
+            ctx.make_dir(&rel, p.mtime)?;
             continue;
         }
         ctx.start_entry(&p.name);
@@ -103,7 +152,7 @@ pub(crate) fn extract(
             Err(ZipError::Io(e)) => return Err(ExtractError::Io(e)),
             Err(e) => return Err(ExtractError::Corrupt(format!("{}: {e}", p.name))),
         };
-        match ctx.write_file(&rel, &mut file) {
+        match ctx.write_file(&rel, &mut file, p.mtime) {
             Ok(_) => {
                 if p.encrypted && p.size > 0 {
                     encrypted_ok = true;

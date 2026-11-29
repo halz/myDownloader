@@ -2833,6 +2833,7 @@ dependencies = [
 name = "mydownloader-extract"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "encoding_rs",
  "sevenz-rust2",
  "tempfile",

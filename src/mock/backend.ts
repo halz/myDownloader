@@ -3,12 +3,13 @@
  * page is not running inside Tauri. Query parameters:
  *   ?loggedin=1   start logged in        ?lang=en     start in English
  *   ?speed=20     simulation speed       ?stress=2000 seed N extra items
- *   ?empty=1      no packages
+ *   ?empty=1      no packages   ?apihold=1 start with the API on hold
  * Log in with any e-mail/password; an e-mail containing "2fa" needs code 123456,
  * password "wrong" is rejected. `window.__mock` exposes helpers for tests.
  */
 import type {
   AccountState,
+  ApiStatus,
   AuthRequiredEvent,
   CheckedLink,
   Commands,
@@ -53,7 +54,7 @@ let settings: Settings = {
   defaultDestDir: '/home/user/Downloads',
   recentDestDirs: ['/home/user/Downloads', '/mnt/nas/backups', '/home/user/Videos/Archive'],
   maxConcurrentDownloads: 3,
-  connectionsPerFile: 4,
+  connectionsPerFile: 2,
   speedLimitEnabled: false,
   speedLimitKib: 5120,
   autoStart: true,
@@ -73,6 +74,7 @@ let nextItem = 1000;
 const runtime = new Map<number, { ticks: number }>();
 const completedNotified = new Set<number>();
 const opened: { kind: string; path: string }[] = [];
+let apiStatus: ApiStatus = { available: true, message: null, retryAt: null };
 let pickCounter = 0;
 
 function loggedOutState(): AccountState {
@@ -108,7 +110,7 @@ function mkItem(
   name: string,
   size: number,
   state: ItemState,
-  opts: { frac?: number; error?: string; dir?: string } = {},
+  opts: { frac?: number; error?: string; dir?: string; unverified?: boolean } = {},
 ): DownloadItem {
   const id = nextItem++;
   const fileId = (1000000 + id * 7919).toString(36);
@@ -126,6 +128,7 @@ function mkItem(
     state,
     error: opts.error ?? null,
     speed: 0,
+    verified: state === 'completed' && !opts.unverified,
   };
 }
 
@@ -152,7 +155,7 @@ function seed() {
     mkItem(p1.id, 'Holiday.Footage.2024.part02.rar', 1.2 * GB, 'downloading', { frac: 0.18 }),
     mkItem(p1.id, 'Holiday.Footage.2024.part03.rar', 1.2 * GB, 'queued'),
     mkItem(p1.id, 'Holiday.Footage.2024.part04.rar', 740 * MB, 'queued'),
-    mkItem(p1.id, 'Holiday.Footage.2024.part05.rar', 1.2 * GB, 'completed'),
+    mkItem(p1.id, 'Holiday.Footage.2024.part05.rar', 1.2 * GB, 'completed', { unverified: true }),
   ];
   const p2 = mkPkg('ProjectBackup_2024-11', '/mnt/nas/backups', 5, { hasPassword: true, extractState: 'extracting', extractProgress: 0.42 });
   p2.items = [
@@ -213,6 +216,13 @@ if (params.get('loggedin') === '1') {
   account = loggedInState('taro.yamada@example.com', true);
 }
 seed();
+if (params.get('apihold') === '1') {
+  apiStatus = {
+    available: false,
+    message: L('Rapidgator APIに接続できません (タイムアウト)', 'Cannot reach the Rapidgator API (timeout)'),
+    retryAt: now() + 90,
+  };
+}
 
 // ----------------------------------------------------------------- engine
 
@@ -222,6 +232,7 @@ function itemBase(id: number): number {
 
 function tick() {
   let structural = false;
+  if (!apiStatus.available && apiStatus.retryAt != null && apiStatus.retryAt <= now()) setApi({ available: true, message: null, retryAt: null });
   const changed = new Map<number, DownloadItem>();
   const all = packages.flatMap((p) => p.items);
   let active = all.filter((i) => i.state === 'resolving' || i.state === 'downloading').length;
@@ -229,7 +240,7 @@ function tick() {
   const cap = stress > 0 ? 100000 : settings.maxConcurrentDownloads;
 
   for (const it of all) {
-    if (it.state === 'queued' && active < cap) {
+    if (it.state === 'queued' && active < cap && apiStatus.available) {
       it.state = 'resolving';
       runtime.set(it.id, { ticks: 2 });
       active++;
@@ -263,6 +274,7 @@ function tick() {
         it.speed = 0;
         rt.ticks = 2;
         it.state = settings.verifyMd5 ? 'verifying' : 'completed';
+        it.verified = false;
         structural = true;
       }
       total += it.speed;
@@ -270,6 +282,7 @@ function tick() {
     } else if (it.state === 'verifying') {
       if (--rt.ticks <= 0) {
         it.state = 'completed';
+        it.verified = true;
         structural = true;
       }
       changed.set(it.id, it);
@@ -459,6 +472,11 @@ function addPackage(name: string, destDir: string, password: string | null, link
   return p.id;
 }
 
+function setApi(next: ApiStatus) {
+  apiStatus = next;
+  emit('api:status', clone(apiStatus));
+}
+
 function setState(ids: number[], from: ItemState[], to: ItemState) {
   for (const p of packages)
     for (const it of p.items)
@@ -466,6 +484,7 @@ function setState(ids: number[], from: ItemState[], to: ItemState) {
         it.state = to;
         it.speed = 0;
         if (to === 'queued') it.error = null;
+        if (to !== 'completed') it.verified = false;
       }
   for (const p of packages) {
     if (p.items.some((i) => i.state !== 'completed')) completedNotified.delete(p.id);
@@ -524,6 +543,8 @@ const impl: Impl = {
     return null;
   },
   start_all: () => {
+    // like the real backend, this also lifts an API hold
+    if (!apiStatus.available) setApi({ available: true, message: null, retryAt: null });
     setState(packages.flatMap((p) => p.items.map((i) => i.id)), ['paused', 'failed'], 'queued');
     return null;
   },
@@ -544,6 +565,26 @@ const impl: Impl = {
     p.extractError = null;
     emit('downloads:changed', null);
     return null;
+  },
+
+  reveal_item: ({ id }) => {
+    const p = packages.find((x) => x.items.some((i) => i.id === id));
+    const it = p?.items.find((i) => i.id === id);
+    if (!p || !it) throw L('ファイルが見つかりません', 'Item not found');
+    const file = it.state === 'completed' ? it.name : `${it.name}.part`;
+    opened.push({ kind: 'reveal', path: [p.destDir, it.relativeDir, file].filter(Boolean).join('/') });
+    return null;
+  },
+  open_package_dir: ({ packageId }) => {
+    const p = packages.find((x) => x.id === packageId);
+    if (!p) throw L('パッケージが見つかりません', 'Package not found');
+    opened.push({ kind: 'open', path: p.destDir });
+    return null;
+  },
+  get_api_status: () => clone(apiStatus),
+  resume_api: () => {
+    setApi({ available: true, message: null, retryAt: null });
+    return clone(apiStatus);
   },
 
   browse_folder: async (a) => {
@@ -587,10 +628,6 @@ export function mockPickFolder(): string {
   return dirs[pickCounter++ % dirs.length]!;
 }
 
-export function mockOpened(kind: string, path: string) {
-  opened.push({ kind, path });
-}
-
 declare global {
   interface Window {
     __mock?: {
@@ -598,6 +635,9 @@ declare global {
       opened: typeof opened;
       packages: () => DownloadPackage[];
       authRequired: (e: AuthRequiredEvent) => void;
+      /** Puts the queue on API hold (default: 90 s, localised message). */
+      apiHold: (opts?: { message?: string; seconds?: number | null }) => void;
+      apiClear: () => void;
     };
   }
 }
@@ -607,5 +647,12 @@ if (typeof window !== 'undefined') {
     opened,
     packages: () => packages,
     authRequired: (e) => emit('auth:required', e),
+    apiHold: (o = {}) =>
+      setApi({
+        available: false,
+        message: o.message ?? L('Rapidgator APIに接続できません (タイムアウト)', 'Cannot reach the Rapidgator API (timeout)'),
+        retryAt: o.seconds === null ? null : now() + (o.seconds ?? 90),
+      }),
+    apiClear: () => setApi({ available: true, message: null, retryAt: null }),
   };
 }

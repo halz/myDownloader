@@ -4,6 +4,7 @@ use crate::common::Ctx;
 use crate::detect::next_volume_path;
 use crate::names::entry_rel_path;
 use crate::{ArchiveSet, ExtractError};
+use std::time::SystemTime;
 use unrar::error::{Code, UnrarError};
 use unrar::Archive;
 
@@ -88,6 +89,7 @@ pub(crate) fn extract(
         let encrypted = h.is_encrypted();
         let is_dir = h.is_directory();
         let skip = is_symlink(h.file_attr, is_dir);
+        let mtime = dos_time(h.file_time);
         let rel = entry_rel_path(&name)?;
         let Some(rel) = rel.filter(|_| !skip) else {
             archive = entry
@@ -96,7 +98,7 @@ pub(crate) fn extract(
             continue;
         };
         if is_dir {
-            ctx.make_dir(&rel)?;
+            ctx.make_dir(&rel, mtime)?;
             archive = entry
                 .skip()
                 .map_err(|e| map_err(e, set, encrypted, encrypted_ok))?;
@@ -107,7 +109,7 @@ pub(crate) fn extract(
         match entry.extract_to(&tmp) {
             Ok(next) => {
                 archive = next;
-                ctx.commit_file(&tmp, &dest, size)?;
+                ctx.commit_file(&tmp, &dest, size, mtime)?;
                 ctx.tick(size);
                 if encrypted && size > 0 {
                     encrypted_ok = true;
@@ -120,4 +122,20 @@ pub(crate) fn extract(
         }
     }
     Ok(())
+}
+
+/// UnRAR reports modification times as DOS date/time (local time, 2 s steps).
+fn dos_time(t: u32) -> Option<SystemTime> {
+    if t == 0 {
+        return None;
+    }
+    let (date, time) = (t >> 16, t & 0xFFFF);
+    crate::common::dos_local_to_system_time(
+        1980 + (date >> 9) as i32,
+        (date >> 5) & 0xF,
+        date & 0x1F,
+        time >> 11,
+        (time >> 5) & 0x3F,
+        (time & 0x1F) * 2,
+    )
 }

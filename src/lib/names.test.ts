@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { derivePackageName, derivePackageNameFromLinks, joinPath } from './names';
+import { derivePackageName, derivePackageNameFromLinks } from './names';
 
 describe('derivePackageName', () => {
   it('drops the extension', () => {
@@ -22,13 +22,5 @@ describe('derivePackageName', () => {
   it('uses the first usable link name', () => {
     expect(derivePackageNameFromLinks([{ name: null }, { name: 'a.part1.rar' }, { name: 'b.rar' }])).toBe('a');
     expect(derivePackageNameFromLinks([], 'fallback')).toBe('fallback');
-  });
-});
-
-describe('joinPath', () => {
-  it('keeps the separator style of the base', () => {
-    expect(joinPath('/home/u/dl', 'sub', 'f.txt')).toBe('/home/u/dl/sub/f.txt');
-    expect(joinPath('C:\\Users\\u', 'sub/dir', 'f.txt')).toBe('C:\\Users\\u\\sub\\dir\\f.txt');
-    expect(joinPath('/a/', '', 'b')).toBe('/a/b');
   });
 });

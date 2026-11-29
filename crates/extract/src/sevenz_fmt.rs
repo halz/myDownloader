@@ -8,6 +8,7 @@ use crate::{ArchiveSet, ExtractError};
 use sevenz_rust2::{ArchiveReader, Error as SzError, Password};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::time::SystemTime;
 
 fn missing_next(set: &ArchiveSet) -> Option<ExtractError> {
     let next = set.volumes.last().and_then(|l| next_volume_path(l))?;
@@ -93,10 +94,10 @@ pub(crate) fn extract(
                 return Ok(());
             };
             if entry.is_directory() {
-                return ctx.make_dir(&rel);
+                return ctx.make_dir(&rel, mtime(entry));
             }
             ctx.start_entry(entry.name());
-            match ctx.write_file(&rel, data) {
+            match ctx.write_file(&rel, data, mtime(entry)) {
                 Ok(n) => {
                     if n > 0 {
                         encrypted_ok = true;
@@ -131,4 +132,13 @@ pub(crate) fn extract(
 /// Windows reparse-point attribute.
 fn is_symlink(attr: u32) -> bool {
     (attr & 0x8000 != 0 && (attr >> 16) & 0o170000 == 0o120000) || attr & 0x400 != 0
+}
+
+/// 7z stores UTC FILETIME values.
+fn mtime(e: &sevenz_rust2::ArchiveEntry) -> Option<SystemTime> {
+    if e.has_last_modified_date {
+        Some(e.last_modified_date().into())
+    } else {
+        None
+    }
 }

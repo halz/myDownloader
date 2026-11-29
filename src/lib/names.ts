@@ -32,14 +32,3 @@ export function derivePackageNameFromLinks(
   }
   return fallback;
 }
-
-/** Joins path segments using the separator style of `base`. */
-export function joinPath(base: string, ...parts: string[]): string {
-  const sep = base.includes('\\') && !base.includes('/') ? '\\' : '/';
-  let out = base.replace(/[\\/]+$/, '');
-  for (const p of parts) {
-    const clean = p.replace(/^[\\/]+|[\\/]+$/g, '');
-    if (clean) out += sep + clean.replace(/[\\/]/g, sep);
-  }
-  return out || base;
-}

@@ -90,6 +90,7 @@ export async function initApp(): Promise<() => void> {
       if (a.loggedIn) useUi.getState().closeLogin();
       else if (!useUi.getState().login.open) useUi.getState().openLogin();
     }),
+    await listen('api:status', (st) => useApp.getState().setApiStatus(st)),
     await listen('auth:required', (ev) => {
       useUi.getState().openLogin(ev.message, useApp.getState().account?.email ?? null);
     }),
@@ -104,6 +105,12 @@ export async function initApp(): Promise<() => void> {
       })
       .catch(toastError),
     refreshPackages(),
+    invoke('get_api_status')
+      .then((st) => {
+        // an `api:status` event that arrived meanwhile is newer than this answer
+        if (!useApp.getState().apiStatus) useApp.getState().setApiStatus(st);
+      })
+      .catch(() => {}),
   ]);
 
   const timer = setInterval(() => {
