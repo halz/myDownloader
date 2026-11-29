@@ -265,4 +265,33 @@ mod tests {
             assert!(src2.exists());
         }
     }
+
+    #[test]
+    fn a_checked_temp_copy_is_promoted_without_replacing_anything() {
+        let d = tempfile::tempdir().unwrap();
+        let dst = d.path().join("Book 03.zip");
+        let tmp = tmp_path(&dst);
+        std::fs::write(&tmp, b"book data").unwrap();
+        assert_eq!(signature(&tmp).unwrap(), signature(&tmp).unwrap());
+        promote(&tmp, &dst).unwrap();
+        assert!(!tmp.exists());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"book data");
+        // something else is there: promoting fails and touches neither file
+        let tmp2 = d.path().join(".other.aitmp");
+        std::fs::write(&tmp2, b"copy").unwrap();
+        let e = promote(&tmp2, &dst).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"book data");
+        assert_eq!(std::fs::read(&tmp2).unwrap(), b"copy");
+        // the signature tells files apart by size and content
+        let a = d.path().join("a");
+        let b = d.path().join("b");
+        std::fs::write(&a, b"12345").unwrap();
+        std::fs::write(&b, b"12346").unwrap();
+        assert_ne!(signature(&a).unwrap(), signature(&b).unwrap());
+        assert!(signature(&a).unwrap().starts_with("5:"));
+        // syncing a directory that is not there is harmless
+        sync_dir(&d.path().join("missing"));
+        sync_dir(d.path());
+    }
 }

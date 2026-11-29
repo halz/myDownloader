@@ -809,23 +809,10 @@ impl Engine {
             return Err(Fail::Crash);
         }
         // 3. the moves
-        let job = members
-            .iter()
-            .map(|m| m.ai_job)
-            .find(|j| *j != 0)
-            .unwrap_or(0);
-        let started = job != 0
-            && self
-                .db
-                .all_items()
-                .map_err(|e| e.to_string())?
-                .iter()
-                .any(|i| i.ai_job == job && i.ai_target.is_empty());
         let mut released: Vec<(i64, PathBuf)> = vec![];
         for m in members.iter().filter(|m| !m.ai_target.is_empty()) {
             let dst = PathBuf::from(&m.ai_target);
-            self.ai_move_one(m, &dst, decision.final_state(), started)
-                .await?;
+            self.ai_move_one(m, &dst, decision.final_state()).await?;
             if decision.final_state() == AiState::None {
                 released.push((m.package_id, dst));
             }
@@ -1054,13 +1041,7 @@ impl Engine {
 
     /// Moves one volume to its planned place and records it there. Safe to
     /// run again after any interruption: it looks at what is on disk first.
-    async fn ai_move_one(
-        &self,
-        m: &ItemRow,
-        dst: &Path,
-        final_state: AiState,
-        started: bool,
-    ) -> Result<(), Fail> {
+    async fn ai_move_one(&self, m: &ItemRow, dst: &Path, final_state: AiState) -> Result<(), Fail> {
         if self.fault_at("move_start") {
             return Err(Fail::Crash);
         }
@@ -1075,6 +1056,15 @@ impl Engine {
             .map_err(|e| format!("Internal error: {e}"))?
             .map_err(|e| format!("Cannot look at {}: {e}", file_name_of(dst)))?;
         let in_the_way = |dst: &Path| {
+            // Looked at when it matters: a part of the book may have moved
+            // a moment ago.
+            let started = m.ai_job != 0
+                && self
+                    .db
+                    .all_items()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|i| i.ai_job == m.ai_job && i.ai_target.is_empty());
             if started {
                 format!(
                     "The file {} already exists and is in the way of the rest of this archive (the other parts were already moved under their new names). Move it elsewhere, then press Retry.",

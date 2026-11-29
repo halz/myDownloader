@@ -773,14 +773,18 @@ pub fn is_meaningful(k: &TitleKey) -> bool {
     !tokens_of(&k.title).iter().all(|t| is_generic_token(t))
 }
 
-/// A title that is short or has a generic word in it: it names a book only
+/// A title that is short or mostly made of generic words: it names a book only
 /// together with the file size. Such a key counts as "existing" only when
 /// the size of the file and of the link are both known and equal.
 pub fn is_weak(k: &TitleKey) -> bool {
     let f = fold(&k.title);
     let n = f.chars().count();
     let short = if f.is_ascii() { n < 4 } else { n < 2 };
-    short || tokens_of(&k.title).iter().any(|t| is_generic_token(t))
+    let toks = tokens_of(&k.title);
+    let generic = toks.iter().filter(|t| is_generic_token(t)).count();
+    // mostly generic words (`New Book Xyz`); one in two (`Scan Saga`) is
+    // still a title
+    short || generic * 2 > toks.len()
 }
 
 /// Do both keys denote the same book (volume, split part) of the same work?
@@ -1185,7 +1189,9 @@ mod tests {
         let weak = |n: &str| is_weak(&title_key(n).unwrap());
         assert!(weak("Ab 3.zip"));
         assert!(weak("あ 3.zip"));
-        assert!(weak("Scan Saga 3.zip"));
+        assert!(weak("New Book Xyz 3.zip"));
+        assert!(!weak("Scan Saga 3.zip"));
+        assert!(!weak("Unlisted Book 第01巻.zip"));
         assert!(!weak("Sample Saga 3.zip"));
         assert!(!weak("サンプル物語 3.zip"));
         // a weak title is "there" only with equal, known sizes
