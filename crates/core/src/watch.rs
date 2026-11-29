@@ -615,7 +615,7 @@ impl Core {
     }
 
     /// Signatures of the volumes in the download list that are still on their
-    /// way (queued, paused, running); failed ones stand in for nothing.
+    /// way (queued or running); a paused or failed one stands in for nothing.
     fn pending_signatures(&self) -> HashSet<String> {
         self.inner
             .db
@@ -623,7 +623,15 @@ impl Core {
             .unwrap_or_default()
             .into_iter()
             // (a finished one whose file is there counts as existing)
-            .filter(|i| !matches!(i.state, ItemState::Failed | ItemState::Completed))
+            .filter(|i| {
+                matches!(
+                    i.state,
+                    ItemState::Queued
+                        | ItemState::Resolving
+                        | ItemState::Downloading
+                        | ItemState::Verifying
+                )
+            })
             .filter_map(|i| crate::titlekey::title_key(&i.name))
             .filter_map(|k| crate::titlekey::duplicate_signature(&k))
             .collect()

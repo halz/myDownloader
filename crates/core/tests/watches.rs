@@ -34,7 +34,13 @@ fn packages(env: &Env) -> Vec<DownloadPackage> {
 }
 
 async fn env_with_pages() -> (Env, MockPages) {
-    let env = setup(Opts::default()).await;
+    // (these tests are about what a watch queues, not where it saves: the
+    // package folder has its own tests)
+    let env = setup(Opts {
+        tweak: Some(Box::new(|s| s.package_subfolder = false)),
+        ..Default::default()
+    })
+    .await;
     let pages = start_pages().await;
     (env, pages)
 }
@@ -873,6 +879,7 @@ async fn generic_names_in_the_ai_folder_do_not_hide_other_books() {
             s.ai.provider = AiProvider::OpenaiCompatible;
             s.ai.openai_model = "m".into();
             s.ai.openai_base_url = "http://127.0.0.1:9/v1".into();
+            s.package_subfolder = false;
         })),
         ..Default::default()
     })
