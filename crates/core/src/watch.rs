@@ -162,7 +162,7 @@ impl Core {
             .get_watch(id)?
             .ok_or("The watch could not be saved")?;
         match self
-            .watch_process(&row, Some(&page), !download_existing)
+            .watch_process(&row, Some(&page), !download_existing, false)
             .await
         {
             Ok(done) => {
@@ -300,12 +300,12 @@ impl Core {
             Ok(PageOutcome::NotModified) => {
                 // The page is the same, but "the book exists" can change:
                 // held-back links are judged again.
-                match self.watch_process(&w, None, false).await {
+                match self.watch_process(&w, None, false, true).await {
                     Ok(_) => db.set_watch_checked(id, now, None, None, None, next)?,
                     Err(e) => db.set_watch_checked(id, now, None, Some(&e), None, next)?,
                 }
             }
-            Ok(PageOutcome::Page(p)) => match self.watch_process(&w, Some(&p), false).await {
+            Ok(PageOutcome::Page(p)) => match self.watch_process(&w, Some(&p), false, true).await {
                 Ok(done) => {
                     if done.complete {
                         db.set_watch_checked(
@@ -345,12 +345,14 @@ impl Core {
         w: &WatchRow,
         page: Option<&PageContent>,
         record_only: bool,
+        announce: bool,
     ) -> R<Processed> {
         let mut progress = Progress::default();
         let res = self
             .watch_process_inner(w, page, record_only, &mut progress)
             .await;
-        if progress.added > 0 {
+        // (`add_watch` reports its first check in what it returns)
+        if announce && progress.added > 0 {
             self.emit(CoreEvent::WatchesAdded(WatchesAddedEvent {
                 watch_id: w.id,
                 title: page

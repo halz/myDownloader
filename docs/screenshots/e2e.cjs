@@ -356,7 +356,8 @@ const ok = (c, m) => { if (!c) throw new Error('FAIL: ' + m); console.log('ok  '
   await wdlg.getByLabel('既にあるリンクもダウンロード').check();
   await wdlg.getByRole('button', { name: '追加', exact: true }).click();
   await page3.getByRole('dialog').waitFor({ state: 'detached' });
-  await page3.getByText('に新しいリンク 3 件を追加しました').waitFor();
+  await page3.getByText('監視を追加しました。3 件をダウンロードに追加しました').first().waitFor();
+  ok((await page3.getByText('に新しいリンク 3 件を追加しました').count()) === 0, 'adding a watch toasts once: no watches:added event for its own first check');
   ok(true, 'adding a watch with 既にあるリンクもダウンロード queues the links and toasts');
   ok((await cards.count()) === 4 && (await cards.nth(3).textContent()).includes('30 分ごと'), 'new watch listed with its interval');
   // edit

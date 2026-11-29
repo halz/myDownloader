@@ -625,7 +625,12 @@ async fn generic_and_short_names_are_judged_by_size_and_kept_apart() {
 /// end beside a volume: "existing" only when the sizes are known and equal.
 #[tokio::test]
 async fn one_sided_brackets_and_counters_are_judged_by_size() {
-    let env = setup(Opts::default()).await;
+    // (the links 6003 and 6004 share a name: judged one by one here)
+    let env = setup(Opts {
+        tweak: Some(Box::new(|s| s.skip_duplicate_volumes = false)),
+        ..Default::default()
+    })
+    .await;
     let pages = start_pages().await;
     env.mock
         .state

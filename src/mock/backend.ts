@@ -702,8 +702,12 @@ function seedWatches() {
 }
 seedWatches();
 
-/** Reads a watch's page, queues what is new. Returns the number of links queued. */
-function runWatchCheck(w: WatchPage): number {
+/**
+ * Reads a watch's page, queues what is new. Returns the number of links queued.
+ * `announce` is false for the check `add_watch` does itself: its result carries
+ * the counts, so no `watches:added` event is sent for it.
+ */
+function runWatchCheck(w: WatchPage, announce = true): number {
   w.lastCheckedAt = now();
   const def = PAGES[w.url];
   if (!def) {
@@ -763,7 +767,7 @@ function runWatchCheck(w: WatchPage): number {
       queued = take.length;
       w.addedLinks += queued;
       w.lastAddedAt = now();
-      emit('watches:added', { watchId: w.id, title: def.cleanTitle || def.title, count: queued, skipped: w.skippedLinks });
+      if (announce) emit('watches:added', { watchId: w.id, title: def.cleanTitle || def.title, count: queued, skipped: w.skippedLinks });
     }
   }
   emit('watches:changed', null);
@@ -1143,7 +1147,7 @@ const impl: Impl = {
     // links already on the page: remembered, or queued now when asked
     watchSeen.set(w.id, new Set(downloadExisting ? [] : def.links.map((l) => l.id)));
     pushRecent(destDir);
-    if (downloadExisting) runWatchCheck(w);
+    if (downloadExisting) runWatchCheck(w, false);
     emit('watches:changed', null);
     return clone(w);
   },

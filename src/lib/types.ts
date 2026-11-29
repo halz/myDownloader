@@ -628,6 +628,8 @@ export interface Events {
   /**
    * A watch queued new downloads. `skipped` is how many links of the same
    * check were held back (already existing, or a duplicate volume).
+   * Not sent for the check `add_watch` does itself: the `WatchPage` it
+   * returns carries those counts (`addedLinks`, `skippedLinks`).
    */
   'watches:added': { watchId: number; title: string; count: number; skipped: number };
   'auth:required': AuthRequiredEvent;
