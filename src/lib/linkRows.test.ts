@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyExisting, defaultChecked, existingQuery, hostOf, mergeRows, suggestPackageName, type Row } from './linkRows';
+import { applyExisting, defaultChecked, existingQuery, hostOf, mergeRows, pageUrlsIn, shouldReadPages, suggestPackageName, type Row } from './linkRows';
 import type { CheckedLink, PageInfo } from './types';
 
 const link = (id: string, over: Partial<CheckedLink> = {}): CheckedLink => ({
@@ -11,7 +11,7 @@ const link = (id: string, over: Partial<CheckedLink> = {}): CheckedLink => ({
   relativeDir: '',
   error: null,
   sourceUrl: null,
-  titleKey: { title: 'Work', volume: id },
+  titleKey: { title: 'Work', volume: id, part: '' },
   existsLocally: false,
   ...over,
 });
@@ -96,5 +96,27 @@ describe('hostOf', () => {
   it('returns the host or the input', () => {
     expect(hostOf('https://scans.example.test/list/1')).toBe('scans.example.test');
     expect(hostOf('not a url')).toBe('not a url');
+  });
+});
+
+describe('shouldReadPages', () => {
+  it('reads pages only for a check the user ran', () => {
+    expect(shouldReadPages('user')).toBe(true);
+    expect(shouldReadPages('clipboard')).toBe(false);
+  });
+});
+
+describe('pageUrlsIn', () => {
+  it('lists non-Rapidgator http(s) URLs once, in order, without trailing punctuation', () => {
+    const text = [
+      'Mail from a friend: https://rapidgator.net/file/abc/x.zip.html',
+      'see https://example.test/list/a, and https://example.test/list/b.',
+      'again https://example.test/list/a! (https://www.rg.to/file/q) https://rapidgator.asia/folder/zz',
+    ].join('\n');
+    expect(pageUrlsIn(text)).toEqual(['https://example.test/list/a', 'https://example.test/list/b']);
+  });
+  it('is empty for text with only Rapidgator links', () => {
+    expect(pageUrlsIn('https://rapidgator.net/file/abc/x.zip.html')).toEqual([]);
+    expect(pageUrlsIn('')).toEqual([]);
   });
 });

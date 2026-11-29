@@ -193,6 +193,7 @@ const watch = (id: number, over: Partial<WatchPage> = {}): WatchPage => ({
   lastError: null,
   knownLinks: 0,
   addedLinks: 0,
+  skippedLinks: 0,
   ...over,
 });
 

@@ -9,7 +9,7 @@
  * Log in with any e-mail/password; an e-mail containing "2fa" needs code 123456,
  * password "wrong" is rejected. `window.__mock` exposes helpers for tests.
  */
-import { isAbsolutePath, unknownPlaceholder, validateCondition, DEST_PLACEHOLDERS, NAME_PLACEHOLDERS } from '../lib/rules';
+import { isAbsolutePath, unknownPlaceholder, DEST_PLACEHOLDERS, NAME_PLACEHOLDERS } from '../lib/rules';
 import { previewTemplate } from '../lib/template';
 import type {
   AccountState,
@@ -609,6 +609,8 @@ let watches: WatchPage[] = [];
 let nextWatch = 1;
 /** File ids each watch has already seen. */
 const watchSeen = new Map<number, Set<string>>();
+/** File ids each watch is holding back because the same book already exists; judged again at every check. */
+const watchHeld = new Map<number, Set<string>>();
 
 function seedWatches() {
   const mk = (url: string, dest: string, interval: number, o: Partial<WatchPage>): WatchPage => {
@@ -625,6 +627,7 @@ function seedWatches() {
       lastError: null,
       knownLinks: def?.links.length ?? 0,
       addedLinks: 0,
+      skippedLinks: 0,
       ...o,
     };
     watchSeen.set(w.id, new Set((def?.links ?? []).map((l) => l.id)));
@@ -640,6 +643,13 @@ function seedWatches() {
     }),
     mk(`${SCAN_HOST}tsukikage`, '/mnt/nas/books', 1440, { enabled: false, lastCheckedAt: now() - 3 * 86400, addedLinks: 3 }),
   ];
+  // the first two volumes of the first watch were held back: they already exist in its destination
+  const first = watches[0];
+  const firstDef = first ? PAGES[first.url] : undefined;
+  if (first && firstDef) {
+    watchHeld.set(first.id, new Set(firstDef.links.slice(0, 2).map((l) => l.id)));
+    first.skippedLinks = 2;
+  }
   if (params.get('empty') === '1') watches = [];
 }
 seedWatches();
@@ -666,11 +676,17 @@ function runWatchCheck(w: WatchPage): number {
   fresh.forEach((l) => seen.add(l.id));
   w.knownLinks = seen.size;
   let queued = 0;
-  if (fresh.length && w.enabled) {
-    const take = fresh.filter((l) => {
+  // new links plus the ones held back earlier that are still on the page
+  const held = watchHeld.get(w.id) ?? new Set<string>();
+  const candidates = [...def.links.filter((l) => held.has(l.id)), ...fresh];
+  if (candidates.length && w.enabled) {
+    const exists = (l: { name: string }) => {
       const k = parseKey(l.name);
-      return !(settings.skipExisting && k && existsIn(w.destDir, k));
-    });
+      return settings.skipExisting && !!k && existsIn(w.destDir, k);
+    };
+    const take = candidates.filter((l) => !exists(l));
+    watchHeld.set(w.id, new Set(candidates.filter(exists).map((l) => l.id)));
+    w.skippedLinks = watchHeld.get(w.id)!.size;
     if (take.length) {
       addPackage(
         def.cleanTitle || def.title,
@@ -731,6 +747,25 @@ function checkInterval(m: number) {
 }
 
 // ------------------------------------------------------------------- AI
+
+/**
+ * What Rust's `regex` crate says about a pattern, approximately: it rejects
+ * lookaround and backreferences that JavaScript accepts, and accepts inline
+ * flags such as `(?i)` that JavaScript rejects. null when the pattern is fine.
+ */
+export function rustRegexError(pattern: string): string | null {
+  const p = pattern.normalize('NFKC');
+  const bare = p.replace(/\\\\/g, '');
+  if (/\(\?<?[=!]/.test(bare)) return 'error: look-around, including look-ahead and look-behind, is not supported';
+  if (/\\[1-9]|\\k[<{']/.test(bare)) return 'error: backreferences are not supported';
+  const js = p.replace(/\(\?[a-zA-Z-]+\)/g, '').replace(/\(\?[a-zA-Z-]+:/g, '(?:');
+  try {
+    new RegExp(js, 'u');
+  } catch {
+    return 'error: invalid regular expression syntax (unclosed group or other syntax error)';
+  }
+  return null;
+}
 
 const aiRt = new Map<number, { ticks: number }>();
 const aiFailedOnce = new Set<number>();
@@ -958,6 +993,9 @@ const impl: Impl = {
     if (watches.some((w) => w.url === url)) throw L('このページはすでに監視しています', 'This page is already being watched');
     await sleep(300);
     const def = PAGES[url];
+    // like the real backend: a page that cannot be read is rejected and nothing is created
+    if (!def || def.error)
+      throw def?.error ?? L('ページを取得できませんでした (HTTP 404)', 'The page could not be fetched (HTTP 404)');
     const w: WatchPage = {
       id: nextWatch++,
       url,
@@ -967,15 +1005,16 @@ const impl: Impl = {
       enabled: true,
       lastCheckedAt: now(),
       lastAddedAt: null,
-      lastError: !def || def.error ? (def?.error ?? L('ページを取得できませんでした (HTTP 404)', 'The page could not be fetched (HTTP 404)')) : null,
-      knownLinks: def && !def.error ? def.links.length : 0,
+      lastError: null,
+      knownLinks: def.links.length,
       addedLinks: 0,
+      skippedLinks: 0,
     };
     watches.push(w);
     // links already on the page: remembered, or queued now when asked
-    watchSeen.set(w.id, new Set(downloadExisting ? [] : (def?.links ?? []).map((l) => l.id)));
+    watchSeen.set(w.id, new Set(downloadExisting ? [] : def.links.map((l) => l.id)));
     pushRecent(destDir);
-    if (downloadExisting && def && !def.error) runWatchCheck(w);
+    if (downloadExisting) runWatchCheck(w);
     emit('watches:changed', null);
     return clone(w);
   },
@@ -991,12 +1030,15 @@ const impl: Impl = {
   remove_watch: ({ id }) => {
     watches = watches.filter((w) => w.id !== id);
     watchSeen.delete(id);
+    watchHeld.delete(id);
     emit('watches:changed', null);
     return null;
   },
   check_watch_now: async ({ id }) => {
     const w = watches.find((x) => x.id === id);
     if (!w) throw L('監視が見つかりません', 'Watch not found');
+    // the real backend rejects a check of a switched-off watch
+    if (!w.enabled) throw L('オフの監視は確認できません', 'A switched-off watch cannot be checked');
     await sleep(500);
     runWatchCheck(w);
     return clone(w);
@@ -1137,21 +1179,35 @@ const impl: Impl = {
       rejectSave = null;
       throw m;
     }
-    for (const r of s.folderRules) {
-      const label = L(`ルール「${r.name || '(名前なし)'}」`, `Rule "${r.name || '(unnamed)'}"`);
+    // The real backend words these in English and names the rule: Folder rule "<name>": ... (or Folder rule <n>: ...)
+    s.folderRules.forEach((r, n) => {
+      const label = r.name.trim() === '' ? `Folder rule ${n + 1}` : `Folder rule "${r.name.trim()}"`;
       for (const c of r.conditions) {
-        if (c.value.trim() === '') throw L(`${label}: 条件の値が空です`, `${label}: a condition value is empty`);
-        if (validateCondition(c) === 'regex') throw L(`${label}: 正規表現が正しくありません (${c.value})`, `${label}: invalid regular expression (${c.value})`);
+        if (c.value.trim() === '') throw `${label}: a condition value is empty`;
+        if (c.op === 'regex') {
+          const why = rustRegexError(c.value);
+          if (why) throw `${label}: invalid regular expression: ${why}`;
+        }
       }
-      if (!isAbsolutePath(r.destDir)) throw L(`${label}: 保存先が絶対パスではありません (${r.destDir})`, `${label}: the destination is not an absolute path (${r.destDir})`);
       const bad = unknownPlaceholder(r.destDir, DEST_PLACEHOLDERS);
-      if (bad) throw L(`${label}: 不明なプレースホルダ ${bad}`, `${label}: unknown placeholder ${bad}`);
-    }
+      if (bad) throw `${label}: unknown placeholder ${bad} (use {title} {volume} {author} {publisher})`;
+      if (!isAbsolutePath(r.destDir)) throw `${label}: The folder must be a full path`;
+    });
     if (s.ai.stagingDir.trim() !== '' && !isAbsolutePath(s.ai.stagingDir))
       throw L(`AI 未処理フォルダが絶対パスではありません (${s.ai.stagingDir})`, `The AI unprocessed folder is not an absolute path (${s.ai.stagingDir})`);
     for (const t of [s.ai.renameTemplate, s.ai.renameTemplateNoVolume]) {
       const bad = unknownPlaceholder(t, NAME_PLACEHOLDERS);
       if (bad) throw L(`AI のファイル名テンプレートに不明なプレースホルダ ${bad} があります`, `The AI file name template has an unknown placeholder ${bad}`);
+    }
+    // switching the AI step off releases the files still waiting for it; failed ones stay in the AI folder
+    if (settings.ai.enabled && !s.ai.enabled) {
+      for (const p of packages)
+        for (const it of p.items)
+          if (it.aiState === 'pending') {
+            it.aiState = 'none';
+            aiRt.delete(it.id);
+          }
+      emit('downloads:changed', null);
     }
     settings = clone(s);
     return clone(settings);
@@ -1163,11 +1219,15 @@ const impl: Impl = {
 };
 
 const calls: Record<string, number> = {};
+/** The arguments of every command call, oldest first (for tests). */
+const callLog: { cmd: string; args: unknown }[] = [];
 let rejectSave: string | null = null;
 
 export async function mockInvoke<K extends keyof Commands>(cmd: K, args: Commands[K]['args']): Promise<Commands[K]['result']> {
   await sleep(40);
   calls[cmd] = (calls[cmd] ?? 0) + 1;
+  callLog.push({ cmd: String(cmd), args: clone(args) });
+  if (callLog.length > 200) callLog.shift();
   const fn = impl[cmd] as (a: Commands[K]['args']) => Commands[K]['result'] | Promise<Commands[K]['result']>;
   if (!fn) throw `unknown command ${String(cmd)}`;
   return fn(args);
@@ -1193,6 +1253,8 @@ declare global {
       watches: () => WatchPage[];
       /** Number of times each command was invoked. */
       calls: Record<string, number>;
+      /** The arguments of each command call, oldest first. */
+      callLog: { cmd: string; args: unknown }[];
       /** The next `set_settings` rejects with this text (nothing is saved). */
       rejectNextSave: (message: string) => void;
       /** A new volume appears on a watched page without the watch checking it yet. */
@@ -1221,6 +1283,7 @@ if (typeof window !== 'undefined') {
     },
     watches: () => watches,
     calls,
+    callLog,
     rejectNextSave: (m) => {
       rejectSave = m;
     },

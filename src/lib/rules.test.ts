@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { hasRuleErrors, isAbsolutePath, moveItem, newRule, unknownPlaceholder, validateAi, validateRule, validateSettings } from './rules';
+import { hasRuleErrors, isAbsolutePath, locateRuleError, moveItem, newRule, unknownPlaceholder, validateAi, validateRule, validateSettings } from './rules';
 import type { AiSettings, FolderRule, Settings } from './types';
 
 const rule = (over: Partial<FolderRule> = {}): FolderRule => ({
@@ -15,8 +15,11 @@ describe('isAbsolutePath', () => {
   it('accepts POSIX, drive and UNC paths', () => {
     for (const p of ['/a', 'C:\\a', 'D:/a', '\\\\nas\\share']) expect(isAbsolutePath(p), p).toBe(true);
   });
+  it('accepts the home folder written with ~ (the backend expands it)', () => {
+    for (const p of ['~', '~/books', '~\\books', '  ~/books/{title}  ']) expect(isAbsolutePath(p), p).toBe(true);
+  });
   it('rejects relative and empty paths', () => {
-    for (const p of ['', 'a/b', './a', '../a', 'books', '~/books']) expect(isAbsolutePath(p), p).toBe(false);
+    for (const p of ['', 'a/b', './a', '../a', 'books', '~books', '~someone/books', 'a/~/b']) expect(isAbsolutePath(p), p).toBe(false);
   });
 });
 
@@ -29,10 +32,19 @@ describe('validateRule', () => {
     expect(e.name).toBe('nameEmpty');
     expect(e.conditions).toEqual(['valueEmpty']);
   });
-  it('flags an invalid regex only for the regex operator', () => {
-    expect(validateRule(rule({ conditions: [{ field: 'fileName', op: 'regex', value: '(' }] })).conditions).toEqual(['regex']);
-    expect(validateRule(rule({ conditions: [{ field: 'fileName', op: 'regex', value: '^第\\d+巻$' }] })).conditions).toEqual([undefined]);
-    expect(validateRule(rule({ conditions: [{ field: 'fileName', op: 'contains', value: '(' }] })).conditions).toEqual([undefined]);
+  it('does not judge regex syntax: only an empty value is an error', () => {
+    // valid in Rust's regex crate but not in JavaScript
+    for (const value of ['(?i)^第\\d+巻$', '(?s)a.b', '(?i:abc)']) {
+      expect(validateRule(rule({ conditions: [{ field: 'fileName', op: 'regex', value }] })).conditions, value).toEqual([undefined]);
+    }
+    // valid in JavaScript but rejected by the backend: left to the backend
+    for (const value of ['a(?=b)', '(a)\\1', '(?<!x)y', '(']) {
+      expect(validateRule(rule({ conditions: [{ field: 'fileName', op: 'regex', value }] })).conditions, value).toEqual([undefined]);
+    }
+    expect(validateRule(rule({ conditions: [{ field: 'fileName', op: 'regex', value: ' ' }] })).conditions).toEqual(['valueEmpty']);
+  });
+  it('accepts a ~ destination', () => {
+    expect(validateRule(rule({ destDir: '~/books/{title}' })).destDir).toBeUndefined();
   });
   it('flags an empty or relative destination and unknown placeholders', () => {
     expect(validateRule(rule({ destDir: '' })).destDir).toBe('destEmpty');
@@ -117,5 +129,24 @@ describe('newRule / moveItem', () => {
     const l = [1, 2, 3];
     expect(moveItem(l, 0, -1)).toBe(l);
     expect(moveItem(l, 2, 1)).toBe(l);
+  });
+});
+
+describe('locateRuleError', () => {
+  const rules = [rule({ name: 'First' }), rule({ name: '' }), rule({ name: 'Third' })];
+  it('finds a rule by the quoted name in the backend text', () => {
+    const e = 'Folder rule "Third": invalid regular expression: error: look-around, including look-ahead and look-behind, is not supported';
+    expect(locateRuleError(e, rules)).toEqual({ index: 2, text: 'invalid regular expression: error: look-around, including look-ahead and look-behind, is not supported' });
+  });
+  it('finds an unnamed rule by its 1-based number', () => {
+    expect(locateRuleError('Folder rule 2: unknown placeholder {x}', rules)).toEqual({ index: 1, text: 'unknown placeholder {x}' });
+  });
+  it('works when the text is wrapped by something else', () => {
+    expect(locateRuleError('Could not save settings. Folder rule "First": bad', rules)?.index).toBe(0);
+  });
+  it('returns null for texts that name no rule', () => {
+    expect(locateRuleError('Please choose a download folder', rules)).toBeNull();
+    expect(locateRuleError('Folder rule "Nope": bad', rules)).toBeNull();
+    expect(locateRuleError('Folder rule 9: bad', rules)).toBeNull();
   });
 });
