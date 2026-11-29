@@ -1875,12 +1875,8 @@ async fn synchronous_commands_work_without_a_runtime_on_the_calling_thread() {
             let _ = core.resume_api();
             let s = core.get_settings();
             let _ = core.set_settings(s);
-            let mut s = core.get_settings();
-            s.ai.enabled = false;
-            let _ = core.set_settings(s);
-            let mut s = core.get_settings();
-            s.ai.enabled = true;
-            let _ = core.set_settings(s);
+            // (switching AI off is covered on its own: it releases pending
+            // files by design, which would race with the retry here)
             core.logout();
             let _ = core.log_dir();
             let _ = core.reveal_target(id);
