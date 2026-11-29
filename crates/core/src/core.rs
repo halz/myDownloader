@@ -1088,6 +1088,7 @@ impl Core {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn add_remote(
         &self,
         name: String,

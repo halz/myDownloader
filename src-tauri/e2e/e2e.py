@@ -145,6 +145,7 @@ def ctx(w, css):
 def packages(w): return w.invoke("list_packages")
 def items(w): return [i for p in packages(w) for i in p["items"]]
 def item(w, name): return next(i for i in items(w) if i["name"] == name)
+def item_by_id(w, iid): return next(i for i in items(w) if i["id"] == iid)
 
 def wait_done(w, names, timeout=120):
     w.wait(lambda: all(item(w, n)["state"] == "completed" for n in names), timeout, f"{names} completed")
@@ -231,7 +232,7 @@ def run_api_mode(a, w):
     for bad in ("relative/dir", "~nobody/x"):
         try:
             w.invoke("add_package", name="x", destDir=bad, password=None, autoStart=False,
-                     links=[{"url": "u", "fileId": "44444444444444444444444444444444", "name": "n", "size": 1, "relativeDir": "", "sourceUrl": None}])
+                     links=[{"url": "u", "fileId": "44444444444444444444444444444444", "name": "n", "size": 1, "relativeDir": "", "sourceUrl": None}], packageSubfolder=False)
             ok(False, f"relative destination {bad!r} must be rejected")
         except RuntimeError as e:
             ok("full path" in str(e), f"relative destination rejected: {str(e)[:80]}")
@@ -239,7 +240,7 @@ def run_api_mode(a, w):
     # ---- backend reveal commands, with the opener permissions removed
     dest = BASE + "/dest/api"
     pid = w.invoke("add_package", name="api-pkg", destDir=dest, password=None, autoStart=True,
-                   links=[{"url": "u", "fileId": "44444444444444444444444444444444", "name": "notes.txt", "size": 4321, "relativeDir": "sub"}])
+                   links=[{"url": "u", "fileId": "44444444444444444444444444444444", "name": "notes.txt", "size": 4321, "relativeDir": "sub"}], packageSubfolder=False)
     w.wait(lambda: item(w, "notes.txt")["state"] == "completed", 30, "notes.txt completed")
     it = item(w, "notes.txt")
     ok(it["verified"] is True, "completed item with a matching MD5 is verified=true")
@@ -254,6 +255,22 @@ def run_api_mode(a, w):
     os.remove(dest + "/sub/notes.txt"); open(OPENLOG, "w").close()
     w.invoke("reveal_item", id=it["id"]); time.sleep(1.0)
     ok(dest + "/sub" in open(OPENLOG).read(), "reveal_item for a missing file opens its folder instead")
+    # ---- batch rename of a finished file through the shell
+    rdest = BASE + "/dest/rename"
+    rpid = w.invoke("add_package", name="rename-pkg", destDir=rdest, password=None, autoStart=True,
+                    links=[{"url": "u", "fileId": "44444444444444444444444444444444", "name": "notes.txt", "size": 4321, "relativeDir": ""}], packageSubfolder=True)
+    w.wait(lambda: any(i["state"] == "completed" for p in packages(w) if p["id"] == rpid for i in p["items"]), 30, "rename-pkg completed")
+    ri = next(i for p in packages(w) if p["id"] == rpid for i in p["items"])
+    ok(os.path.exists(rdest + "/rename-pkg/notes.txt"), "package folder: the file landed in <destDir>/<package name>/")
+    opts = dict(find="notes", replace="memo", regex=False, caseSensitive=True)
+    pv = w.invoke("preview_rename", ids=[ri["id"]], options=opts)
+    ok(pv[0]["status"] == "ok" and pv[0]["newName"] == "memo.txt" and os.path.exists(rdest + "/rename-pkg/notes.txt"), f"preview_rename: {pv}")
+    rr = w.invoke("rename_items", ids=[ri["id"]], options=opts)
+    ok(rr == pv, f"rename_items agrees with the preview: {rr}")
+    ok(os.path.exists(rdest + "/rename-pkg/memo.txt") and not os.path.exists(rdest + "/rename-pkg/notes.txt"), "rename_items renamed the finished file on disk")
+    ok(item_by_id(w, ri["id"])["name"] == "memo.txt", "the list shows the new name")
+    bad = w.invoke("rename_items", ids=[ri["id"]], options=dict(find="(", replace="x", regex=True, caseSensitive=True))
+    ok(bad[0]["status"] == "invalid" and bad[0]["error"], f"invalid pattern reported per row: {bad[0]['error'][:60]!r}")
     for cmd, args in (("plugin:opener|open_path", {"path": "/tmp"}),
                       ("plugin:opener|reveal_item_in_dir", {"paths": ["/etc/hostname"]}),
                       ("plugin:opener|open_url", {"url": "https://example.com"})):
@@ -288,7 +305,7 @@ def run_api_mode(a, w):
     ctl("fail/503/100000/file/download")
     d0 = int(ctl("count/file/download"))
     links = [{"url": "u", "fileId": m["id"], "name": m["name"], "size": m["size"], "relativeDir": ""} for m in manifest.values()]
-    pid2 = w.invoke("add_package", name="outage", destDir=BASE + "/dest/outage", password=None, links=links, autoStart=True)
+    pid2 = w.invoke("add_package", name="outage", destDir=BASE + "/dest/outage", password=None, links=links, autoStart=True, packageSubfolder=False)
     w.wait(lambda: w.invoke("get_api_status")["available"] is False, 20, "api hold")
     st = w.invoke("get_api_status")
     ok(st["message"] and st["retryAt"] and st["retryAt"] > time.time() + 30, f"hold visible via get_api_status: {st}")
@@ -326,7 +343,7 @@ def run_api_mode(a, w):
     links3 = [{"url": "u", "fileId": m["id"], "name": m["name"], "size": m["size"], "relativeDir": ""} for m in manifest.values()]
     base_bad = int(ctl(f"filecount/{bad}/file/download"))  # earlier packages used this file too
     t0 = time.time()
-    pid3 = w.invoke("add_package", name="one-bad-file", destDir=BASE + "/dest/badfile", password=None, links=links3, autoStart=True)
+    pid3 = w.invoke("add_package", name="one-bad-file", destDir=BASE + "/dest/badfile", password=None, links=links3, autoStart=True, packageSubfolder=False)
     good3 = lambda: [i for i in items(w) if i["packageId"] == pid3 and i["fileId"] != bad]
     w.wait(lambda: len(good3()) == 3 and all(i["state"] == "completed" for i in good3()), 150, "the healthy files complete although one file fails")
     t_good = time.time() - t0
@@ -410,9 +427,22 @@ def run_pages_mode(a, w):
     ok(nr["pages"] == [] and [l["fileId"] for l in nr["links"]] == ["4101"], f"readPages=false: no page, only the link written in the text: {nr['pages']} {[l['fileId'] for l in nr['links']]}")
     ok(int(http("GET", f"{pages_root}/ctl/pagehits/list1")) == h0, "readPages=false: the page server saw no request")
     pid = w.invoke("add_package", name=pg["cleanTitle"], destDir=dest + "/take", password=None, autoStart=True,
-                   links=[{"url": l["url"], "fileId": l["fileId"], "name": l["name"], "size": l["size"], "relativeDir": "", "sourceUrl": l["sourceUrl"]} for l in ls[1:]])
+                   links=[{"url": l["url"], "fileId": l["fileId"], "name": l["name"], "size": l["size"], "relativeDir": "", "sourceUrl": l["sourceUrl"]} for l in ls[1:]], packageSubfolder=False)
     wait_done(w, ["Sample Saga 第02巻.zip"], 60)
     ok(os.path.exists(dest + "/take/Sample Saga 第02巻.zip"), "download queued from a page link completed")
+
+    # ---------------------------------------------------- 1b. package folder, duplicate volumes
+    for i, svc in (("4201", "ServiceA"), ("4202", "ServiceB")):
+        add_file(i, f"[{svc}] Tale Pack 第01巻.zip", b"vol-%s" % i.encode() * 200)
+    res = w.invoke("check_links", text="https://rapidgator.net/file/4201 https://rapidgator.net/file/4202", destDir=None, readPages=True)
+    l1, l2 = res["links"]
+    ok(l1["duplicateOf"] is None and l2["duplicateOf"] == l1["url"], f"duplicate volume marked in check_links: {[l['duplicateOf'] for l in res['links']]}")
+    w.invoke("add_package", name="Folder Pack", destDir=dest + "/pk", password=None, autoStart=True,
+             links=[{"url": l1["url"], "fileId": l1["fileId"], "name": l1["name"], "size": l1["size"], "relativeDir": "", "sourceUrl": None}], packageSubfolder=True)
+    wait_done(w, ["[ServiceA] Tale Pack 第01巻.zip"], 60)
+    ok(os.path.exists(dest + "/pk/Folder Pack/[ServiceA] Tale Pack 第01巻.zip"), "files landed in the package folder <destDir>/<package name>/")
+    res = w.invoke("check_links", text="https://rapidgator.net/file/4202", destDir=dest + "/pk", readPages=True)
+    ok(res["links"][0]["existsLocally"] is True, "another service's name of a volume that is there exists locally (inside the package folder)")
 
     # ---------------------------------------------------- 2. a watch picks up an addition
     set_page("list2", page_html("Tale of Pages 第1巻", ["4101"]))
@@ -468,7 +498,7 @@ def run_pages_mode(a, w):
     zpath = BASE + "/scan_0042.zip"
     add_file("4201", "scan_0042.zip", zip_with_cover(zpath))
     w.invoke("add_package", name="scans", destDir=dest + "/ai", password=None, autoStart=True,
-             links=[{"url": "u", "fileId": "4201", "name": "scan_0042.zip", "size": os.path.getsize(zpath), "relativeDir": "", "sourceUrl": None}])
+             links=[{"url": "u", "fileId": "4201", "name": "scan_0042.zip", "size": os.path.getsize(zpath), "relativeDir": "", "sourceUrl": None}], packageSubfolder=False)
     w.wait(lambda: item(w, "scan_0042.zip")["aiState"] in ("pending", "processing", "done", "failed") , 30, "ai state set")
     w.wait(lambda: any(i["fileId"] == "4201" and i["aiState"] in ("done", "failed") for i in items(w)), 60, "AI step finished")
     it = next(i for i in items(w) if i["fileId"] == "4201")
@@ -480,7 +510,7 @@ def run_pages_mode(a, w):
     http("POST", f"{ai_root}/ctl/ai/book", json.dumps({"title": "Blurry", "volume": "", "author": "", "publisher": "", "confidence": 0.1}).encode())
     add_file("4202", "scan_0043.zip", zip_with_cover(BASE + "/scan_0043.zip"))
     w.invoke("add_package", name="scans2", destDir=dest + "/ai", password=None, autoStart=True,
-             links=[{"url": "u", "fileId": "4202", "name": "scan_0043.zip", "size": os.path.getsize(BASE + "/scan_0043.zip"), "relativeDir": "", "sourceUrl": None}])
+             links=[{"url": "u", "fileId": "4202", "name": "scan_0043.zip", "size": os.path.getsize(BASE + "/scan_0043.zip"), "relativeDir": "", "sourceUrl": None}], packageSubfolder=False)
     w.wait(lambda: any(i["fileId"] == "4202" and i["aiState"] == "failed" for i in items(w)), 60, "low confidence fails")
     it = next(i for i in items(w) if i["fileId"] == "4202")
     ok("not sure" in it["aiError"] and os.path.exists(dest + "/_AI未処理/scan_0043.zip"), f"left in staging with a readable error: {it['aiError'][:90]!r}")
@@ -501,7 +531,7 @@ def run_pages_mode(a, w):
     http("POST", f"{ai_root}/ctl/ai/book", json.dumps({"title": "Blurry", "volume": "", "author": "", "publisher": "", "confidence": 0.1}).encode())
     add_file("4205", "scan_0045.zip", zip_with_cover(BASE + "/scan_0045.zip"))
     w.invoke("add_package", name="scans4", destDir=dest + "/ai", password=None, autoStart=True,
-             links=[{"url": "u", "fileId": "4205", "name": "scan_0045.zip", "size": os.path.getsize(BASE + "/scan_0045.zip"), "relativeDir": "", "sourceUrl": None}])
+             links=[{"url": "u", "fileId": "4205", "name": "scan_0045.zip", "size": os.path.getsize(BASE + "/scan_0045.zip"), "relativeDir": "", "sourceUrl": None}], packageSubfolder=False)
     w.wait(lambda: any(i["fileId"] == "4205" and i["aiState"] == "failed" for i in items(w)), 60, "second low confidence fails")
     it = next(i for i in items(w) if i["fileId"] == "4205")
     w.invoke("ai_resolve_item", id=it["id"], info={"title": "Typed Title", "volume": "7", "author": "", "publisher": "", "confidence": 1})
@@ -522,7 +552,7 @@ def run_pages_mode(a, w):
     http("POST", f"{ai_root}/ctl/ai/book", json.dumps({"title": "Local Model Tale", "volume": "", "author": "", "publisher": "", "confidence": 0.9}).encode())
     add_file("4203", "scan_0044.zip", zip_with_cover(BASE + "/scan_0044.zip"))
     w.invoke("add_package", name="scans3", destDir=dest + "/ai", password=None, autoStart=True,
-             links=[{"url": "u", "fileId": "4203", "name": "scan_0044.zip", "size": os.path.getsize(BASE + "/scan_0044.zip"), "relativeDir": "", "sourceUrl": None}])
+             links=[{"url": "u", "fileId": "4203", "name": "scan_0044.zip", "size": os.path.getsize(BASE + "/scan_0044.zip"), "relativeDir": "", "sourceUrl": None}], packageSubfolder=False)
     w.wait(lambda: any(i["fileId"] == "4203" and i["aiState"] in ("done", "failed") for i in items(w)), 60, "openai-compatible step finished")
     it = next(i for i in items(w) if i["fileId"] == "4203")
     ok(it["aiState"] == "done" and os.path.exists(dest + "/ai/Local Model Tale.zip"), f"OpenAI-compatible provider (no key): {it['name']} {it['aiError']}")
@@ -744,7 +774,7 @@ try:
         ok(os.path.exists(path) and md5(path) == m["md5"], f"resumed after restart and bytes identical: {path}")
 
     pid3 = w.invoke("add_package", name="paused-pkg", destDir=BASE + "/dest/three", password=None, autoStart=False,
-                    links=[{"url": "https://rapidgator.net/file/44444444444444444444444444444444/notes.txt.html", "fileId": "44444444444444444444444444444444", "name": "notes.txt", "size": 4321, "relativeDir": ""}])
+                    links=[{"url": "https://rapidgator.net/file/44444444444444444444444444444444/notes.txt.html", "fileId": "44444444444444444444444444444444", "name": "notes.txt", "size": 4321, "relativeDir": ""}], packageSubfolder=False)
     time.sleep(2)
     pk = [p for p in packages(w) if p["id"] == pid3][0]
     ok(pk["items"][0]["state"] == "paused" and not os.path.exists(BASE + "/dest/three/notes.txt"), "autoStart=false item is paused and not downloaded")

@@ -346,6 +346,7 @@ impl Db {
 
     // ------------------------------------------------------- packages
 
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_package(
         &self,
         name: &str,
