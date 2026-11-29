@@ -74,6 +74,10 @@ pub struct MockState {
     /// endpoint -> (http status, remaining failures)
     pub fail: Mutex<HashMap<String, (u16, usize)>>,
     pub batches: Mutex<Vec<usize>>,
+    /// The URLs of every `file/check_link` request, in order.
+    pub check_urls: Mutex<Vec<Vec<String>>>,
+    /// endpoint -> requests that still succeed before `fail` applies.
+    pub fail_skip: Mutex<HashMap<String, usize>>,
     pub ignore_range: AtomicBool,
     pub drop_after: AtomicI64,
     pub drop_times: AtomicUsize,
@@ -150,6 +154,11 @@ impl MockState {
     pub fn fail_endpoint(&self, ep: &str, http: u16, times: usize) {
         self.fail.lock().unwrap().insert(ep.into(), (http, times));
     }
+    /// The next `skip` requests of `ep` succeed, then `times` fail.
+    pub fn fail_endpoint_after(&self, ep: &str, skip: usize, http: u16, times: usize) {
+        self.fail_skip.lock().unwrap().insert(ep.into(), skip);
+        self.fail_endpoint(ep, http, times);
+    }
 }
 
 async fn api(
@@ -166,8 +175,17 @@ async fn api(
         }
     }
     {
+        let mut skip = st.fail_skip.lock().unwrap();
+        let waiting = match skip.get_mut(&ep) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                true
+            }
+            _ => false,
+        };
+        drop(skip);
         let mut f = st.fail.lock().unwrap();
-        if let Some((code, left)) = f.get_mut(&ep) {
+        if let Some((code, left)) = f.get_mut(&ep).filter(|_| !waiting) {
             if *left > 0 {
                 *left -= 1;
                 return (StatusCode::from_u16(*code).unwrap(), "boom").into_response();
@@ -224,6 +242,10 @@ async fn api(
                 .map(|u| u.split(',').collect())
                 .unwrap_or_default();
             st.batches.lock().unwrap().push(urls.len());
+            st.check_urls
+                .lock()
+                .unwrap()
+                .push(urls.iter().map(|u| u.to_string()).collect());
             if urls.len() > 25 {
                 return err(400, "Error: Many links");
             }

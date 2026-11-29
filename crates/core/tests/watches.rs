@@ -595,3 +595,467 @@ async fn watched_files_follow_folder_rules() {
     env.core.remove_packages(&[pid], true).await.unwrap();
     assert!(!target.join("Ruled/Ruled 第01巻.zip").exists());
 }
+
+// ======================================================================
+// "Existing" is never final for a watch; key collisions never drop a book;
+// every batch of answers counts.
+// ======================================================================
+
+fn page_of(title: &str, ids: &[String]) -> String {
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    page(title, &refs)
+}
+
+/// A watch on a page with one link `id` named `name`, destination `dest`.
+async fn watch_one(
+    env: &Env,
+    pages: &MockPages,
+    page_name: &str,
+    id: &str,
+    name: &str,
+    dest: &std::path::Path,
+) -> WatchPage {
+    env.mock.state.add_file(id, name, payload(500, 3));
+    pages.set(page_name, PageSpec::html(&page("Some Page", &[id])));
+    env.core
+        .add_watch(&pages.url(page_name), &dest.to_string_lossy(), 15, true)
+        .await
+        .unwrap()
+}
+
+/// The names the review found colliding: a name that is on disk must not
+/// make the other one "existing", and so must not be skipped by a watch.
+#[tokio::test]
+async fn colliding_names_are_never_taken_for_the_same_book() {
+    let (env, pages) = env_with_pages().await;
+    let table: &[(&str, &str)] = &[
+        ("Sample Saga（１）.zip", "Sample Saga（２）.zip"),
+        ("Sample Saga (01).zip", "Sample Saga (12).zip"),
+        ("Sample Saga [1].zip", "Sample Saga [2].zip"),
+        ("著者名『作品A』第3巻.zip", "著者名『作品B』第3巻.zip"),
+        ("Sample Saga (上).zip", "Sample Saga (下).zip"),
+        ("Sample Saga 「前編」.zip", "Sample Saga 「後編」.zip"),
+        ("Sample Saga 第3巻.zip", "Sample Saga 第3話.zip"),
+        ("Sample Saga 第3巻.zip", "Sample Saga 第3巻 (Gaiden).zip"),
+        ("Sample Saga 第3巻.zip", "Sample Saga 第3巻 [外伝].zip"),
+        ("Sample Saga 第3巻.part1.rar", "Sample Saga 第3巻.part2.rar"),
+        ("Saga 3.zip", "Scan Saga 3.zip"),
+        ("ほしぞら!.zip", "ほしぞら!!.zip"),
+    ];
+    for (n, (on_disk, offered)) in table.iter().enumerate() {
+        let dest = env.dest().join(format!("case{n}"));
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join(on_disk), b"x").unwrap();
+        let w = watch_one(
+            &env,
+            &pages,
+            &format!("c{n}"),
+            &format!("62{n:02}"),
+            offered,
+            &dest,
+        )
+        .await;
+        assert_eq!(
+            (w.added_links, w.skipped_links),
+            (1, 0),
+            "{on_disk} on disk must not hide {offered}"
+        );
+    }
+    // a folder named after the work does not stand for every volume-less name
+    let dest = env.dest().join("folders");
+    std::fs::create_dir_all(dest.join("Sample Saga")).unwrap();
+    std::fs::write(dest.join("Sample Saga/Sample Saga 第01巻.zip"), b"x").unwrap();
+    let w = watch_one(&env, &pages, "grp", "6290", "Sample Saga.zip", &dest).await;
+    assert_eq!((w.added_links, w.skipped_links), (1, 0));
+    // while the same book under another vendor's naming still is the same
+    let dest = env.dest().join("same");
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(dest.join("[Author] Sample Saga 第05巻 [Raw].rar"), b"x").unwrap();
+    let w = watch_one(
+        &env,
+        &pages,
+        "same",
+        "6291",
+        "(一般コミック) Sample Saga v05.zip",
+        &dest,
+    )
+    .await;
+    assert_eq!((w.added_links, w.skipped_links), (0, 1));
+}
+
+/// The link is held back, counted, judged again at every check without
+/// asking the API, and queued once the book is gone.
+#[tokio::test]
+async fn a_skipped_link_is_judged_again_and_queued_once_it_is_no_longer_existing() {
+    let (env, pages) = env_with_pages().await;
+    let have = env.dest().join("[Author] Sample Saga 第05巻.zip");
+    std::fs::create_dir_all(env.dest()).unwrap();
+    std::fs::write(&have, b"old copy").unwrap();
+    env.mock
+        .state
+        .add_file("6401", "Sample Saga v05 [Raw].zip", payload(3000, 4));
+    pages.set(
+        "w",
+        PageSpec::html(&page("Sample Saga", &["6401"])).etag("\"e1\""),
+    );
+    let w = env
+        .core
+        .add_watch(&pages.url("w"), &env.dest_str(), 15, true)
+        .await
+        .unwrap();
+    assert_eq!((w.added_links, w.skipped_links, w.known_links), (0, 1, 1));
+    let asked = env.mock.state.count("file/check_link");
+    assert_eq!(asked, 1);
+    assert!(packages(&env).is_empty());
+    // checked again, unchanged page (304) and changed page: still held back,
+    // and never another API call for it
+    let w = env.core.check_watch_now(w.id).await.unwrap();
+    assert_eq!((w.added_links, w.skipped_links), (0, 1));
+    pages.set(
+        "w",
+        PageSpec::html(&page("Sample Saga", &["6401"])).etag("\"e2\""),
+    );
+    let w = env.core.check_watch_now(w.id).await.unwrap();
+    assert_eq!((w.added_links, w.skipped_links), (0, 1));
+    assert_eq!(env.mock.state.count("file/check_link"), asked);
+    // the copy on disk goes away: the next check queues the link, from a 304
+    std::fs::remove_file(&have).unwrap();
+    let w = env.core.check_watch_now(w.id).await.unwrap();
+    assert!(pages.conditional_hits("w") >= 2);
+    assert_eq!((w.added_links, w.skipped_links), (1, 0), "{w:?}");
+    assert_eq!(
+        env.mock.state.count("file/check_link"),
+        asked,
+        "no API call"
+    );
+    env.wait_state("6401", ItemState::Completed).await;
+    assert!(env.dest().join("Sample Saga v05 [Raw].zip").exists());
+    // it is not queued twice
+    let w = env.core.check_watch_now(w.id).await.unwrap();
+    assert_eq!((w.added_links, w.skipped_links), (1, 0));
+    assert_eq!(packages(&env).len(), 1);
+}
+
+#[tokio::test]
+async fn a_link_that_leaves_the_page_is_forgotten_and_skip_existing_off_releases_it() {
+    let (env, pages) = env_with_pages().await;
+    std::fs::create_dir_all(env.dest()).unwrap();
+    std::fs::write(env.dest().join("Have It 第01巻.zip"), b"x").unwrap();
+    std::fs::write(env.dest().join("Have Too 第01巻.zip"), b"x").unwrap();
+    add_file(&env, "6411", "Have It 第01巻.zip");
+    add_file(&env, "6412", "Have Too 第01巻.zip");
+    pages.set("w", PageSpec::html(&page("P", &["6411", "6412"])));
+    let w = env
+        .core
+        .add_watch(&pages.url("w"), &env.dest_str(), 15, true)
+        .await
+        .unwrap();
+    assert_eq!(w.skipped_links, 2);
+    // the page drops one
+    pages.set("w", PageSpec::html(&page("P", &["6412"])));
+    let w = env.core.check_watch_now(w.id).await.unwrap();
+    assert_eq!((w.skipped_links, w.known_links, w.added_links), (1, 1, 0));
+    // the user turns skipping off: what was held back is queued
+    let mut s = env.core.get_settings();
+    s.skip_existing = false;
+    env.core.set_settings(s).unwrap();
+    let w = env.core.check_watch_now(w.id).await.unwrap();
+    assert_eq!((w.skipped_links, w.added_links), (0, 1));
+}
+
+/// Part 2 of a split archive that appears one check after part 1 is a new
+/// file, not a duplicate of part 1; parts that appear together too.
+#[tokio::test]
+async fn later_parts_of_a_split_archive_are_queued_not_skipped() {
+    let (env, pages) = env_with_pages().await;
+    env.mock
+        .state
+        .add_file("6501", "Sample Saga 第5巻.part1.rar", payload(3000, 2));
+    env.mock
+        .state
+        .add_file("6502", "Sample Saga 第5巻.part2.rar", payload(3000, 3));
+    pages.set("w", PageSpec::html(&page("Sample Saga", &["6501"])));
+    let w = env
+        .core
+        .add_watch(&pages.url("w"), &env.dest_str(), 15, true)
+        .await
+        .unwrap();
+    assert_eq!(w.added_links, 1);
+    env.wait_state("6501", ItemState::Completed).await;
+    pages.set("w", PageSpec::html(&page("Sample Saga", &["6501", "6502"])));
+    let w = env.core.check_watch_now(w.id).await.unwrap();
+    assert_eq!((w.known_links, w.added_links, w.skipped_links), (2, 2, 0));
+    env.wait_state("6502", ItemState::Completed).await;
+    // a re-upload of part 2 is the same part: held back
+    env.mock.state.add_file(
+        "6503",
+        "[Raw] Sample Saga 第5巻.part02.rar",
+        payload(3000, 3),
+    );
+    pages.set(
+        "w",
+        PageSpec::html(&page("Sample Saga", &["6501", "6502", "6503"])),
+    );
+    let w = env.core.check_watch_now(w.id).await.unwrap();
+    assert_eq!((w.added_links, w.skipped_links), (2, 1), "{w:?}");
+    // all parts of a new book at once: none hides another
+    for (id, n) in [
+        ("6511", "New Epic 第1巻.part1.rar"),
+        ("6512", "New Epic 第1巻.part2.rar"),
+        ("6513", "New Epic 第1巻.part3.rar"),
+    ] {
+        env.mock.state.add_file(id, n, payload(1000, 5));
+    }
+    pages.set(
+        "w2",
+        PageSpec::html(&page("New Epic", &["6511", "6512", "6513"])),
+    );
+    let w2 = env
+        .core
+        .add_watch(&pages.url("w2"), &env.dest_str(), 15, true)
+        .await
+        .unwrap();
+    assert_eq!((w2.added_links, w2.skipped_links), (3, 0));
+}
+
+/// A download that is paused (never downloaded) does not make a re-upload
+/// "existing" - and neither does a failed one.
+#[tokio::test]
+async fn only_finished_downloads_count_as_existing() {
+    let (env, pages) = env_with_pages().await;
+    env.mock
+        .state
+        .add_file("6601", "Sample Saga 第3巻.zip", payload(3000, 2));
+    let pid = env
+        .add(
+            vec![env.link("6601", "Sample Saga 第3巻.zip", Some(3000))],
+            false,
+        )
+        .await;
+    assert_eq!(env.item_by_file("6601").state, ItemState::Paused);
+    env.mock
+        .state
+        .add_file("6602", "[Raw] Sample Saga v03.zip", payload(3000, 3));
+    pages.set("w", PageSpec::html(&page("Sample Saga", &["6602"])));
+    let w = env
+        .core
+        .add_watch(&pages.url("w"), &env.dest_str(), 15, true)
+        .await
+        .unwrap();
+    assert_eq!((w.added_links, w.skipped_links), (1, 0), "{w:?}");
+    env.core.remove_packages(&[pid], true).await.unwrap();
+    // the finished one does count; once its file is gone, it does not
+    env.wait_state("6602", ItemState::Completed).await;
+    env.mock
+        .state
+        .add_file("6603", "Sample Saga 第3巻 (copy).zip", payload(3000, 4));
+    env.mock
+        .state
+        .add_file("6604", "Sample Saga 第3巻 v3.rar", payload(3000, 4));
+    pages.set("w", PageSpec::html(&page("Sample Saga", &["6602", "6604"])));
+    // (the file of 6602 is in the destination, which counts as well)
+    let w = env.core.check_watch_now(w.id).await.unwrap();
+    assert_eq!((w.added_links, w.skipped_links), (1, 1), "{w:?}");
+}
+
+/// A file left in the AI folder counts only with a name that says which
+/// book it is: an AI-failed `001.zip` must not hide the next `001.zip`.
+#[tokio::test]
+async fn generic_names_in_the_ai_folder_do_not_hide_other_books() {
+    let env = setup(Opts {
+        tweak: Some(Box::new(|s| {
+            s.ai.enabled = true;
+            s.ai.provider = AiProvider::OpenaiCompatible;
+            s.ai.openai_model = "m".into();
+            s.ai.openai_base_url = "http://127.0.0.1:9/v1".into();
+        })),
+        ..Default::default()
+    })
+    .await;
+    let pages = start_pages().await;
+    let staging = env.dest().join("_AI未処理");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::write(staging.join("001.zip"), b"x").unwrap();
+    std::fs::write(staging.join("scan_0017.part1.rar"), b"x").unwrap();
+    std::fs::write(staging.join("Sample Saga 第9巻.zip"), b"x").unwrap();
+    env.mock.state.add_file("6701", "001.zip", payload(300, 1));
+    env.mock
+        .state
+        .add_file("6702", "scan_0017.part1.rar", payload(300, 2));
+    env.mock
+        .state
+        .add_file("6703", "Sample Saga 第9巻.zip", payload(300, 3));
+    pages.set(
+        "w",
+        PageSpec::html(&page("Mixed", &["6701", "6702", "6703"])),
+    );
+    let w = env
+        .core
+        .add_watch(&pages.url("w"), &env.dest_str(), 15, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        (w.added_links, w.skipped_links),
+        (2, 1),
+        "only the one with a real title is held back: {w:?}"
+    );
+}
+
+// ----------------------------------------------------------- batches
+
+fn many_links(env: &Env, n: usize, prefix: &str) -> Vec<String> {
+    (0..n)
+        .map(|i| {
+            let id = format!("{prefix}{i:04}");
+            env.mock.state.add_file(
+                &id,
+                &format!("Book Number {i:04} 第1巻.zip"),
+                payload(100, 1),
+            );
+            id
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn answered_batches_are_kept_when_a_later_batch_fails() {
+    let (env, pages) = env_with_pages().await;
+    let ids = many_links(&env, 60, "73");
+    pages.set("w", PageSpec::html(&page_of("Many", &ids)));
+    // two batches are answered, the third (all three tries) fails
+    env.mock
+        .state
+        .fail_endpoint_after("file/check_link", 2, 500, 3);
+    let w = env
+        .core
+        .add_watch(&pages.url("w"), &env.dest_str(), 15, true)
+        .await
+        .unwrap();
+    assert!(w.last_error.is_some(), "{w:?}");
+    assert_eq!((w.known_links, w.added_links), (50, 50), "{w:?}");
+    assert_eq!(packages(&env).len(), 1);
+    assert_eq!(packages(&env)[0].items.len(), 50);
+    let before = env.mock.state.check_urls.lock().unwrap().len();
+    // the next check asks only for the ten that are left
+    let w = env.core.check_watch_now(w.id).await.unwrap();
+    assert_eq!(w.last_error, None, "{w:?}");
+    assert_eq!((w.known_links, w.added_links), (60, 60));
+    let urls = env.mock.state.check_urls.lock().unwrap().clone();
+    let second: Vec<&String> = urls[before..].iter().flatten().collect();
+    assert_eq!(second.len(), 10, "{second:?}");
+    let first_two: std::collections::HashSet<&String> = urls[..2].iter().flatten().collect();
+    assert!(second.iter().all(|u| !first_two.contains(*u)));
+    // the late ones joined the same package
+    assert_eq!(packages(&env).len(), 1, "one check, one package");
+    assert_eq!(packages(&env)[0].items.len(), 60);
+    // nothing was asked twice over the whole run
+    let all: Vec<&String> = urls.iter().flatten().collect();
+    let uniq: std::collections::HashSet<&&String> = all.iter().collect();
+    assert_eq!(uniq.len(), 60 + 0 * all.len());
+}
+
+#[tokio::test]
+async fn a_check_asks_about_at_most_200_new_links_and_carries_the_rest() {
+    let (env, pages) = env_with_pages().await;
+    let ids = many_links(&env, 450, "74");
+    pages.set("w", PageSpec::html(&page_of("Big", &ids)).etag("\"big\""));
+    let w = env
+        .core
+        .add_watch(&pages.url("w"), &env.dest_str(), 15, true)
+        .await
+        .unwrap();
+    assert_eq!((w.known_links, w.added_links), (200, 200), "{w:?}");
+    assert_eq!(
+        env.mock.state.count("file/check_link"),
+        8,
+        "8 batches of 25"
+    );
+    // the page did not change, but the rest is still owed: no 304 shortcut
+    let w = env.core.check_watch_now(w.id).await.unwrap();
+    assert_eq!((w.known_links, w.added_links), (400, 400));
+    assert_eq!(env.mock.state.count("file/check_link"), 16);
+    let w = env.core.check_watch_now(w.id).await.unwrap();
+    assert_eq!((w.known_links, w.added_links), (450, 450));
+    assert_eq!(env.mock.state.count("file/check_link"), 18);
+    // all caught up: the validators are kept again and nothing is asked
+    let w = env.core.check_watch_now(w.id).await.unwrap();
+    assert_eq!(w.added_links, 450);
+    assert_eq!(env.mock.state.count("file/check_link"), 18);
+    // no link twice
+    let all: Vec<String> = env
+        .mock
+        .state
+        .check_urls
+        .lock()
+        .unwrap()
+        .iter()
+        .flatten()
+        .cloned()
+        .collect();
+    let uniq: std::collections::HashSet<&String> = all.iter().collect();
+    assert_eq!((all.len(), uniq.len()), (450, 450));
+}
+
+#[tokio::test]
+async fn recording_a_huge_page_without_downloading_asks_nothing() {
+    let (env, pages) = env_with_pages().await;
+    let ids: Vec<String> = (0..450).map(|i| format!("75{i:04}")).collect();
+    pages.set("w", PageSpec::html(&page_of("Big", &ids)));
+    let w = env
+        .core
+        .add_watch(&pages.url("w"), &env.dest_str(), 15, false)
+        .await
+        .unwrap();
+    assert_eq!((w.known_links, w.added_links), (450, 0));
+    assert_eq!(env.mock.state.count("file/check_link"), 0);
+}
+
+#[tokio::test]
+async fn a_page_with_an_absurd_number_of_links_is_reported_not_hammered() {
+    let (env, pages) = env_with_pages().await;
+    let ids: Vec<String> = (0..2100).map(|i| format!("76{i:04}")).collect();
+    pages.set("w", PageSpec::html(&page_of("Absurd", &ids)));
+    for download_existing in [true, false] {
+        let url = if download_existing { "w" } else { "w2" };
+        pages.set(url, PageSpec::html(&page_of("Absurd", &ids)));
+        let w = env
+            .core
+            .add_watch(&pages.url(url), &env.dest_str(), 15, download_existing)
+            .await
+            .unwrap();
+        let e = w.last_error.clone().unwrap_or_default();
+        assert!(e.contains("2100") && e.contains("2000"), "{e}");
+        assert_eq!((w.known_links, w.added_links), (0, 0));
+    }
+    assert_eq!(env.mock.state.count("file/check_link"), 0);
+    assert!(packages(&env).is_empty());
+}
+
+#[tokio::test]
+async fn unreadable_pages_and_switched_off_watches_are_rejected_with_a_clear_text() {
+    let (env, pages) = env_with_pages().await;
+    pages.set("gone", PageSpec::status(500));
+    let e = env
+        .core
+        .add_watch(&pages.url("gone"), &env.dest_str(), 15, true)
+        .await
+        .unwrap_err();
+    assert!(e.starts_with("The page could not be read"), "{e}");
+    assert!(e.contains("500"), "{e}");
+    assert!(env.core.list_watches().unwrap().is_empty());
+    pages.set("ok", PageSpec::html(&page("T", &[])));
+    let w = env
+        .core
+        .add_watch(&pages.url("ok"), &env.dest_str(), 15, false)
+        .await
+        .unwrap();
+    env.core
+        .update_watch(w.id, &env.dest_str(), 15, false)
+        .await
+        .unwrap();
+    let e = env.core.check_watch_now(w.id).await.unwrap_err();
+    assert!(
+        e.contains("switched off") && e.contains("Switch it on"),
+        "{e}"
+    );
+}

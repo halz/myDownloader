@@ -534,7 +534,12 @@ impl Engine {
             m.sort_by(|a, b| a.ai_target.cmp(&b.ai_target));
             m
         } else {
-            let fresh: Vec<&ItemRow> = staged.iter().filter(|i| i.ai_job == 0).collect();
+            // With the AI off nothing waits for other parts: whatever is
+            // here goes on its way, the rest follows its own plan.
+            let fresh: Vec<&ItemRow> = staged
+                .iter()
+                .filter(|i| i.ai_job == 0 && (!release || i.state == ItemState::Completed))
+                .collect();
             let paths: Vec<PathBuf> = fresh.iter().map(|i| path(i)).collect();
             let mine = path(&item);
             let ex = self.extractor.clone();
@@ -557,7 +562,7 @@ impl Engine {
                 None => {
                     // A later volume without its first one is waiting for it,
                     // never "not an archive".
-                    if manual.is_none() && is_later_volume(&file_name_of(&mine)) {
+                    if manual.is_none() && !release && is_later_volume(&file_name_of(&mine)) {
                         let _ = self.db.set_ai(
                             id,
                             AiState::Pending,

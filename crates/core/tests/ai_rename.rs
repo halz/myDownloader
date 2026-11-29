@@ -1216,13 +1216,10 @@ async fn defaults_and_migration_of_an_old_database() {
 }
 
 #[allow(dead_code)]
-
-
 // ======================================================================
 // The move is a journal: the answer and the final names are kept before
 // anything moves; a crash at any step is finished after a restart.
 // ======================================================================
-
 use std::sync::atomic::{AtomicBool as Flag, AtomicUsize, Ordering as Ord};
 
 /// What a clean run leaves for a set of `parts` volumes (1 = a plain .zip).
@@ -1345,7 +1342,10 @@ async fn crash_run(n: usize, parts: usize, force_copy: bool) -> bool {
             !mid.iter().any(|f| {
                 // never a partial file under a final name
                 f.starts_with("Sample Saga 第03巻")
-                    && std::fs::metadata(env.dest().join(f)).map(|m| m.len()).unwrap_or(0) != 3000
+                    && std::fs::metadata(env.dest().join(f))
+                        .map(|m| m.len())
+                        .unwrap_or(0)
+                        != 3000
             }),
             "step {n}: a partial file carries a final name: {mid:?}"
         );
@@ -1361,9 +1361,11 @@ async fn crash_run(n: usize, parts: usize, force_copy: bool) -> bool {
         })
         .await;
     }
-    wait_all(&env, &format!("every part done after a crash at step {n}"), |i| {
-        i.ai_state == AiState::Done
-    })
+    wait_all(
+        &env,
+        &format!("every part done after a crash at step {n}"),
+        |i| i.ai_state == AiState::Done,
+    )
     .await;
     // names, contents, states
     let got = files_under(&env.dest());
@@ -1385,7 +1387,11 @@ async fn crash_run(n: usize, parts: usize, force_copy: bool) -> bool {
         match env.core.reveal_target(id).unwrap() {
             RevealTarget::File(p) => {
                 assert!(p.starts_with(env.dest()) && !p.starts_with(env.dest().join("_AI未処理")));
-                assert_eq!(p.file_name().unwrap().to_string_lossy(), it.name, "step {n}");
+                assert_eq!(
+                    p.file_name().unwrap().to_string_lossy(),
+                    it.name,
+                    "step {n}"
+                );
             }
             other => panic!("step {n}: {it:?} is not at a file: {other:?}"),
         }
@@ -1636,13 +1642,19 @@ async fn a_lone_later_volume_waits_for_its_first_one_and_is_never_moved_as_a_pla
         ]
     );
     assert_eq!(r.ai.count(), 1);
-    assert_eq!(r.fake.calls()[0].volumes, vec!["book.part1.rar", "book.part2.rar"]);
+    assert_eq!(
+        r.fake.calls()[0].volumes,
+        vec!["book.part1.rar", "book.part2.rar"]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parts_that_arrive_in_two_packages_are_one_set() {
     let r = rig().await;
-    for (id, n, seed) in [("9801", "pair.part1.rar", 1u8), ("9802", "pair.part2.rar", 2)] {
+    for (id, n, seed) in [
+        ("9801", "pair.part1.rar", 1u8),
+        ("9802", "pair.part2.rar", 2),
+    ] {
         r.env.mock.state.add_file(id, n, payload(3000, seed));
         r.env
             .core
@@ -1790,8 +1802,11 @@ async fn auto_extract_still_runs_with_ai_on_and_cbz_reaches_the_ai() {
     // tools.zip holds no image: the AI step releases it, then it is extracted
     let z = zip_bytes(&[("readme.txt", b"hello"), ("data/manual.pdf", b"%PDF-1.4 x")]);
     env.mock.state.add_file("7001", "tools.zip", z.clone());
-    env.add(vec![env.link("7001", "tools.zip", Some(z.len() as u64))], true)
-        .await;
+    env.add(
+        vec![env.link("7001", "tools.zip", Some(z.len() as u64))],
+        true,
+    )
+    .await;
     let t = Instant::now();
     loop {
         if env.dest().join("tools/readme.txt").exists()
@@ -1812,8 +1827,11 @@ async fn auto_extract_still_runs_with_ai_on_and_cbz_reaches_the_ai() {
     // a .cbz with a page image: read, renamed, not extracted
     let c = zip_bytes(&[("001.png", &png(300, 400))]);
     env.mock.state.add_file("7002", "scan_0042.cbz", c.clone());
-    env.add(vec![env.link("7002", "scan_0042.cbz", Some(c.len() as u64))], true)
-        .await;
+    env.add(
+        vec![env.link("7002", "scan_0042.cbz", Some(c.len() as u64))],
+        true,
+    )
+    .await;
     let t = Instant::now();
     while env.item_by_file("7002").ai_state != AiState::Done {
         assert!(t.elapsed() < Duration::from_secs(15));
@@ -1871,7 +1889,10 @@ async fn synchronous_commands_work_without_a_runtime_on_the_calling_thread() {
         }))
     });
     let res = h.join().unwrap();
-    assert!(res.is_ok(), "a synchronous command panicked outside the runtime");
+    assert!(
+        res.is_ok(),
+        "a synchronous command panicked outside the runtime"
+    );
     // and the retry really ran
     r.wait_ai("9301", AiState::Done).await;
     assert_eq!(r.ai.count(), 1);
