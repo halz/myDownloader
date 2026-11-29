@@ -79,6 +79,8 @@ let settings: Settings = {
   apiLog: false,
   language: params.get('lang') === 'en' ? 'en' : 'ja',
   skipExisting: true,
+  skipDuplicateVolumes: true,
+  packageSubfolder: true,
   packageNameFromPageTitle: true,
   groupByWorkTitle: false,
   folderRules: [
@@ -451,6 +453,7 @@ function checkLinks(text: string): CheckedLink[] {
           sourceUrl: null,
           titleKey: parseKey(name),
           existsLocally: false,
+          duplicateOf: null,
         });
       }
       continue;
@@ -471,6 +474,7 @@ function checkLinks(text: string): CheckedLink[] {
       sourceUrl: null,
       titleKey: name ? parseKey(name) : null,
       existsLocally: false,
+      duplicateOf: null,
     });
   }
   return out;
@@ -527,6 +531,12 @@ const PAGES: Record<string, PageDef> = {
     error: null,
     links: mkLinks('kai', ['海辺の天文台 第1巻.zip', '海辺の天文台 第2巻.zip']),
   },
+  [`${SCAN_HOST}twoservices`]: {
+    title: '夜明けの測量士 全2巻 | 蔵書スキャン',
+    cleanTitle: '夜明けの測量士',
+    error: null,
+    links: mkLinks('two', ['[スキャンA] 夜明けの測量士 第01巻.zip', '[スキャンB] 夜明けの測量士 第01巻.zip', '[スキャンA] 夜明けの測量士 第02巻.zip']),
+  },
   [`${SCAN_HOST}tsukikage`]: {
     title: '月影の旅人 [zip] | 蔵書スキャン',
     cleanTitle: '月影の旅人',
@@ -562,6 +572,7 @@ function fetchPage(url: string): { info: PageInfo; links: CheckedLink[] } {
     sourceUrl: key,
     titleKey: parseKey(l.name),
     existsLocally: false,
+    duplicateOf: null,
   }));
   return { info: { url: key, title: def.title, cleanTitle: def.cleanTitle, linkCount: links.length, error: null }, links };
 }
@@ -597,6 +608,22 @@ function existsIn(destDir: string, key: TitleKey): boolean {
   );
 }
 
+/** Same work + volume (a leading [service] bracket is ignored): only the first online link is kept. */
+function dupGroup(k: TitleKey | null): string | null {
+  if (!k || k.volume === '' || /^(scan|img|file)\b/i.test(k.title)) return null;
+  return `${k.title}|${k.volume}|${k.part}`;
+}
+function markDuplicates(links: CheckedLink[]) {
+  const kept = new Map<string, string>();
+  for (const l of links) {
+    const g = dupGroup(l.titleKey);
+    if (!g || l.status === 'offline') continue;
+    const k = kept.get(g);
+    if (k) l.duplicateOf = k;
+    else kept.set(g, l.url);
+  }
+}
+
 const URL_RE = /https?:\/\/[^\s"'<>]+/gi;
 
 async function checkLinksFull(text: string, destDir: string | null, readPages: boolean): Promise<LinkCheckResult> {
@@ -616,6 +643,7 @@ async function checkLinksFull(text: string, destDir: string | null, readPages: b
     for (const l of r.links) if (!seen.has(l.fileId)) (seen.add(l.fileId), links.push(l));
   }
   for (const l of checkLinks(text)) if (!seen.has(l.fileId)) (seen.add(l.fileId), links.push(l));
+  markDuplicates(links);
   const d = destDir?.trim();
   if (d) for (const l of links) l.existsLocally = !!l.titleKey && existsIn(d, l.titleKey);
   return { links, pages };

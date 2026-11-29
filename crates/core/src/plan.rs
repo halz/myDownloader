@@ -143,4 +143,88 @@ mod tests {
         let p = plan_item(&s, "pkg", Path::new("/dl"), false, "x.pdf", "", None);
         assert_eq!(p.dest_dir, "/docs");
     }
+
+    #[test]
+    fn the_package_folder() {
+        let mut s = Settings::with_defaults("/dl".into());
+        let name = "Sample Saga 第3巻.zip";
+        let plan = |s: &Settings, pkg: &str, sub: bool, n: &str| {
+            plan_item(s, pkg, Path::new("/dl"), sub, n, "rel", None)
+        };
+        // off: the package's own folder (stored as '')
+        assert_eq!(plan(&s, "Weekly scans", false, name).dest_dir, "");
+        // on: <dest>/<package name>, the relative folder still below it
+        let p = plan(&s, "Weekly scans", true, name);
+        assert_eq!(p.dest_dir, "/dl/Weekly scans");
+        assert_eq!(p.relative_dir, "rel");
+        // sanitised like every component, and it cannot leave the destination
+        for (evil, want) in [
+            ("..", "/dl/_"),
+            ("../../etc", "/dl/.._.._etc"),
+            ("/etc/passwd", "/dl/_etc_passwd"),
+            ("C:\\Windows\\x", "/dl/C__Windows_x"),
+            ("CON", "/dl/_CON"),
+            ("nul.txt", "/dl/_nul.txt"),
+            ("a/b", "/dl/a_b"),
+            ("trailing dots...", "/dl/trailing dots"),
+        ] {
+            let p = plan(&s, evil, true, name);
+            let d = PathBuf::from(&p.dest_dir);
+            assert!(
+                d.starts_with("/dl") && d.parent() == Some(Path::new("/dl")),
+                "{evil}: {d:?}"
+            );
+            if evil != "../../etc" {
+                assert_eq!(p.dest_dir, want, "{evil}");
+            }
+        }
+        assert_eq!(plan(&s, "   ", true, name).dest_dir, "/dl/Package");
+        // a matching rule: its destination as written, no package folder,
+        // {package} allowed
+        s.folder_rules.push(FolderRule {
+            id: "1".into(),
+            name: "all".into(),
+            enabled: true,
+            conditions: vec![RuleCondition {
+                field: RuleField::Extension,
+                op: RuleOp::Equals,
+                value: "zip".into(),
+            }],
+            dest_dir: "/books/{package}".into(),
+        });
+        assert_eq!(
+            plan(&s, "Weekly scans", true, name).dest_dir,
+            "/books/Weekly scans"
+        );
+        s.folder_rules[0].dest_dir = "/books".into();
+        assert_eq!(plan(&s, "Weekly scans", true, name).dest_dir, "/books");
+        // a rule that does not match: the package folder
+        assert_eq!(
+            plan(&s, "Weekly scans", true, "x.pdf").dest_dir,
+            "/dl/Weekly scans"
+        );
+        s.folder_rules.clear();
+        // with grouping: a work folder below the package folder ...
+        s.group_by_work_title = true;
+        assert_eq!(
+            plan(&s, "Weekly scans", true, name).dest_dir,
+            "/dl/Weekly scans/Sample Saga"
+        );
+        // ... but not one that only repeats it
+        assert_eq!(
+            plan(&s, "Sample Saga", true, name).dest_dir,
+            "/dl/Sample Saga"
+        );
+        assert_eq!(
+            plan(&s, "sample saga", true, name).dest_dir,
+            "/dl/sample saga"
+        );
+        // grouping alone is as before
+        assert_eq!(plan(&s, "Weekly scans", false, name).dest_dir, "/dl/Sample Saga");
+        // the AI staging folder is not a package folder
+        s.ai.enabled = true;
+        let p = plan(&s, "Weekly scans", true, "x.zip");
+        assert_eq!(p.ai_state, AiState::Pending);
+        assert_eq!(p.dest_dir, "/dl/_AI未処理");
+    }
 }
