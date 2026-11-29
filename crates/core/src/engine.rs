@@ -47,6 +47,11 @@ pub struct Tuning {
     pub watch_tick: Duration,
     /// Move AI-renamed files by copy even on the same file system (tests).
     pub ai_force_copy: bool,
+    /// Pause between two `check_link` batches of one watch check.
+    pub watch_batch_pause: Duration,
+    /// Test hook: simulated crashes inside the AI move.
+    #[doc(hidden)]
+    pub ai_fault: Option<crate::ai::mover::Fault>,
 }
 
 impl Default for Tuning {
@@ -69,6 +74,8 @@ impl Default for Tuning {
             ai_max_retry_wait: Duration::from_secs(60),
             watch_tick: Duration::from_secs(30),
             ai_force_copy: false,
+            watch_batch_pause: Duration::from_millis(500),
+            ai_fault: None,
         }
     }
 }

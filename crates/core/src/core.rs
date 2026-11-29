@@ -164,6 +164,32 @@ fn name_from_url(url: &str, id: &str) -> String {
     }
 }
 
+fn items_from_links(links: Vec<NewLink>) -> Vec<NewItem> {
+    let mut seen = HashSet::new();
+    links
+        .into_iter()
+        .filter(|l| !l.file_id.is_empty() && seen.insert(l.file_id.clone()))
+        .map(|l| NewItem {
+            name: l
+                .name
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| name_from_url(&l.url, &l.file_id)),
+            url: if l.url.is_empty() {
+                file_url(&l.file_id)
+            } else {
+                l.url
+            },
+            file_id: l.file_id,
+            relative_dir: l.relative_dir,
+            size: l.size.unwrap_or(0),
+            hash: String::new(),
+            source_url: l.source_url,
+            dest_dir: String::new(),
+            ai_state: AiState::None,
+        })
+        .collect()
+}
+
 fn join_rel(parent: &str, name: &str) -> String {
     let name: String = name
         .chars()
@@ -793,30 +819,40 @@ impl Core {
         links: Vec<NewLink>,
         auto_start: bool,
     ) -> R<i64> {
-        let mut seen = HashSet::new();
-        let items: Vec<NewItem> = links
-            .into_iter()
-            .filter(|l| !l.file_id.is_empty() && seen.insert(l.file_id.clone()))
-            .map(|l| NewItem {
-                name: l
-                    .name
-                    .filter(|n| !n.trim().is_empty())
-                    .unwrap_or_else(|| name_from_url(&l.url, &l.file_id)),
-                url: if l.url.is_empty() {
-                    file_url(&l.file_id)
-                } else {
-                    l.url
-                },
-                file_id: l.file_id,
-                relative_dir: l.relative_dir,
-                size: l.size.unwrap_or(0),
-                hash: String::new(),
-                source_url: l.source_url,
-                dest_dir: String::new(),
-                ai_state: AiState::None,
-            })
-            .collect();
-        self.create_package(name, dest_dir, password, items, auto_start)
+        self.create_package(name, dest_dir, password, items_from_links(links), auto_start)
+    }
+
+    /// Adds links to a package that exists (one watch check = one package).
+    pub(crate) fn append_package_links(&self, pid: i64, links: Vec<NewLink>) -> R<()> {
+        let pkg = self
+            .inner
+            .db
+            .get_package(pid)?
+            .ok_or("This package no longer exists")?;
+        let mut items = items_from_links(links);
+        self.plan_new_items(&pkg.name, &pkg.dest_dir, &mut items);
+        self.inner.db.insert_items(pid, &items, ItemState::Queued)?;
+        self.eng().changed();
+        self.eng().schedule();
+        Ok(())
+    }
+
+    /// Folder rules and AI staging, decided with what is known now.
+    fn plan_new_items(&self, name: &str, dest: &str, items: &mut [NewItem]) {
+        let settings = self.eng().settings();
+        for it in items.iter_mut() {
+            let plan = crate::plan::plan_item(
+                &settings,
+                name,
+                Path::new(dest),
+                &it.name,
+                &it.relative_dir,
+                it.source_url.as_deref(),
+            );
+            it.dest_dir = plan.dest_dir;
+            it.relative_dir = plan.relative_dir;
+            it.ai_state = plan.ai_state;
+        }
     }
 
     pub(crate) fn create_package(
@@ -836,21 +872,7 @@ impl Core {
         } else {
             name.trim().to_string()
         };
-        // Folder rules and AI staging, decided with what is known now.
-        let settings = self.eng().settings();
-        for it in items.iter_mut() {
-            let plan = crate::plan::plan_item(
-                &settings,
-                &name,
-                Path::new(&dest),
-                &it.name,
-                &it.relative_dir,
-                it.source_url.as_deref(),
-            );
-            it.dest_dir = plan.dest_dir;
-            it.relative_dir = plan.relative_dir;
-            it.ai_state = plan.ai_state;
-        }
+        self.plan_new_items(&name, &dest, &mut items);
         let state = if auto_start {
             ItemState::Queued
         } else {

@@ -2,8 +2,8 @@
 //! are checked through the API and queued as one package per check.
 
 use crate::api::ApiError;
-use crate::core::{Core, Inner};
-use crate::db::WatchRow;
+use crate::core::{Core, ExistIndex, Inner};
+use crate::db::{SkippedRow, WatchRow};
 use crate::links::ParsedLink;
 use crate::pages::{fetch_page, PageContent, PageOutcome, Validators};
 use crate::types::*;
@@ -18,6 +18,12 @@ type R<T> = Result<T, String>;
 pub const MIN_INTERVAL_MINUTES: u32 = 15;
 /// An offline link is looked at again after this long, not sooner.
 const OFFLINE_RECHECK_SECS: i64 = 24 * 3600;
+/// New links asked about in one check; the rest wait for the next checks.
+pub const MAX_CANDIDATES_PER_CHECK: usize = 200;
+/// A page with more Rapidgator links than this is reported, not checked.
+pub const MAX_LINKS_PER_PAGE: usize = 2000;
+/// Links per `check_link` request.
+const BATCH: usize = 25;
 
 fn next_time(now: i64, interval_minutes: u32) -> i64 {
     let span = interval_minutes.max(MIN_INTERVAL_MINUTES) as i64 * 60;
@@ -101,6 +107,11 @@ impl Core {
             last_error: w.last_error.clone(),
             known_links: known,
             added_links: w.added_links,
+            skipped_links: self
+                .inner
+                .db
+                .watch_count_status(w.id, "skipped")
+                .unwrap_or(0),
         }
     }
 
@@ -150,7 +161,7 @@ impl Core {
             .db
             .get_watch(id)?
             .ok_or("The watch could not be saved")?;
-        match self.watch_process(&row, &page, !download_existing).await {
+        match self.watch_process(&row, Some(&page), !download_existing).await {
             Ok(done) => {
                 let v = done
                     .complete
@@ -270,7 +281,7 @@ impl Core {
             .get_watch(id)?
             .ok_or("This watch no longer exists")?;
         if !w.enabled {
-            return Err("This watch is switched off".into());
+            return Err("This watch is switched off. Switch it on to check the page.".into());
         }
         let db = &self.inner.db;
         let now = now_secs();
@@ -284,9 +295,14 @@ impl Core {
         match outcome {
             Err(e) => db.set_watch_checked(id, now, None, Some(&e), None, next)?,
             Ok(PageOutcome::NotModified) => {
-                db.set_watch_checked(id, now, None, None, None, next)?
+                // The page is the same, but "the book exists" can change:
+                // held-back links are judged again.
+                match self.watch_process(&w, None, false).await {
+                    Ok(_) => db.set_watch_checked(id, now, None, None, None, next)?,
+                    Err(e) => db.set_watch_checked(id, now, None, Some(&e), None, next)?,
+                }
             }
-            Ok(PageOutcome::Page(p)) => match self.watch_process(&w, &p, false).await {
+            Ok(PageOutcome::Page(p)) => match self.watch_process(&w, Some(&p), false).await {
                 Ok(done) => {
                     if done.complete {
                         db.set_watch_checked(
@@ -315,24 +331,67 @@ impl Core {
     }
 
     /// Finds the links not seen before and handles them. `record_only`
-    /// remembers them without asking the API or queueing anything.
+    /// remembers them without asking the API or queueing anything. Without
+    /// `page` (the page did not change) only the held-back links are judged
+    /// again.
+    ///
+    /// Every batch of answers is recorded and queued as soon as it arrived,
+    /// so an outage part-way never throws away what was already answered.
     async fn watch_process(
         &self,
         w: &WatchRow,
-        page: &PageContent,
+        page: Option<&PageContent>,
         record_only: bool,
     ) -> R<Processed> {
+        let mut progress = Progress::default();
+        let res = self.watch_process_inner(w, page, record_only, &mut progress).await;
+        if progress.added > 0 {
+            self.emit(CoreEvent::WatchesAdded(WatchesAddedEvent {
+                watch_id: w.id,
+                title: page.map(|p| p.title.clone()).unwrap_or_else(|| w.title.clone()),
+                count: progress.added,
+            }));
+        }
+        res
+    }
+
+    async fn watch_process_inner(
+        &self,
+        w: &WatchRow,
+        page: Option<&PageContent>,
+        record_only: bool,
+        progress: &mut Progress,
+    ) -> R<Processed> {
         let now = now_secs();
-        let known = self.inner.db.watch_links(w.id)?;
+        let db = &self.inner.db;
+        let known = db.watch_links(w.id)?;
+        let settings = self.inner.engine.settings();
         let mut seen_ids = HashSet::new();
         let mut files: Vec<(String, String, Option<String>)> = vec![];
-        for l in &page.links {
-            if let ParsedLink::File { id, url, name } = l {
-                if seen_ids.insert(id.clone()) {
-                    files.push((id.clone(), url.clone(), name.clone()));
+        if let Some(page) = page {
+            for l in &page.links {
+                if let ParsedLink::File { id, url, name } = l {
+                    if seen_ids.insert(id.clone()) {
+                        files.push((id.clone(), url.clone(), name.clone()));
+                    }
                 }
             }
+            if files.len() > MAX_LINKS_PER_PAGE {
+                return Err(format!(
+                    "This page lists {} Rapidgator links, more than the {MAX_LINKS_PER_PAGE} a watch handles. It is not checked; watch a page with fewer links.",
+                    files.len()
+                ));
+            }
         }
+        let mut idx = ExistIndex::default();
+
+        // ---- 1. links held back earlier: is the book still there?
+        if !record_only {
+            self.rejudge_skipped(w, page, &seen_ids, &settings, &mut idx, progress, now)
+                .await?;
+        }
+
+        // ---- 2. links not seen before
         let candidates: Vec<&(String, String, Option<String>)> = files
             .iter()
             .filter(|(id, _, _)| match known.get(&format!("f:{id}")) {
@@ -348,7 +407,7 @@ impl Core {
                 .iter()
                 .map(|(id, _, _)| (format!("f:{id}"), "seen"))
                 .collect();
-            self.inner.db.upsert_watch_links(w.id, &entries, now)?;
+            db.upsert_watch_links(w.id, &entries, now)?;
             return Ok(Processed { complete: true });
         }
         if self.inner.engine.hold_blocks() {
@@ -357,6 +416,8 @@ impl Core {
                     .into(),
             );
         }
+        let carried = candidates.len() > MAX_CANDIDATES_PER_CHECK;
+        let candidates = &candidates[..candidates.len().min(MAX_CANDIDATES_PER_CHECK)];
         let api_err = |e: ApiError| {
             if e.is_session_error() {
                 format!("Not signed in to Rapidgator: {}", e.details)
@@ -364,9 +425,11 @@ impl Core {
                 format!("Rapidgator could not be asked: {}", e.details)
             }
         };
-        let mut checked: Vec<CheckedLink> = vec![];
         let mut unanswered = false;
-        for chunk in candidates.chunks(25) {
+        for (n, chunk) in candidates.chunks(BATCH).enumerate() {
+            if n > 0 {
+                tokio::time::sleep(self.inner.engine.tuning.watch_batch_pause).await;
+            }
             let urls: Vec<String> = chunk.iter().map(|(_, u, _)| u.clone()).collect();
             let entries = self
                 .inner
@@ -374,6 +437,8 @@ impl Core {
                 .check_link(&urls)
                 .await
                 .map_err(api_err)?;
+            let mut online: Vec<CheckedLink> = vec![];
+            let mut rec: Vec<(String, &str)> = vec![];
             for (i, (id, url, hint)) in chunk.iter().enumerate() {
                 let hit = entries
                     .iter()
@@ -384,81 +449,174 @@ impl Core {
                     "NO ACCESS" => LinkStatus::Offline,
                     _ => LinkStatus::Unknown,
                 });
-                match status {
-                    Some(LinkStatus::Online | LinkStatus::Offline) => {
-                        let e = hit.expect("hit");
-                        checked.push(CheckedLink {
-                            url: url.clone(),
-                            file_id: id.clone(),
-                            name: e.filename.clone().or_else(|| hint.clone()),
-                            size: e.size.filter(|s| *s >= 0).map(|s| s as u64),
-                            status: status.expect("status"),
-                            relative_dir: String::new(),
-                            error: None,
-                            source_url: Some(w.url.clone()),
-                            title_key: None,
-                            exists_locally: false,
-                        });
+                match (hit, status) {
+                    (Some(_), Some(LinkStatus::Offline)) => {
+                        rec.push((format!("f:{id}"), "offline"));
                     }
+                    (Some(e), Some(LinkStatus::Online)) => online.push(CheckedLink {
+                        url: url.clone(),
+                        file_id: id.clone(),
+                        name: e.filename.clone().or_else(|| hint.clone()),
+                        size: e.size.filter(|s| *s >= 0).map(|s| s as u64),
+                        status: LinkStatus::Online,
+                        relative_dir: String::new(),
+                        error: None,
+                        source_url: Some(w.url.clone()),
+                        title_key: None,
+                        exists_locally: false,
+                    }),
                     _ => unanswered = true,
                 }
             }
-        }
-        let settings = self.inner.engine.settings();
-        let mut online: Vec<CheckedLink> = checked
-            .iter()
-            .filter(|l| l.status == LinkStatus::Online)
-            .cloned()
-            .collect();
-        self.annotate(&mut online, Some(&w.dest_dir)).await;
-        let mut entries: Vec<(String, &str)> = checked
-            .iter()
-            .filter(|l| l.status == LinkStatus::Offline)
-            .map(|l| (format!("f:{}", l.file_id), "offline"))
-            .collect();
-        let mut to_queue: Vec<NewLink> = vec![];
-        for l in &online {
-            if settings.skip_existing && l.exists_locally {
-                entries.push((format!("f:{}", l.file_id), "existing"));
-            } else {
-                entries.push((format!("f:{}", l.file_id), "queued"));
-                to_queue.push(NewLink {
-                    url: l.url.clone(),
-                    file_id: l.file_id.clone(),
-                    name: l.name.clone(),
-                    size: l.size,
-                    relative_dir: String::new(),
-                    source_url: Some(w.url.clone()),
-                });
+            self.annotate_with(&mut idx, &mut online, Some(&w.dest_dir))
+                .await;
+            let mut to_queue: Vec<NewLink> = vec![];
+            let mut held: Vec<SkippedRow> = vec![];
+            for l in &online {
+                if settings.skip_existing && l.exists_locally {
+                    held.push(SkippedRow {
+                        file_id: l.file_id.clone(),
+                        url: l.url.clone(),
+                        name: l.name.clone(),
+                        size: l.size,
+                    });
+                } else {
+                    rec.push((format!("f:{}", l.file_id), "queued"));
+                    to_queue.push(new_link(l, &w.url));
+                }
             }
-        }
-        let count = to_queue.len() as u32;
-        if count > 0 {
-            let host = url::Url::parse(&w.url)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_string))
-                .unwrap_or_else(|| "Page".into());
-            let name = if settings.package_name_from_page_title && !page.clean_title.is_empty() {
-                page.clean_title.clone()
-            } else if !page.title.is_empty() {
-                page.title.clone()
-            } else {
-                host
-            };
-            self.add_package(name, w.dest_dir.clone(), None, to_queue, true)
-                .await?;
-        }
-        self.inner.db.upsert_watch_links(w.id, &entries, now)?;
-        if count > 0 {
-            self.inner.db.add_watch_added(w.id, count, now)?;
-            self.emit(CoreEvent::WatchesAdded(WatchesAddedEvent {
-                watch_id: w.id,
-                title: page.title.clone(),
-                count,
-            }));
+            // Queue first, record after: a crash in between asks again
+            // (a duplicate at worst) instead of losing the link.
+            self.queue_links(w, page, progress, to_queue).await?;
+            db.upsert_watch_links(w.id, &rec, now)?;
+            db.watch_set_skipped(w.id, &held, now)?;
         }
         Ok(Processed {
-            complete: !unanswered,
+            complete: !unanswered && !carried,
         })
+    }
+
+    /// Judges the held-back links again (a local test, no API call) and
+    /// queues those whose book is no longer there. With the page at hand,
+    /// links it no longer lists are forgotten.
+    #[allow(clippy::too_many_arguments)]
+    async fn rejudge_skipped(
+        &self,
+        w: &WatchRow,
+        page: Option<&PageContent>,
+        on_page: &HashSet<String>,
+        settings: &Settings,
+        idx: &mut ExistIndex,
+        progress: &mut Progress,
+        now: i64,
+    ) -> R<()> {
+        let db = &self.inner.db;
+        let skipped = db.watch_skipped(w.id)?;
+        if skipped.is_empty() {
+            return Ok(());
+        }
+        let (keep, gone): (Vec<SkippedRow>, Vec<SkippedRow>) = skipped
+            .into_iter()
+            .partition(|r| page.is_none() || on_page.contains(&r.file_id));
+        if !gone.is_empty() {
+            let keys: Vec<String> = gone.iter().map(|r| format!("f:{}", r.file_id)).collect();
+            db.watch_forget(w.id, &keys)?;
+        }
+        if keep.is_empty() {
+            return Ok(());
+        }
+        let mut links: Vec<CheckedLink> = keep
+            .iter()
+            .map(|r| CheckedLink {
+                url: r.url.clone(),
+                file_id: r.file_id.clone(),
+                name: r.name.clone(),
+                size: r.size,
+                status: LinkStatus::Online,
+                relative_dir: String::new(),
+                error: None,
+                source_url: Some(w.url.clone()),
+                title_key: None,
+                exists_locally: false,
+            })
+            .collect();
+        self.annotate_with(idx, &mut links, Some(&w.dest_dir)).await;
+        let released: Vec<&CheckedLink> = links
+            .iter()
+            .filter(|l| !(settings.skip_existing && l.exists_locally))
+            .collect();
+        if released.is_empty() {
+            return Ok(());
+        }
+        let to_queue: Vec<NewLink> = released.iter().map(|l| new_link(l, &w.url)).collect();
+        self.queue_links(w, page, progress, to_queue).await?;
+        let rec: Vec<(String, &str)> = released
+            .iter()
+            .map(|l| (format!("f:{}", l.file_id), "queued"))
+            .collect();
+        db.upsert_watch_links(w.id, &rec, now)?;
+        Ok(())
+    }
+
+    /// Adds links to this check's package (created on first use).
+    async fn queue_links(
+        &self,
+        w: &WatchRow,
+        page: Option<&PageContent>,
+        progress: &mut Progress,
+        links: Vec<NewLink>,
+    ) -> R<()> {
+        if links.is_empty() {
+            return Ok(());
+        }
+        let count = links.len() as u32;
+        match progress.package {
+            Some(pid) => self.append_package_links(pid, links)?,
+            None => {
+                let settings = self.inner.engine.settings();
+                let host = url::Url::parse(&w.url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .unwrap_or_else(|| "Page".into());
+                let (title, clean) = match page {
+                    Some(p) => (p.title.clone(), p.clean_title.clone()),
+                    None => (w.title.clone(), crate::titlekey::clean_title(&w.title)),
+                };
+                let name = if settings.package_name_from_page_title && !clean.is_empty() {
+                    clean
+                } else if !title.is_empty() {
+                    title
+                } else {
+                    host
+                };
+                let pid = self
+                    .add_package(name, w.dest_dir.clone(), None, links, true)
+                    .await?;
+                progress.package = Some(pid);
+            }
+        }
+        progress.added += count;
+        self.inner
+            .db
+            .add_watch_added(w.id, count, now_secs())?;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Progress {
+    /// This check's package, once one was needed.
+    package: Option<i64>,
+    added: u32,
+}
+
+fn new_link(l: &CheckedLink, source: &str) -> NewLink {
+    NewLink {
+        url: l.url.clone(),
+        file_id: l.file_id.clone(),
+        name: l.name.clone(),
+        size: l.size,
+        relative_dir: String::new(),
+        source_url: Some(source.to_string()),
     }
 }
