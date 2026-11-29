@@ -1,8 +1,62 @@
-//! Moving a file without ever replacing another one.
+//! Moving a file without ever replacing another one, and without a
+//! half-written file ever carrying its final name.
 
 use md5::{Digest, Md5};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Test hook: lets a test stop the move at a named step, leaving the file
+/// system exactly as a process that died there would. Production code never
+/// sets it.
+#[derive(Clone)]
+pub struct Fault {
+    at: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    /// Copy chunk size (small, so a copy can be interrupted half-way).
+    pub chunk: usize,
+}
+
+impl Fault {
+    pub fn new(chunk: usize, at: impl Fn(&str) -> bool + Send + Sync + 'static) -> Fault {
+        Fault {
+            at: Arc::new(at),
+            chunk: chunk.max(1),
+        }
+    }
+    /// True when the process "dies" at `point`.
+    pub fn crash_at(&self, point: &str) -> bool {
+        (self.at)(point)
+    }
+}
+
+impl std::fmt::Debug for Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Fault")
+    }
+}
+
+#[derive(Debug)]
+struct SimulatedCrash;
+
+impl std::fmt::Display for SimulatedCrash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "simulated crash")
+    }
+}
+
+impl std::error::Error for SimulatedCrash {}
+
+/// Was this error a simulated crash (see [`Fault`])?
+pub fn is_crash(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|x| x.is::<SimulatedCrash>())
+}
+
+fn hit(fault: Option<&Fault>, point: &str) -> io::Result<()> {
+    match fault {
+        Some(f) if f.crash_at(point) => Err(io::Error::other(SimulatedCrash)),
+        _ => Ok(()),
+    }
+}
 
 fn md5_of(p: &Path) -> io::Result<(u64, [u8; 16])> {
     let mut f = std::fs::File::open(p)?;
@@ -20,49 +74,127 @@ fn md5_of(p: &Path) -> io::Result<(u64, [u8; 16])> {
     Ok((n, h.finalize().into()))
 }
 
+/// Do both files hold the same bytes?
+pub fn same_content(a: &Path, b: &Path) -> io::Result<bool> {
+    if std::fs::metadata(a)?.len() != std::fs::metadata(b)?.len() {
+        return Ok(false);
+    }
+    Ok(md5_of(a)? == md5_of(b)?)
+}
+
+/// Where the copy of `dst` is written before it is given its real name.
+pub fn tmp_path(dst: &Path) -> PathBuf {
+    let name = dst
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    dst.with_file_name(format!(".{name}.aitmp"))
+}
+
+fn exists(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok()
+}
+
+/// Gives `tmp` the name `dst` without ever replacing something: a hard link
+/// (fails when `dst` exists) where the file system has them, otherwise a
+/// check followed by a rename.
+fn publish(tmp: &Path, dst: &Path) -> io::Result<()> {
+    match std::fs::hard_link(tmp, dst) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) => {
+            if exists(dst) {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+            }
+            std::fs::rename(tmp, dst)
+        }
+    }
+}
+
 /// Moves `src` to `dst`. Fails with `AlreadyExists` when `dst` exists (it is
-/// never overwritten). On the same file system the file is hard-linked and
-/// the old name removed; otherwise (or with `force_copy`) it is copied to a
-/// newly created `dst`, verified by size and MD5, and only then deleted.
+/// never overwritten).
 pub fn move_no_replace(src: &Path, dst: &Path, force_copy: bool) -> io::Result<()> {
+    move_with(src, dst, force_copy, None)
+}
+
+/// [`move_no_replace`] with an optional [`Fault`].
+///
+/// On the same file system the file is hard-linked and the old name removed:
+/// `dst` appears complete in one step. Otherwise (or with `force_copy`) it is
+/// copied to a temporary name beside `dst`, verified by size and MD5, given
+/// its real name without replacing anything and only then is the original
+/// deleted. At no moment does a partial file carry the final name; a copy
+/// that was interrupted leaves only the temporary file (`tmp_path`).
+pub fn move_with(
+    src: &Path,
+    dst: &Path,
+    force_copy: bool,
+    fault: Option<&Fault>,
+) -> io::Result<()> {
     if let Some(dir) = dst.parent() {
         std::fs::create_dir_all(dir)?;
+    }
+    if exists(dst) {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
     }
     if !force_copy {
         match std::fs::hard_link(src, dst) {
             Ok(()) => {
+                hit(fault, "linked")?;
                 if let Err(e) = std::fs::remove_file(src) {
                     let _ = std::fs::remove_file(dst);
                     return Err(e);
                 }
+                hit(fault, "src_removed")?;
                 return Ok(());
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
             Err(_) => {} // other file system, no hard links: copy
         }
     }
-    let mut input = std::fs::File::open(src)?;
-    let mut out = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dst)?;
+    let tmp = tmp_path(dst);
+    let _ = std::fs::remove_file(&tmp);
     let result = (|| -> io::Result<()> {
-        io::copy(&mut input, &mut out)?;
-        out.flush()?;
+        let mut input = std::fs::File::open(src)?;
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        let mut buf = vec![0u8; fault.map(|f| f.chunk).unwrap_or(1 << 20)];
+        loop {
+            let n = input.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+            out.flush()?;
+            hit(fault, "chunk")?;
+        }
         out.sync_all()?;
         drop(out);
-        if md5_of(src)? != md5_of(dst)? {
+        hit(fault, "copied")?;
+        if md5_of(src)? != md5_of(&tmp)? {
             return Err(io::Error::other("the copy does not match the original"));
         }
+        hit(fault, "verified")?;
+        publish(&tmp, dst)?;
+        hit(fault, "linked")?;
+        // (after a rename fallback the temporary name is already gone)
+        if tmp.exists() {
+            std::fs::remove_file(&tmp)?;
+        }
+        hit(fault, "tmp_removed")?;
         Ok(())
     })();
-    match result {
-        Ok(()) => std::fs::remove_file(src),
-        Err(e) => {
-            let _ = std::fs::remove_file(dst);
-            Err(e)
+    if let Err(e) = result {
+        if !is_crash(&e) {
+            let _ = std::fs::remove_file(&tmp);
         }
+        return Err(e);
     }
+    std::fs::remove_file(src)?;
+    hit(fault, "src_removed")?;
+    Ok(())
 }
 
 #[cfg(test)]
