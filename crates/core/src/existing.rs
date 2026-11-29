@@ -17,9 +17,17 @@ pub const MAX_ENTRIES: usize = 50_000;
 /// Names of unfinished files: they are not "the book".
 fn is_incomplete(name: &str) -> bool {
     let l = name.to_lowercase();
-    [".part", ".crdownload", ".tmp", ".aitmp", ".download", ".!ut", ".opdownload"]
-        .iter()
-        .any(|s| l.ends_with(s))
+    [
+        ".part",
+        ".crdownload",
+        ".tmp",
+        ".aitmp",
+        ".download",
+        ".!ut",
+        ".opdownload",
+    ]
+    .iter()
+    .any(|s| l.ends_with(s))
 }
 
 struct DirInfo {

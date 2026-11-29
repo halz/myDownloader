@@ -265,7 +265,8 @@ async fn new_dtos_match_types_ts() {
         source_url: Some("p".into()),
         title_key: Some(TitleKey {
             title: "t".into(),
-            volume: "1".into(), part: String::new(),
+            volume: "1".into(),
+            part: String::new(),
         }),
         exists_locally: true,
     };
@@ -285,7 +286,10 @@ async fn new_dtos_match_types_ts() {
             "existsLocally"
         ])
     );
-    assert_eq!(lj["titleKey"], json!({"title": "t", "volume": "1"}));
+    assert_eq!(
+        lj["titleKey"],
+        json!({"title": "t", "volume": "1", "part": ""})
+    );
     let r = LinkCheckResult {
         links: vec![l],
         pages: vec![PageInfo {
@@ -314,6 +318,7 @@ async fn new_dtos_match_types_ts() {
         last_error: None,
         known_links: 0,
         added_links: 0,
+        skipped_links: 0,
     };
     assert_eq!(
         keys(&serde_json::to_value(w).unwrap()),
@@ -328,7 +333,8 @@ async fn new_dtos_match_types_ts() {
             "lastAddedAt",
             "lastError",
             "knownLinks",
-            "addedLinks"
+            "addedLinks",
+            "skippedLinks"
         ])
     );
     assert_eq!(

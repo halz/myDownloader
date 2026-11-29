@@ -686,7 +686,11 @@ fn comic_book_names_give_their_cover() {
     let tmp = tempfile::tempdir().unwrap();
     let e = entries_of(&["002.jpg", "001.jpg"]);
     let z = p(tmp.path(), "a.cbz");
-    fs::write(&z, make_zip(&borrowed(&e), CompressionMethod::Stored, None, &[])).unwrap();
+    fs::write(
+        &z,
+        make_zip(&borrowed(&e), CompressionMethod::Stored, None, &[]),
+    )
+    .unwrap();
     let c = read_cover(&set_of(&z), &[], 1 << 20).unwrap().unwrap();
     assert_eq!(c.entry_name, "001.jpg");
     let s = p(tmp.path(), "b.cb7");

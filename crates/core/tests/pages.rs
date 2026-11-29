@@ -78,7 +78,11 @@ async fn euc_jp_header_charset_and_numeric_entities() {
         "euc",
         PageSpec::bytes("text/html; charset=EUC-JP", bytes.into_owned()),
     );
-    let res = env.core.check_links(&pages.url("euc"), None, true).await.unwrap();
+    let res = env
+        .core
+        .check_links(&pages.url("euc"), None, true)
+        .await
+        .unwrap();
     assert_eq!(res.pages[0].title, "日本語のページ");
     assert_eq!(res.links.len(), 1, "{:?}", res.links);
     assert_eq!(res.pages[0].link_count, 1);
@@ -162,7 +166,11 @@ async fn body_size_cap() {
     pages.set("fits", PageSpec::bytes("text/html", ok));
     let res = env
         .core
-        .check_links(&format!("{} {}", pages.url("big"), pages.url("fits")), None, true)
+        .check_links(
+            &format!("{} {}", pages.url("big"), pages.url("fits")),
+            None,
+            true,
+        )
         .await
         .unwrap();
     assert!(res.pages[0]
@@ -186,7 +194,11 @@ async fn redirects_are_followed_up_to_a_limit() {
     pages.set("r3", PageSpec::redirect(&pages.url("final")));
     pages.set("r2", PageSpec::redirect(&pages.url("r3")));
     pages.set("r1", PageSpec::redirect(&pages.url("r2")));
-    let res = env.core.check_links(&pages.url("r1"), None, true).await.unwrap();
+    let res = env
+        .core
+        .check_links(&pages.url("r1"), None, true)
+        .await
+        .unwrap();
     assert_eq!(res.pages[0].link_count, 1, "{:?}", res.pages[0]);
     // a loop never ends: the limit stops it
     pages.set("loop-a", PageSpec::redirect(&pages.url("loop-b")));
@@ -204,7 +216,11 @@ async fn redirects_are_followed_up_to_a_limit() {
     assert!(pages.hits("loop-a") + pages.hits("loop-b") <= 8);
     // a redirect to a non-http scheme is not followed
     pages.set("ftp", PageSpec::redirect("ftp://example.invalid/x"));
-    let res = env.core.check_links(&pages.url("ftp"), None, true).await.unwrap();
+    let res = env
+        .core
+        .check_links(&pages.url("ftp"), None, true)
+        .await
+        .unwrap();
     assert!(res.pages[0].error.is_some());
 }
 
@@ -314,21 +330,28 @@ async fn exists_locally_and_find_existing() {
         ]
     );
     // without a destination nothing is known to exist
-    let res = env.core.check_links(&pages.url("l"), None, true).await.unwrap();
+    let res = env
+        .core
+        .check_links(&pages.url("l"), None, true)
+        .await
+        .unwrap();
     assert!(res.links.iter().all(|l| !l.exists_locally));
     // find_existing is the same local check
     let keys = vec![
         TitleKey {
             title: "sample saga".into(),
-            volume: "1".into(), part: String::new(),
+            volume: "1".into(),
+            part: String::new(),
         },
         TitleKey {
             title: "Sample Saga".into(),
-            volume: "2".into(), part: String::new(),
+            volume: "2".into(),
+            part: String::new(),
         },
         TitleKey {
             title: "Other Tale".into(),
-            volume: "10".into(), part: String::new(),
+            volume: "10".into(),
+            part: String::new(),
         },
     ];
     assert_eq!(
@@ -343,7 +366,8 @@ async fn exists_locally_and_find_existing() {
                 &other.to_string_lossy(),
                 vec![TitleKey {
                     title: "Sample Saga".into(),
-                    volume: "1".into()
+                    volume: "1".into(),
+                    part: String::new()
                 }]
             )
             .await

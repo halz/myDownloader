@@ -278,7 +278,10 @@ impl Db {
                 .prepare("SELECT 1 FROM pragma_table_info('watch_links') WHERE name=?1")?
                 .exists([col])?;
             if !has {
-                conn.execute(&format!("ALTER TABLE watch_links ADD COLUMN {col} {def}"), [])?;
+                conn.execute(
+                    &format!("ALTER TABLE watch_links ADD COLUMN {col} {def}"),
+                    [],
+                )?;
             }
         }
         conn.execute("DELETE FROM watch_links WHERE status='existing'", [])?;
@@ -758,7 +761,10 @@ impl Db {
     }
 
     pub fn ai_tmp_remove(&self, path: &str) -> Result<()> {
-        self.with(|c| c.execute("DELETE FROM ai_tmp WHERE path=?1", [path]).map(|_| ()))
+        self.with(|c| {
+            c.execute("DELETE FROM ai_tmp WHERE path=?1", [path])
+                .map(|_| ())
+        })
     }
 
     pub fn ai_tmp_all(&self) -> Result<Vec<String>> {

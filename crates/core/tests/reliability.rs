@@ -620,11 +620,14 @@ async fn check_links_with_japanese_text_settles() {
     env.mock.state.add_file("12345", "a.rar", vec![1; 10]);
     let text = "バックアップです。こちら→https://rapidgator.net/file/12345/a.rar.htmlです\n\
                 https://rapidgator.net/file/99999/バックアップ\nhttps://rapidgator.net/folder/777/旅行";
-    let res = tokio::time::timeout(Duration::from_secs(10), env.core.check_links(text, None, true))
-        .await
-        .expect("must not hang")
-        .unwrap()
-        .links;
+    let res = tokio::time::timeout(
+        Duration::from_secs(10),
+        env.core.check_links(text, None, true),
+    )
+    .await
+    .expect("must not hang")
+    .unwrap()
+    .links;
     assert_eq!(res.len(), 3);
     assert_eq!(res[0].file_id, "12345");
     assert_eq!(res[0].status, LinkStatus::Online);

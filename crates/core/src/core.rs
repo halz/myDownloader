@@ -448,11 +448,7 @@ impl Core {
         let mut found: Vec<(ParsedLink, Option<String>)> =
             extract_links(text).into_iter().map(|l| (l, None)).collect();
         let mut pages: Vec<PageInfo> = vec![];
-        let urls = if read_pages {
-            page_urls(text)
-        } else {
-            vec![]
-        };
+        let urls = if read_pages { page_urls(text) } else { vec![] };
         for (n, url) in urls.into_iter().enumerate() {
             if n >= crate::pages::MAX_PAGES_PER_CALL {
                 pages.push(PageInfo {
@@ -701,7 +697,10 @@ impl Core {
                 if i.state != ItemState::Completed {
                     continue;
                 }
-                let there = i.final_path.as_deref().is_some_and(|p| Path::new(p).exists());
+                let there = i
+                    .final_path
+                    .as_deref()
+                    .is_some_and(|p| Path::new(p).exists());
                 if !there {
                     continue;
                 }
@@ -820,7 +819,13 @@ impl Core {
         links: Vec<NewLink>,
         auto_start: bool,
     ) -> R<i64> {
-        self.create_package(name, dest_dir, password, items_from_links(links), auto_start)
+        self.create_package(
+            name,
+            dest_dir,
+            password,
+            items_from_links(links),
+            auto_start,
+        )
     }
 
     /// Adds links to a package that exists (one watch check = one package).

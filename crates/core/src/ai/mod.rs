@@ -341,7 +341,10 @@ impl Engine {
             }
             let dst = PathBuf::from(&i.ai_target);
             let _ = std::fs::remove_file(mover::tmp_path(&dst));
-            let src = path_of(&i, pkgs.get(&i.package_id).map(String::as_str).unwrap_or(""));
+            let src = path_of(
+                &i,
+                pkgs.get(&i.package_id).map(String::as_str).unwrap_or(""),
+            );
             if dst.is_file() && !src.exists() {
                 let state = i
                     .ai_info
@@ -352,7 +355,9 @@ impl Engine {
                 let _ = self.db.ai_finish_member(
                     i.id,
                     &file_name_of(&dst),
-                    &dst.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+                    &dst.parent()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
                     &dst.to_string_lossy(),
                     state,
                 );
@@ -683,8 +688,13 @@ impl Engine {
         };
         // The answer is kept before anything moves: a retry never asks again.
         let json = decision.to_db();
-        if members.iter().any(|m| m.ai_info.as_deref() != Some(json.as_str())) {
-            self.db.ai_set_info(&ids, &json).map_err(|e| e.to_string())?;
+        if members
+            .iter()
+            .any(|m| m.ai_info.as_deref() != Some(json.as_str()))
+        {
+            self.db
+                .ai_set_info(&ids, &json)
+                .map_err(|e| e.to_string())?;
         }
         if self.fault_at("decided") {
             return Err(Fail::Crash);
@@ -889,12 +899,7 @@ impl Engine {
 
     /// Moves one volume to its planned place and records it there. Safe to
     /// run again after any interruption: it looks at what is on disk first.
-    async fn ai_move_one(
-        &self,
-        m: &ItemRow,
-        dst: &Path,
-        final_state: AiState,
-    ) -> Result<(), Fail> {
+    async fn ai_move_one(&self, m: &ItemRow, dst: &Path, final_state: AiState) -> Result<(), Fail> {
         if self.fault_at("move_start") {
             return Err(Fail::Crash);
         }
@@ -924,7 +929,10 @@ impl Engine {
             }
             Where::Both(true) => {
                 std::fs::remove_file(&src).map_err(|e| {
-                    format!("Cannot remove {} from the AI folder: {e}", file_name_of(&src))
+                    format!(
+                        "Cannot remove {} from the AI folder: {e}",
+                        file_name_of(&src)
+                    )
                 })?;
             }
             Where::Staged => {
@@ -943,17 +951,19 @@ impl Engine {
                         return Err(Fail::Crash);
                     }
                     let _ = self.db.ai_tmp_remove(&tmp);
-                    return Err(Fail::Msg(if e.kind() == std::io::ErrorKind::AlreadyExists {
-                        format!(
-                            "A file named {} already exists; nothing was replaced",
-                            file_name_of(dst)
-                        )
-                    } else {
-                        format!(
-                            "Cannot move the file to {}: {e}",
-                            dst.parent().unwrap_or(dst).display()
-                        )
-                    }));
+                    return Err(Fail::Msg(
+                        if e.kind() == std::io::ErrorKind::AlreadyExists {
+                            format!(
+                                "A file named {} already exists; nothing was replaced",
+                                file_name_of(dst)
+                            )
+                        } else {
+                            format!(
+                                "Cannot move the file to {}: {e}",
+                                dst.parent().unwrap_or(dst).display()
+                            )
+                        },
+                    ));
                 }
                 let _ = self.db.ai_tmp_remove(&tmp);
             }

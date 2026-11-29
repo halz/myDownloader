@@ -161,7 +161,10 @@ impl Core {
             .db
             .get_watch(id)?
             .ok_or("The watch could not be saved")?;
-        match self.watch_process(&row, Some(&page), !download_existing).await {
+        match self
+            .watch_process(&row, Some(&page), !download_existing)
+            .await
+        {
             Ok(done) => {
                 let v = done
                     .complete
@@ -344,11 +347,15 @@ impl Core {
         record_only: bool,
     ) -> R<Processed> {
         let mut progress = Progress::default();
-        let res = self.watch_process_inner(w, page, record_only, &mut progress).await;
+        let res = self
+            .watch_process_inner(w, page, record_only, &mut progress)
+            .await;
         if progress.added > 0 {
             self.emit(CoreEvent::WatchesAdded(WatchesAddedEvent {
                 watch_id: w.id,
-                title: page.map(|p| p.title.clone()).unwrap_or_else(|| w.title.clone()),
+                title: page
+                    .map(|p| p.title.clone())
+                    .unwrap_or_else(|| w.title.clone()),
                 count: progress.added,
             }));
         }
@@ -596,9 +603,7 @@ impl Core {
             }
         }
         progress.added += count;
-        self.inner
-            .db
-            .add_watch_added(w.id, count, now_secs())?;
+        self.inner.db.add_watch_added(w.id, count, now_secs())?;
         Ok(())
     }
 }

@@ -66,9 +66,7 @@ fn decode(bytes: &[u8]) -> Result<DynamicImage, String> {
         .into_dimensions()
     {
         if w.max(h) > MAX_SIDE || (w as u64) * (h as u64) > MAX_PIXELS {
-            return Err(format!(
-                "the image is too large to read ({w} x {h} pixels)"
-            ));
+            return Err(format!("the image is too large to read ({w} x {h} pixels)"));
         }
     }
     let mut limits = image::Limits::default();

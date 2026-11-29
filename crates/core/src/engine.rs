@@ -820,10 +820,9 @@ impl Engine {
             }));
         if self.settings().auto_extract {
             let e = self.clone();
-            let fut: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> =
-                Box::pin(async move {
-                    let _ = e.start_extraction_inner(pid, true, None).await;
-                });
+            let fut: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+                let _ = e.start_extraction_inner(pid, true, None).await;
+            });
             self.rt.spawn(fut);
         }
     }

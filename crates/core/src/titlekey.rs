@@ -176,9 +176,7 @@ fn vol_trailing_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     re(
         &R,
-        &format!(
-            r"(?:^|[^0-9])(\d{{1,3}}(?:\.\d{{1,2}})?)(?:\s*{RANGE_SEP}\s*(\d{{1,3}}))?\s*$"
-        ),
+        &format!(r"(?:^|[^0-9])(\d{{1,3}}(?:\.\d{{1,2}})?)(?:\s*{RANGE_SEP}\s*(\d{{1,3}}))?\s*$"),
     )
 }
 fn vol_only_number_re() -> &'static Regex {
@@ -390,10 +388,7 @@ fn take_volume(s: &str) -> (String, String) {
     // 3. v03 / vol.3
     if let Some(c) = vol_latin_re().captures_iter(s).last() {
         let m = c.get(1).expect("group");
-        return (
-            vol_string(&c[2], grp(&c, 3), ""),
-            cut(m.start(), m.end()),
-        );
+        return (vol_string(&c[2], grp(&c, 3), ""), cut(m.start(), m.end()));
     }
     // 4. #3
     if let Some(c) = vol_hash_re().captures_iter(s).last() {
@@ -541,11 +536,7 @@ fn parse(name: &str) -> Parsed {
 /// expression or a number.
 fn group_volume(inner: &str) -> Option<String> {
     if let Some(c) = vol_only_number_re().captures(inner) {
-        return Some(vol_string(
-            &c[1],
-            c.get(2).map(|x| x.as_str()),
-            "",
-        ));
+        return Some(vol_string(&c[1], c.get(2).map(|x| x.as_str()), ""));
     }
     let (v, left) = take_volume(inner);
     if !v.is_empty() && tidy(&left).is_empty() {
@@ -639,9 +630,10 @@ fn canon_volume(v: &str) -> String {
 
 fn canon_part(p: &str) -> String {
     number_re()
-        .replace_all(prepare(p).trim().to_lowercase().as_str(), |c: &Captures<'_>| {
-            norm_num(&c[0])
-        })
+        .replace_all(
+            prepare(p).trim().to_lowercase().as_str(),
+            |c: &Captures<'_>| norm_num(&c[0]),
+        )
         .into_owned()
 }
 
@@ -773,7 +765,10 @@ mod tests {
     fn brackets_numbers_and_parts() {
         // a bracketed number is the volume when nothing else says so ...
         assert_eq!(k("Sample Saga (3).zip"), ("Sample Saga".into(), "3".into()));
-        assert_eq!(k("Sample Saga（２）.zip"), ("Sample Saga".into(), "2".into()));
+        assert_eq!(
+            k("Sample Saga（２）.zip"),
+            ("Sample Saga".into(), "2".into())
+        );
         assert_eq!(k("Sample Saga [07]"), ("Sample Saga".into(), "7".into()));
         // ... and only a collision counter when it does
         assert_eq!(
@@ -855,7 +850,10 @@ mod tests {
             "(一般コミック) [作者] Sample Saga 第03巻.zip",
             "Sample Saga v03.rar"
         ));
-        assert!(same("Sample Saga volume 3.zip", "Sample Saga Vol.03 (完).zip"));
+        assert!(same(
+            "Sample Saga volume 3.zip",
+            "Sample Saga Vol.03 (完).zip"
+        ));
         assert!(same("ＡＢＣ　第３巻.zip", "abc 3.zip"));
         assert!(same("Sample Saga 003.zip", "Sample Saga 3.zip"));
         assert!(same("Sample Saga (3).zip", "Sample Saga 3.zip"));

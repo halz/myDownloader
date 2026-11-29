@@ -1535,7 +1535,11 @@ fn cbz_cbr_cb7_are_zip_rar_and_7z() {
 fn cbz_and_cb7_extract_like_zip_and_7z() {
     let tmp = tempfile::tempdir().unwrap();
     let z = p(tmp.path(), "book.cbz");
-    fs::write(&z, make_zip(&sample(), CompressionMethod::Deflated, None, &[])).unwrap();
+    fs::write(
+        &z,
+        make_zip(&sample(), CompressionMethod::Deflated, None, &[]),
+    )
+    .unwrap();
     let out = tmp.path().join("z");
     run(&one(&z), &out, &ExtractOptions::default()).0.unwrap();
     assert_sample(&out);

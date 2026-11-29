@@ -311,17 +311,22 @@ async fn anthropic_success_renames_and_moves_and_sends_the_exact_request() {
 
 #[tokio::test]
 async fn effort_and_fallbacks_depend_on_the_model() {
-    for (model, effort, fallback) in [
-        ("claude-opus-5-5", true, true),
-        ("claude-opus-5", true, true),
-        ("claude-sonnet-5-5", true, true),
-        ("claude-fable-5-2", true, true),
-        ("claude-sonnet-5", true, false),
-        ("claude-haiku-5-5", true, false),
-        ("claude-opus-4-8", true, false),
-        ("claude-sonnet-4-6", true, false),
-        ("claude-sonnet-4-5", false, false),
-        ("claude-haiku-4-5", false, false),
+    // (model, effort, fallbacks, structured output)
+    for (model, effort, fallback, structured) in [
+        ("claude-opus-5-5", true, true, true),
+        ("claude-opus-5", true, true, true),
+        ("claude-sonnet-5-5", true, true, true),
+        ("claude-fable-5-2", true, true, true),
+        ("claude-sonnet-5", true, false, true),
+        ("claude-haiku-5-5", true, false, true),
+        ("claude-opus-4-8", true, false, true),
+        ("claude-sonnet-4-6", true, false, false),
+        ("claude-sonnet-4-5", false, false, false),
+        ("claude-haiku-4-5", false, false, true),
+        ("claude-opus-4-5", false, false, true),
+        ("claude-opus-4-1", false, false, true),
+        ("claude-haiku-4-5-20251001", false, false, true),
+        ("claude-3-5-haiku-latest", false, false, false),
     ] {
         let m = model.to_string();
         let r = rig_with(
@@ -349,7 +354,17 @@ async fn effort_and_fallbacks_depend_on_the_model() {
             fallback,
             "{model} beta header"
         );
-        assert!(q.body["output_config"].get("format").is_some());
+        // only models documented to accept a schema get one; the others are
+        // told in the prompt and their reply is read tolerantly
+        assert_eq!(
+            q.body["output_config"].get("format").is_some(),
+            structured,
+            "{model} format"
+        );
+        assert!(q.body["messages"][0]["content"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("JSON"));
     }
 }
 
