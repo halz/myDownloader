@@ -127,6 +127,13 @@ export interface TitleKey {
    * count as each other's duplicates.
    */
   part: string;
+  /**
+   * A leading author / circle / category bracket, folded (e.g. the text of
+   * `[Author] Title 3`). Absent when the name has none. Two keys whose
+   * variants are both present and differ never match; a key without one
+   * matches either. Pass the key back unchanged to `find_existing`.
+   */
+  variant?: string;
 }
 
 /** A web page that was read for links. */
