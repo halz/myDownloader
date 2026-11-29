@@ -585,6 +585,8 @@ pub fn tuning(min_segment: u64) -> Tuning {
         ai_max_retry_wait: Duration::from_millis(200),
         watch_tick: Duration::from_millis(50),
         ai_force_copy: false,
+        watch_batch_pause: Duration::from_millis(5),
+        ai_fault: None,
     }
 }
 
