@@ -432,16 +432,16 @@ def run_pages_mode(a, w):
     ok(os.path.exists(dest + "/take/Sample Saga 第02巻.zip"), "download queued from a page link completed")
 
     # ---------------------------------------------------- 1b. package folder, duplicate volumes
-    for i, svc in (("4201", "ServiceA"), ("4202", "ServiceB")):
+    for i, svc in (("4291", "ServiceA"), ("4292", "ServiceB")):
         add_file(i, f"[{svc}] Tale Pack 第01巻.zip", b"vol-%s" % i.encode() * 200)
-    res = w.invoke("check_links", text="https://rapidgator.net/file/4201 https://rapidgator.net/file/4202", destDir=None, readPages=True)
+    res = w.invoke("check_links", text="https://rapidgator.net/file/4291 https://rapidgator.net/file/4292", destDir=None, readPages=True)
     l1, l2 = res["links"]
     ok(l1["duplicateOf"] is None and l2["duplicateOf"] == l1["url"], f"duplicate volume marked in check_links: {[l['duplicateOf'] for l in res['links']]}")
     w.invoke("add_package", name="Folder Pack", destDir=dest + "/pk", password=None, autoStart=True,
              links=[{"url": l1["url"], "fileId": l1["fileId"], "name": l1["name"], "size": l1["size"], "relativeDir": "", "sourceUrl": None}], packageSubfolder=True)
     wait_done(w, ["[ServiceA] Tale Pack 第01巻.zip"], 60)
     ok(os.path.exists(dest + "/pk/Folder Pack/[ServiceA] Tale Pack 第01巻.zip"), "files landed in the package folder <destDir>/<package name>/")
-    res = w.invoke("check_links", text="https://rapidgator.net/file/4202", destDir=dest + "/pk", readPages=True)
+    res = w.invoke("check_links", text="https://rapidgator.net/file/4292", destDir=dest + "/pk", readPages=True)
     ok(res["links"][0]["existsLocally"] is True, "another service's name of a volume that is there exists locally (inside the package folder)")
 
     # ---------------------------------------------------- 2. a watch picks up an addition
@@ -452,9 +452,10 @@ def run_pages_mode(a, w):
             w.invoke(call, **kw); ok(False, "interval below 15 minutes must be rejected")
         except RuntimeError as e:
             ok("15 minutes" in str(e), f"minimum interval enforced by the backend: {e}")
+    base_pk = len(packages(w))
     wp = w.invoke("add_watch", url=url2, destDir=dest + "/watched", intervalMinutes=15, downloadExisting=False)
     ok(wp["knownLinks"] == 1 and wp["addedLinks"] == 0 and wp["title"].startswith("Tale of Pages"), f"watch added, existing link only remembered: {wp}")
-    ok(len(packages(w)) == 1, "no download from the first read")
+    ok(len(packages(w)) == base_pk, "no download from the first read")
     add_file("4103", "Tale of Pages 第02巻.zip", b"tale2" * 500)
     set_page("list2", page_html("Tale of Pages 第1-2巻", ["4101", "4103"]))
     wp = w.invoke("check_watch_now", id=wp["id"])
@@ -462,7 +463,7 @@ def run_pages_mode(a, w):
     pk = packages(w)[-1]
     ok(pk["name"] == "Tale of Pages" and [i["fileId"] for i in pk["items"]] == ["4103"], f"one package named from the clean title: {pk['name']!r}")
     wait_done(w, ["Tale of Pages 第02巻.zip"], 60)
-    ok(os.path.exists(dest + "/watched/Tale of Pages 第02巻.zip"), "watched download auto-started and finished")
+    ok(os.path.exists(dest + "/watched/Tale of Pages/Tale of Pages 第02巻.zip"), "watched download auto-started and finished (in the package folder, as the setting says)")
     evs = w.js("return window.__ev")
     added = [e[1] for e in evs if e[0] == "watches:added"]
     ok(added and added[-1]["count"] == 1 and added[-1]["watchId"] == wp["id"], f"watches:added event: {added}")
@@ -477,7 +478,7 @@ def run_pages_mode(a, w):
         ok("switched off" in str(e), f"disabled watch is not read: {e}")
     hits = http("GET", f"{pages_root}/ctl/pagehits/list2")
     w.invoke("remove_watch", id=wp["id"])
-    ok(w.invoke("list_watches") == [] and len(packages(w)) == 2, "remove_watch keeps the downloads")
+    ok(w.invoke("list_watches") == [] and len(packages(w)) == base_pk + 1, "remove_watch keeps the downloads")
 
     # ---------------------------------------------------- 3. AI renaming through the mock providers
     key = "sk-ant-E2E-SECRET-0123456789"
