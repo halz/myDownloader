@@ -1,0 +1,394 @@
+#!/usr/bin/env python3
+"""End-to-end drive of the built myDownloader app (debug build with embedded UI)
+against the local mock Rapidgator, under Xvfb + openbox, via WebKitWebDriver.
+
+usage: e2e.py <mode> where mode = keyring | nokeyring
+"""
+import hashlib, json, os, re, shutil, signal, sqlite3, subprocess, sys, time
+sys.path.insert(0, os.path.dirname(__file__))
+from wd import WD
+
+MODE = sys.argv[1]
+HERE = os.path.dirname(os.path.abspath(__file__))
+OUT = os.path.join(HERE, "out-" + MODE)
+BASE = os.path.join(HERE, "run-" + MODE)
+APP = os.environ.get("APP", "/home/user/myDownloader/target/debug/mydownloader")
+MOCK = "/home/user/myDownloader/target/debug/examples/mock_server"
+DISPLAY = ":99"
+shutil.rmtree(BASE, ignore_errors=True); shutil.rmtree(OUT, ignore_errors=True)
+for d in (OUT, BASE + "/home", BASE + "/mock", BASE + "/bin", BASE + "/dest"):
+    os.makedirs(d)
+HOME = BASE + "/home"
+DATA = HOME + "/.local/share/io.github.halz.mydownloader"
+LOGDIR_GLOB = HOME + "/.local/share/io.github.halz.mydownloader/logs"
+APPLOG = BASE + "/app-stderr.log"
+OPENLOG = BASE + "/xdg-open.log"
+procs = []
+results = []
+
+def ok(cond, msg):
+    results.append((bool(cond), msg))
+    print(("ok   " if cond else "FAIL ") + msg, flush=True)
+    if not cond:
+        raise SystemExit(f"FAILED: {msg}")
+
+def spawn(cmd, **kw):
+    p = subprocess.Popen(cmd, **kw); procs.append(p); return p
+
+env = dict(os.environ, DISPLAY=DISPLAY, HOME=HOME, TAURI_WEBVIEW_AUTOMATION="true",
+           PATH=BASE + "/bin:" + os.environ["PATH"], WEBKIT_DISABLE_COMPOSITING_MODE="1")
+env.pop("XDG_DATA_HOME", None)
+if MODE in ("nokeyring", "clip"):
+    env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+
+# fake xdg-open (records what the opener plugin asks for) and an app wrapper capturing stderr
+open(BASE + "/bin/xdg-open", "w").write(f"#!/bin/sh\necho \"$@\" >> {OPENLOG}\n")
+os.chmod(BASE + "/bin/xdg-open", 0o755)
+open(BASE + "/bin/app", "w").write(f"#!/bin/sh\nexec {APP} \"$@\" 2>> {APPLOG}\n")
+os.chmod(BASE + "/bin/app", 0o755)
+
+# ---------------------------------------------------------------- stack
+subprocess.run("pkill -f 'Xvfb :99'; pkill WebKitWebDriver; pkill -f target/debug/mydownloader; pkill openbox; pkill xterm; pkill xclip; true", shell=True)
+time.sleep(0.5)
+spawn(["Xvfb", DISPLAY, "-screen", "0", "1280x800x24", "-nolisten", "tcp"], stderr=subprocess.DEVNULL)
+time.sleep(1)
+spawn(["openbox"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+mock = spawn([MOCK, BASE + "/mock", "60"], stdout=subprocess.PIPE, text=True)
+api = mock.stdout.readline().strip().split("=", 1)[1]
+print("mock api:", api)
+env["MYDOWNLOADER_API_BASE"] = api
+manifest = {m["id"]: m for m in json.load(open(BASE + "/mock/manifest.json"))}
+spawn(["WebKitWebDriver", "--port=4444"], env=env, stdout=open(BASE + "/driver.log", "w"), stderr=subprocess.STDOUT)
+time.sleep(1)
+
+def xshot(name):
+    subprocess.run(["import", "-display", DISPLAY, "-window", "root", f"{OUT}/{name}.png"], check=True)
+
+def xdo(*a):
+    return subprocess.run(["xdotool", *a], env=env, capture_output=True, text=True).stdout.strip()
+
+def focus_app():
+    win = app_window()
+    xdo("windowmap", win); xdo("windowraise", win); xdo("windowfocus", "--sync", win)
+    if xdo("getwindowfocus") != win:
+        g = xdo("getwindowgeometry", "--shell", win)
+        vals = dict(l.split("=") for l in g.splitlines())
+        xdo("mousemove", str(int(vals["X"]) + 600), str(int(vals["Y"]) + 20), "click", "1")  # empty header area
+    time.sleep(0.5)
+    return xdo("getwindowfocus") == win
+
+def app_window():
+    ids = xdo("search", "--onlyvisible", "--name", "^myDownloader$").split()
+    return ids[0] if ids else None
+
+def md5(path):
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+def set_clip(text):
+    subprocess.run("pkill xclip; true", shell=True)
+    p = subprocess.Popen(["xclip", "-selection", "clipboard", "-i"], stdin=subprocess.PIPE, env=env,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    p.stdin.write(text.encode()); p.stdin.close()
+
+class App:
+    def start(self):
+        self.w = WD()
+        self.w.start(BASE + "/bin/app")
+        w = self.w
+        w.wait(lambda: w.js("return !!window.__TAURI_INTERNALS__ && document.querySelector('nav')"), 30, "UI")
+        # record failed IPC calls and unhandled rejections for the report
+        w.js("""window.__errs=[]; const i=window.__TAURI_INTERNALS__.invoke.bind(window.__TAURI_INTERNALS__);
+          window.__TAURI_INTERNALS__.invoke=(c,a,o)=>i(c,a,o).catch(e=>{window.__errs.push(c+': '+String(e));throw e});
+          window.addEventListener('unhandledrejection',e=>window.__errs.push('unhandled: '+String(e.reason)));
+          window.addEventListener('error',e=>window.__errs.push('error: '+e.message));""")
+        return w
+    def errs(self):
+        return self.w.js("return window.__errs")
+
+def click_text(w, text, tag="button", exact=True):
+    cond = f"normalize-space(.)='{text}'" if exact else f"contains(normalize-space(.),'{text}')"
+    el = w.wait(lambda: w.find(xpath=f"//{tag}[{cond}]"), 10, f"{tag} '{text}'")
+    w.click(el)
+
+def setval(w, css, value):
+    w.wait(lambda: w.find(css=css), 10, css)
+    w.js("""const e=document.querySelector(arguments[0]);
+      const p=e instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
+      Object.getOwnPropertyDescriptor(p,'value').set.call(e,arguments[1]);
+      e.dispatchEvent(new Event('input',{bubbles:true}));""", css, value)
+
+def ctx(w, css):
+    w.js("""const e=document.querySelector(arguments[0]); const r=e.getBoundingClientRect();
+      e.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,button:2,clientX:r.x+30,clientY:r.y+10}));""", css)
+
+def packages(w): return w.invoke("list_packages")
+def items(w): return [i for p in packages(w) for i in p["items"]]
+def item(w, name): return next(i for i in items(w) if i["name"] == name)
+
+def wait_done(w, names, timeout=120):
+    w.wait(lambda: all(item(w, n)["state"] == "completed" for n in names), timeout, f"{names} completed")
+
+def login(w, pw, expect_err=None):
+    if not w.find_all(css="#login-email"):
+        click_text(w, "ログイン", exact=False, tag="button")  # header badge / button
+    setval(w, "#login-email", "test@example.com")
+    setval(w, "#login-pw", pw)
+    el = w.find(css="#login-pw"); w.keys(el, "")  # Enter submits
+
+def clip_phase(a, w):
+    # ---- clipboard monitor
+    def dialog_text():
+        return w.js("""const d=[...document.querySelectorAll('[role=dialog]')].find(x=>x.innerText.includes('リンクを追加')); if(!d) return null;
+          return d.innerText+' '+[...d.querySelectorAll('textarea,input')].map(e=>e.value+' '+(e.getAttribute('aria-label')||'')).join(' ')""")
+    def close_dialog():
+        if dialog_text() is not None:
+            w.js("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))")
+            w.js("document.querySelector('[role=dialog] button[aria-label=Close]')?.click()")
+            w.wait(lambda: dialog_text() is None, 5, "dialog closed")
+    time.sleep(3)
+    ok(dialog_text() is None, "content already on the clipboard at startup is not published")
+    xt = subprocess.Popen(["xterm", "-fa", "monospace", "-fs", "10", "-geometry", "40x10+700+500"], env=env); procs.append(xt)
+    time.sleep(1.5)
+    xdo("windowactivate", "--sync", xdo("search", "--class", "xterm").split()[0]); time.sleep(0.5)
+    L2 = "https://rapidgator.net/file/77777777777777777777777777777777/copied-elsewhere.rar.html"
+    set_clip("look at this: " + L2)
+    w.wait(lambda: dialog_text() and "copied-elsewhere" in dialog_text(), 8, "clipboard:links opens the add dialog")
+    ok(True, "link copied in another app (app unfocused) -> clipboard:links -> add dialog opened with the text")
+    ok(xdo("getwindowfocus") != app_window(), "monitor did not steal focus (another window still focused)")
+    xshot("12-clipboard-event")
+    close_dialog()
+    # focused: external change must be ignored
+    ok(focus_app(), "app window focused via X"); time.sleep(2.2)
+    set_clip("while focused " + "https://rapidgator.net/file/88888888888888888888888888888888/focused.rar.html")
+    time.sleep(3.5)
+    ok(dialog_text() is None, "clipboard change while the app window is focused is ignored")
+    if packages(w):
+        # UI copy-links while focused
+        ctx(w, "[role=row][aria-expanded]")
+        click_text(w, "リンクをコピー", tag="button", exact=False)
+        time.sleep(3.5)
+        cb = subprocess.run(["xclip", "-selection", "clipboard", "-o"], env=env, capture_output=True, text=True).stdout
+        ok("rapidgator.net/file/" in cb and dialog_text() is None, f"UI 'copy links' wrote the clipboard ({cb.strip()[:60]!r}...) without re-triggering the monitor")
+    # unfocused again, switch monitor off -> nothing; on -> baseline only
+    xdo("windowactivate", "--sync", xdo("search", "--class", "xterm").split()[0]); time.sleep(2.2)
+    s = w.invoke("get_settings"); s["clipboardMonitor"] = False; w.invoke("set_settings", settings=s)
+    set_clip("off " + "https://rapidgator.net/file/99999999999999999999999999999999/off.rar.html"); time.sleep(3)
+    ok(dialog_text() is None, "monitor off: nothing published")
+    s["clipboardMonitor"] = True; w.invoke("set_settings", settings=s); time.sleep(3)
+    ok(dialog_text() is None, "switching the monitor on does not publish the current clipboard content")
+    L5 = "https://rapidgator.net/file/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/after-on.rar.html"
+    set_clip(L5)
+    w.wait(lambda: dialog_text() and "after-on" in dialog_text(), 8, "event after switching on")
+    ok(True, "monitor on again: next change is published")
+    close_dialog()
+    return
+
+# ===================================================================== run
+try:
+    a = App(); w = a.start()
+    if MODE == "clip":
+        login(w, "secret"); w.wait(lambda: not w.find_all(css="[role=dialog]"), 15, "login closed")
+        st = w.invoke("get_settings"); print("default clipboardMonitor:", st["clipboardMonitor"])
+        st["clipboardMonitor"] = False; w.invoke("set_settings", settings=st); time.sleep(1.5)
+        set_clip("startup content https://rapidgator.net/file/66666666666666666666666666666666/startup.rar.html"); time.sleep(0.5)
+        st["clipboardMonitor"] = True; w.invoke("set_settings", settings=st)
+        time.sleep(2.5)
+        packages = lambda w: w.invoke("list_packages")
+        clip_phase(a, w); print("CLIP PASS"); raise SystemExit(0)
+    ok(w.js("return location.protocol") == "tauri:", "page is served by the Tauri protocol (not the browser mock)")
+    acc = w.invoke("get_account")
+    ok(acc["loggedIn"] is False and acc["credentialsSaved"] is False, "fresh install: logged out, nothing saved")
+    st = w.invoke("get_settings")
+    ok(st["defaultDestDir"] == HOME + "/Downloads", f"default dest = OS Downloads folder ({st['defaultDestDir']})")
+    w.wait(lambda: w.find_all(css="[role=dialog]"), 10, "login dialog on first launch")
+    xshot("01-first-launch-login")
+
+    # --- login: wrong password first
+    login(w, "wrong")
+    err = w.wait(lambda: w.find_all(css="[role=dialog] [role=alert]"), 10, "login error")
+    msg = w.text(err[0])
+    ok("wrong" in msg.lower() or "password" in msg.lower(), f"wrong password shows the API error as is: {msg!r}")
+    setval(w, "#login-pw", "secret")
+    w.keys(w.find(css="#login-pw"), "")
+    w.wait(lambda: not w.find_all(css="[role=dialog]"), 15, "login dialog closed")
+    acc = w.invoke("get_account")
+    ok(acc["loggedIn"] and acc["email"] == "test@example.com" and acc["isPremium"], f"logged in via the mock: {acc}")
+    if MODE == "keyring":
+        ok(acc["credentialsSaved"] is True, "credentialsSaved is true (stored in the Secret Service keychain)")
+    else:
+        ok(acc["credentialsSaved"] is False, "no keychain available: credentialsSaved is false but login still works")
+    xshot("02-logged-in")
+
+    if MODE == "nokeyring":
+        # the session works without a keychain, and nothing secret was written to disk
+        res = w.invoke("check_links", text="https://rapidgator.net/file/11111111111111111111111111111111/backup-small.bin.html")
+        ok(res[0]["status"] == "online", "API calls work in the keychain-less session")
+        hits = subprocess.run(f"grep -rIl -e secret -e tok0 {DATA} || true", shell=True, capture_output=True, text=True).stdout
+        ok(hits.strip() == "", "password/token string not found anywhere in the data directory")
+        print("stderr:", open(APPLOG).read()[-600:])
+        raise SystemExit(0)
+
+    # ---- add links dialog
+    click_text(w, "リンクを追加", exact=False)
+    ids = list(manifest)
+    text = "\n".join(f"https://rapidgator.net/file/{m['id']}/{m['name']}.html" for m in manifest.values())
+    text += "\nhttps://rapidgator.net/file/55555555555555555555555555555555/gone.rar.html"
+    setval(w, "#add-text", "backup for me:\n" + text)
+    click_text(w, "リンクを確認")
+    w.wait(lambda: len(w.find_all(css="[role=table] label")) == 5, 20, "5 checked rows")
+    rows = w.find_all(css="[role=table] label")
+    ok(len(rows) == 5, "five links checked through the real check_link API")
+    dest1 = BASE + "/dest/one"
+    setval(w, "input[id$='-dir']", dest1)
+    xshot("03-add-links")
+    click_text(w, "ダウンロードに追加")
+    w.wait(lambda: not w.find_all(css="[role=dialog]"), 10, "add dialog closed")
+    st = w.invoke("get_settings")
+    ok(st["recentDestDirs"][0] == dest1, f"recentDestDirs pushed to front: {st['recentDestDirs']}")
+    ok(len(packages(w)) == 1 and len(packages(w)[0]["items"]) == 4, "package with the 4 online files listed (offline one skipped)")
+
+    # ---- progress, pause, resume
+    big = "big-archive.bin"
+    w.wait(lambda: item(w, big)["state"] == "downloading" and item(w, big)["downloaded"] > 0, 30, "big file downloading")
+    w.wait(lambda: w.js("return /[1-9]/.test(document.querySelector('[title=\"合計ダウンロード速度\"]').textContent)"), 15, "header speed > 0")
+    time.sleep(2)
+    xshot("04-downloading")
+    click_text(w, "すべて停止", exact=False)
+    w.wait(lambda: item(w, big)["state"] == "paused", 15, "paused")
+    p1 = item(w, big)["downloaded"]; time.sleep(2); p2 = item(w, big)["downloaded"]
+    ok(p1 > 0 and p1 == p2, f"paused: byte counter frozen at {p1}")
+    xshot("05-paused")
+    click_text(w, "すべて開始", exact=False)
+    w.wait(lambda: item(w, big)["state"] in ("downloading", "resolving", "queued") , 15, "resumed")
+    w.wait(lambda: item(w, big)["downloaded"] > p2, 30, "progress continues after resume")
+    ok(True, f"resumed: {p2} -> {item(w, big)['downloaded']} bytes")
+    wait_done(w, [m["name"] for m in manifest.values()], 180)
+    for m in manifest.values():
+        path = f"{dest1}/{m['name']}"
+        ok(os.path.exists(path) and md5(path) == m["md5"] and os.path.getsize(path) == m["size"], f"on disk, bytes identical: {path} ({m['size']} B)")
+    leftovers = [f for f in os.listdir(dest1) if not f in [m['name'] for m in manifest.values()] and not os.path.isdir(f"{dest1}/{f}")]
+    print("dest listing:", sorted(os.listdir(dest1)), "package:", [(p['name'], p['extractState'], p['extractError']) for p in packages(w)])
+    ok(not leftovers, f"no leftover temp files in destination: {leftovers}")
+    xshot("06-completed")
+
+    # ---- opener (scope on arbitrary folder), reveal, log dir, copy via the UI
+    open(OPENLOG, "w").close()
+    ctx(w, "[role=row][aria-expanded]")
+    click_text(w, "フォルダを開く", tag="button", exact=False)
+    time.sleep(1.0)
+    log = open(OPENLOG).read()
+    print("DEBUG errs:", a.errs(), "toasts/body tail:", w.js("return document.body.innerText").replace("\n"," | ")[-300:])
+    ok(dest1 in log, f"'open folder' reached xdg-open with the user-chosen folder: {log.strip()!r}")
+    w.invoke("open_log_dir"); time.sleep(0.7)
+    ok("logs" in open(OPENLOG).read(), "open_log_dir opens the app log directory")
+
+    # ---- My Files
+    click_text(w, "マイファイル", exact=False)
+    w.wait(lambda: "Backups" in w.js("return document.body.innerText") and "notes.txt" in w.js("return document.body.innerText"), 15, "root listing")
+    ok(True, "My Files lists the mock root: folder 'Backups', files backup-small.bin / notes.txt")
+    xshot("07-my-files")
+    # select the folder -> download dialog
+    cb = w.find(css="input[type=checkbox][aria-label='Backups']")
+    w.click(cb)
+    click_text(w, "選択をダウンロード", exact=False)
+    w.wait(lambda: w.find_all(css="[role=dialog]"), 10, "remote dialog")
+    dest2 = BASE + "/dest/two"
+    setval(w, "[role=dialog] input[id$='-dir']", dest2)
+    xshot("08-remote-dialog")
+    click_text(w, "ダウンロードに追加")
+    w.wait(lambda: len(packages(w)) == 2, 15, "second package")
+    st = w.invoke("get_settings")
+    ok(st["recentDestDirs"][:2] == [dest2, dest1], f"recentDestDirs after add_remote: {st['recentDestDirs']}")
+    pk2 = packages(w)[-1]
+    ok(sorted(i["relativeDir"] for i in pk2["items"]) == ["Backups", "Backups"], "folder structure kept (relativeDir 'Backups')")
+
+    # ---- settings: change, save, clipboard monitor on
+    click_text(w, "設定", exact=False, tag="button")
+    setval(w, "#s-max", "5")
+    cbm = w.find(xpath="//label[contains(normalize-space(.),'クリップボードを監視')]//input")
+    if not w.js("return arguments[0].checked", {"element-6066-11e4-a52e-4f735466cecf": cbm}):
+        w.click(cbm)
+    click_text(w, "保存")
+    w.wait(lambda: "設定を保存しました" in w.js("return document.body.innerText"), 10, "saved toast")
+    st = w.invoke("get_settings")
+    ok(st["maxConcurrentDownloads"] == 5 and st["clipboardMonitor"], "settings saved (maxConcurrent=5, clipboardMonitor=on)")
+    xshot("09-settings")
+
+    # ---- permissions: what the capability allows and what it must not
+    ok(w.invoke("plugin:notification|is_permission_granted") in (True, False), "notification permission query allowed")
+    try:
+        w.invoke("plugin:opener|open_url", url="https://example.com"); allowed = True
+    except RuntimeError as e:
+        allowed = False; deny_msg = str(e)
+    ok(not allowed, f"opener:open-url is NOT granted: {deny_msg[:110]}")
+    try:
+        w.invoke("plugin:clipboard-manager|read_text"); allowed = True
+    except RuntimeError as e:
+        allowed = False; deny_msg = str(e)
+    ok(not allowed, f"clipboard read is NOT granted: {deny_msg[:110]}")
+    # folder picker button -> native dialog appears (dialog:allow-open)
+    click_text(w, "設定", exact=False, tag="button")
+    w.click(w.find(xpath="//button[contains(normalize-space(.),'参照')]"))
+    time.sleep(2.5)
+    xshot("10-folder-picker")
+    xdo("key", "Escape"); time.sleep(0.5)
+
+    # ---- close the window mid-download: graceful shutdown saves offsets
+    w.wait(lambda: any(i["state"] == "downloading" and i["downloaded"] > 300000 for i in items(w) if i["name"] == big and i["relativeDir"] == "Backups"), 60, "second big download underway")
+    before = [i for i in items(w) if i["relativeDir"] == "Backups" and i["name"] == big][0]["downloaded"]
+    win = app_window(); ok(win, f"app window found ({win})")
+    xdo("windowactivate", "--sync", win); time.sleep(0.5)
+    pid = int(subprocess.run("pgrep -f '^%s'" % APP, shell=True, capture_output=True, text=True).stdout.split()[0])
+    t0 = time.time(); xdo("key", "alt+F4")
+    while time.time() - t0 < 20:
+        try: os.kill(pid, 0)
+        except ProcessLookupError: break
+        time.sleep(0.1)
+    else:
+        ok(False, "app exited after the window was closed")
+    ok(True, f"closing the window exited the process in {time.time()-t0:.1f}s")
+    con = sqlite3.connect(f"file:{DATA}/mydownloader.sqlite3?mode=ro", uri=True)
+    rows = con.execute("select name,state,downloaded from items where name=? ", (big,)).fetchall()
+    print("db rows after close:", rows)
+    ok(any(r[2] > 0 for r in rows if r[1] != "completed"), "offset persisted in the database at shutdown")
+    con.close()
+    time.sleep(1)
+    subprocess.run("pkill WebKitWebDriver; true", shell=True); time.sleep(1)
+    spawn(["WebKitWebDriver", "--port=4444"], env=env, stdout=open(BASE + "/driver2.log", "w"), stderr=subprocess.STDOUT)
+    time.sleep(1)
+
+    # ============================ restart ============================
+    set_clip("startup content https://rapidgator.net/file/66666666666666666666666666666666/startup.rar.html")
+    a = App(); w = a.start()
+    acc = w.invoke("get_account")
+    ok(acc["loggedIn"] and acc["credentialsSaved"], f"after restart the account is restored from the keychain: {acc['email']}")
+    st = w.invoke("get_settings")
+    ok(st["maxConcurrentDownloads"] == 5 and st["clipboardMonitor"] and st["recentDestDirs"][:2] == [dest2, dest1], "settings persisted across restart")
+    ok(len(packages(w)) == 2, "download list persisted across restart")
+    xshot("11-after-restart")
+    w.wait(lambda: all(i["state"] == "completed" for i in packages(w)[-1]["items"]), 240, "package 2 completed after restart")
+    for n in ("photos-2024.zip", "big-archive.bin"):
+        m = next(x for x in manifest.values() if x["name"] == n)
+        path = f"{dest2}/Backups/{n}"
+        ok(os.path.exists(path) and md5(path) == m["md5"], f"resumed after restart and bytes identical: {path}")
+
+    pid3 = w.invoke("add_package", name="paused-pkg", destDir=BASE + "/dest/three", password=None, autoStart=False,
+                    links=[{"url": "https://rapidgator.net/file/44444444444444444444444444444444/notes.txt.html", "fileId": "44444444444444444444444444444444", "name": "notes.txt", "size": 4321, "relativeDir": ""}])
+    time.sleep(2)
+    pk = [p for p in packages(w) if p["id"] == pid3][0]
+    ok(pk["items"][0]["state"] == "paused" and not os.path.exists(BASE + "/dest/three/notes.txt"), "autoStart=false item is paused and not downloaded")
+    clip_phase(a, w)
+    print("page-side IPC errors:", a.errs())
+    ok(not [e for e in a.errs() if "not allowed" in e and "open_url" not in e and "read_text" not in e], "no unexpected IPC permission errors in the webview")
+    print("PASS", sum(1 for r in results if r[0]), "checks")
+finally:
+    err = open(APPLOG).read() if os.path.exists(APPLOG) else ""
+    open(OUT + "/app-stderr.log", "w").write(err)
+    for p in procs:
+        try: p.terminate()
+        except Exception: pass
+    subprocess.run("pkill -f target/debug/mydownloader; pkill xclip; pkill WebKitWebDriver; true", shell=True)

@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tokio::sync::broadcast::error::RecvError;
 
 /// Upper bound for the graceful stop on exit; offsets are saved well before.
@@ -114,7 +115,19 @@ pub fn run() {
                 default_download_dir(&handle),
             );
             apply_debug_overrides(&mut cfg);
-            let core = tauri::async_runtime::block_on(Core::open(cfg))?;
+            let core = match tauri::async_runtime::block_on(Core::open(cfg)) {
+                Ok(core) => core,
+                Err(e) => {
+                    // Windows builds have no console: tell the user why.
+                    handle
+                        .dialog()
+                        .message(format!("myDownloader could not start.\n\n{e}"))
+                        .title("myDownloader")
+                        .kind(MessageDialogKind::Error)
+                        .blocking_show();
+                    return Err(e.into());
+                }
+            };
             forward_events(handle.clone(), &core);
             clipboard::spawn(handle.clone(), core.clone());
             app.manage(ShuttingDown(AtomicBool::new(false)));
