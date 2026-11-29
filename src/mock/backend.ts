@@ -462,7 +462,12 @@ function checkLinks(text: string): CheckedLink[] {
 
 /** Parses `[tag] Title 第3巻 Raw.zip` style names into a work title and volume ('' when none). */
 export function parseKey(name: string): TitleKey | null {
-  let n = name.replace(/\.(zip|rar|7z|cbz|pdf)$/i, '');
+  // pieces of a split archive: `x.part2.rar`, `x.7z.002`, `x.zip.003`
+  let part = '';
+  const pm = /\.part(\d+)\.rar$/i.exec(name) ?? /\.(?:7z|zip|rar)\.(\d{3})$/i.exec(name) ?? /\.(\d{3})$/.exec(name);
+  if (pm) part = String(Number(pm[1]));
+  let n = name.replace(/\.part\d+\.rar$/i, '').replace(/\.(?:7z|zip|rar)\.\d+$/i, '').replace(/\.\d{3}$/, '');
+  n = n.replace(/\.(zip|rar|7z|cbz|pdf)$/i, '');
   n = n.replace(/[\[【(（][^\]】)）]*[\]】)）]/g, ' ');
   n = n.replace(/\b(raw|zip|jpg|jpeg|pdf)\b/gi, ' ').replace(/\s+/g, ' ').trim();
   const m = /(?:^|[\s_\-第])(\d+(?:\s*-\s*\d+)?)\s*巻?$/.exec(n);
@@ -473,7 +478,7 @@ export function parseKey(name: string): TitleKey | null {
     title = n.slice(0, m.index).replace(/第$/, '').trim();
   }
   title = title.replace(/[\s_\-]+$/g, '').replace(/第$/, '').trim();
-  return title ? { title, volume } : null;
+  return title ? { title, volume, part } : null;
 }
 
 interface PageDef {
@@ -545,23 +550,40 @@ function fetchPage(url: string): { info: PageInfo; links: CheckedLink[] } {
 
 /** What each folder already holds: work title + volume per folder. */
 const INVENTORY: { dir: string; key: TitleKey }[] = [
-  { dir: '/home/user/Downloads/星降る図書館の司書', key: { title: '星降る図書館の司書', volume: '1' } },
-  { dir: '/mnt/nas/books/星降る図書館の司書', key: { title: '星降る図書館の司書', volume: '1' } },
-  { dir: '/mnt/nas/books/星降る図書館の司書', key: { title: '星降る図書館の司書', volume: '2' } },
-  { dir: '/mnt/nas/books/星降る図書館の司書', key: { title: '星降る図書館の司書', volume: '3' } },
-  { dir: '/mnt/nas/books/月影の旅人', key: { title: '月影の旅人', volume: '1-3' } },
+  { dir: '/home/user/Downloads/星降る図書館の司書', key: { title: '星降る図書館の司書', volume: '1', part: '' } },
+  { dir: '/mnt/nas/books/星降る図書館の司書', key: { title: '星降る図書館の司書', volume: '1', part: '' } },
+  { dir: '/mnt/nas/books/星降る図書館の司書', key: { title: '星降る図書館の司書', volume: '2', part: '' } },
+  { dir: '/mnt/nas/books/星降る図書館の司書', key: { title: '星降る図書館の司書', volume: '3', part: '' } },
+  { dir: '/mnt/nas/books/月影の旅人', key: { title: '月影の旅人', volume: '1-3', part: '' } },
 ];
 
+const sameKey = (a: TitleKey, b: TitleKey) => a.title === b.title && a.volume === b.volume && a.part === b.part;
+
+/**
+ * Only files on disk and finished downloads count (queued, paused or failed
+ * ones do not). The pieces of one split archive differ in `part`, so they are
+ * never each other's duplicates.
+ */
 function existsIn(destDir: string, key: TitleKey): boolean {
   const d = destDir.replace(/[\\/]+$/, '');
-  return INVENTORY.some((e) => (e.dir === d || e.dir.startsWith(d + '/')) && e.key.title === key.title && e.key.volume === key.volume);
+  const inside = (dir: string) => dir === d || dir.startsWith(d + '/');
+  if (INVENTORY.some((e) => inside(e.dir) && sameKey(e.key, key))) return true;
+  return packages.some(
+    (p) =>
+      inside(p.destDir) &&
+      p.items.some((it) => {
+        if (it.state !== 'completed') return false;
+        const k = parseKey(it.name);
+        return !!k && sameKey(k, key);
+      }),
+  );
 }
 
 const URL_RE = /https?:\/\/[^\s"'<>]+/gi;
 
-async function checkLinksFull(text: string, destDir: string | null): Promise<LinkCheckResult> {
+async function checkLinksFull(text: string, destDir: string | null, readPages: boolean): Promise<LinkCheckResult> {
   const pageUrls: string[] = [];
-  for (const m of text.matchAll(URL_RE)) {
+  for (const m of readPages ? text.matchAll(URL_RE) : []) {
     if (/^https?:\/\/(?:www\.)?(?:rapidgator\.net|rg\.to)\//i.test(m[0])) continue;
     const u = m[0].replace(/[.,;)]+$/, '');
     if (!pageUrls.includes(u)) pageUrls.push(u);
@@ -920,10 +942,10 @@ const impl: Impl = {
     return null;
   },
 
-  check_links: async ({ text, destDir }) => {
+  check_links: async ({ text, destDir, readPages }) => {
     await sleep(800);
     requireLogin();
-    return checkLinksFull(text, destDir);
+    return checkLinksFull(text, destDir, readPages);
   },
   find_existing: ({ destDir, keys }) => keys.map((k) => existsIn(destDir, k)),
 

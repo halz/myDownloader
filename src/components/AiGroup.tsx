@@ -8,6 +8,7 @@ import { NAME_PLACEHOLDERS, type AiErrorCode, type AiErrors } from '../lib/rules
 import { previewTemplate } from '../lib/template';
 import { SAMPLE } from '../lib/sample';
 import { useUi } from '../lib/ui';
+import { useApp } from '../lib/store';
 import type { AiKeyStatus, AiProvider, AiSettings } from '../lib/types';
 
 const ERR_KEY: Record<AiErrorCode, Key> = {
@@ -38,6 +39,18 @@ export function AiGroup({
   const toast = useUi((s) => s.toast);
   const id = useId();
   const set = <K extends keyof AiSettings>(k: K, v: AiSettings[K]) => onChange({ ...ai, [k]: v });
+
+  const counts = useApp((s) => {
+    let pending = 0;
+    let failed = 0;
+    for (const it of Object.values(s.itemsById)) {
+      if (it.aiState === 'pending') pending++;
+      else if (it.aiState === 'failed') failed++;
+    }
+    return pending * 100000 + failed;
+  });
+  const pendingN = Math.floor(counts / 100000);
+  const failedN = counts % 100000;
 
   const [keyStatus, setKeyStatus] = useState<AiKeyStatus | null>(null);
   const [keyInput, setKeyInput] = useState('');
@@ -102,6 +115,11 @@ export function AiGroup({
             <span className="block text-[12px] text-muted">{t('ai.enabledHint')}</span>
           </span>
         </label>
+        {(pendingN > 0 || failedN > 0) && (
+          <div role="note" data-testid="ai-off-note" className="ml-[28px] mt-1 text-[12px] text-warn">
+            {t('ai.offNote', { pending: pendingN, failed: failedN })}
+          </div>
+        )}
       </div>
 
       <div role="note" className="my-2 flex items-start gap-2 rounded-md bg-warn-bg px-3 py-2 text-[12px] text-warn">
