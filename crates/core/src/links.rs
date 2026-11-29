@@ -21,7 +21,7 @@ fn re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?i)https?://(?:www\.)?(?:rapidgator\.net|rg\.to|rapidgator\.asia)/(file|folder)/([0-9a-z]+)([/.][^\s"'<>\[\]()]*)?"#,
+            r#"(?i)https?://(?:www\.)?(?:rapidgator\.net|rg\.to|rapidgator\.asia)/(file|folder)/([0-9a-z]+)([/.][^\s"'<>\[\]()\u{2190}-\u{21FF}\u{3000}-\u{303F}\u{FF01}-\u{FF0F}\u{FF1A}-\u{FF20}\u{FF3B}-\u{FF40}\u{FF5B}-\u{FF65}]*)?"#,
         )
         .unwrap()
     })
@@ -51,6 +51,45 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Where the file name of a link ends. The name is only a hint (the API
+/// returns the real one), so this is deliberately simple:
+///
+/// * `.html` ends the link when what follows is not part of a name (end of
+///   text, or a non-ASCII character such as the `です` in `a.rar.htmlです`);
+/// * an archive extension (`.rar`, `.zip`, `.7z`) directly followed by a
+///   non-ASCII character ends it too (`a.rar次のリンク`);
+/// * otherwise the whole run is the name, which may be Japanese itself.
+///
+/// Works on `char` boundaries only, never on byte offsets.
+fn trim_name(rest: &str) -> &str {
+    let lower = rest.to_ascii_lowercase(); // ASCII-only: byte offsets stay valid
+    let name_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    let mut cut = rest.len();
+    for (i, _) in lower.match_indices(".html") {
+        let after = &rest[i + 5..];
+        if after.chars().next().map(|c| !name_char(c)).unwrap_or(true) {
+            cut = i;
+            break;
+        }
+    }
+    let head = &rest[..cut];
+    let head_lower = &lower[..cut];
+    for ext in [".rar", ".zip", ".7z"] {
+        for (i, _) in head_lower.match_indices(ext) {
+            let end = i + ext.len();
+            if head[end..]
+                .chars()
+                .next()
+                .map(|c| !c.is_ascii())
+                .unwrap_or(false)
+            {
+                return &head[..end];
+            }
+        }
+    }
+    head
+}
+
 /// Extracts file and folder links, de-duplicated by id, in first-seen order.
 pub fn extract_links(text: &str) -> Vec<ParsedLink> {
     let mut seen = HashSet::new();
@@ -62,11 +101,7 @@ pub fn extract_links(text: &str) -> Vec<ParsedLink> {
         // Drop query/fragment and trailing sentence punctuation.
         let rest = rest.split(['?', '#']).next().unwrap_or("");
         let rest = rest.trim_end_matches(['.', ',', ';', ':', '!', '"', '\'']);
-        let rest = if rest.len() >= 5 && rest[rest.len() - 5..].eq_ignore_ascii_case(".html") {
-            &rest[..rest.len() - 5]
-        } else {
-            rest
-        };
+        let rest = trim_name(rest);
         if kind == "file" {
             if !is_file_id(id) {
                 continue;
@@ -133,6 +168,83 @@ mod tests {
         match &extract_links(&t)[0] {
             ParsedLink::File { name, .. } => assert_eq!(name.as_deref(), Some("My.File.part1.rar")),
             _ => panic!(),
+        }
+    }
+
+    fn first_name(t: &str) -> Option<String> {
+        match extract_links(t).into_iter().next() {
+            Some(ParsedLink::File { name, .. }) => name,
+            _ => panic!("no file link in {t:?}"),
+        }
+    }
+
+    #[test]
+    fn japanese_text_next_to_links_does_not_panic() {
+        let h = "0123456789abcdef0123456789abcdef";
+        let cases = [
+            format!("https://rapidgator.net/file/{h}/photos.zip.html"),
+            format!("https://rapidgator.net/file/{h}/写真2024.zip"),
+            format!("https://rapidgator.net/file/{h}/バックアップ.rar.html"),
+            format!("https://rapidgator.net/file/{h}/バックアップ"),
+            "こちら→https://rapidgator.net/file/12345/a.rar.htmlです".to_string(),
+            "https://rapidgator.net/file/12345/a.rar。次のリンク".to_string(),
+            "https://rapidgator.net/folder/777/旅行".to_string(),
+            "https://rapidgator.net/file/12345/日本語".to_string(),
+            "（https://rapidgator.net/file/12345.html）".to_string(),
+            "「https://rapidgator.net/file/12345/あ.html」と、https://rapidgator.net/folder/9/い。"
+                .to_string(),
+        ];
+        for c in &cases {
+            assert!(!extract_links(c).is_empty(), "{c}");
+        }
+        assert_eq!(ids(&cases[3]), vec![format!("f{h}")]);
+        assert_eq!(ids(&cases[6]), vec!["d777"]);
+        assert_eq!(ids(&cases[9]), vec!["f12345", "d9"]);
+    }
+
+    #[test]
+    fn link_ends_before_japanese_prose() {
+        assert_eq!(
+            first_name("こちら→https://rapidgator.net/file/12345/a.rar.htmlです").as_deref(),
+            Some("a.rar")
+        );
+        assert_eq!(
+            first_name("https://rapidgator.net/file/12345/a.rar。次のリンク").as_deref(),
+            Some("a.rar")
+        );
+        assert_eq!(
+            first_name("https://rapidgator.net/file/12345/a.rar次のリンク").as_deref(),
+            Some("a.rar")
+        );
+        // A Japanese file name is kept whole.
+        assert_eq!(
+            first_name("https://rapidgator.net/file/12345/バックアップ.rar.html").as_deref(),
+            Some("バックアップ.rar")
+        );
+        assert_eq!(
+            first_name("https://rapidgator.net/file/12345/写真2024.zip").as_deref(),
+            Some("写真2024.zip")
+        );
+        // ".html" inside a longer name is not a terminator.
+        assert_eq!(
+            first_name("https://rapidgator.net/file/12345/page.html.rar").as_deref(),
+            Some("page.html.rar")
+        );
+    }
+
+    #[test]
+    fn percent_encoded_names_and_odd_input() {
+        assert_eq!(
+            first_name("https://rapidgator.net/file/12345/%E5%86%99%E7%9C%9F.zip.html").as_deref(),
+            Some("写真.zip")
+        );
+        for t in [
+            "https://rapidgator.net/file/12345/%",
+            "https://rapidgator.net/file/12345/%E5%",
+            "https://rapidgator.net/file/1/.html",
+            "https://rapidgator.net/file/1/日.h",
+        ] {
+            let _ = extract_links(t);
         }
     }
 

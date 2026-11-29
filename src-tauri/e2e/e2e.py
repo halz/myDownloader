@@ -2,7 +2,8 @@
 """End-to-end drive of the built myDownloader app (debug build with embedded UI)
 against the local mock Rapidgator, under Xvfb + openbox, via WebKitWebDriver.
 
-usage: e2e.py <mode> where mode = keyring | nokeyring
+usage: e2e.py <mode> where mode = keyring | nokeyring | clip | api
+(api: backend commands, outage hold, Japanese text, opener permissions; no keychain)
 """
 import hashlib, json, os, re, shutil, signal, sqlite3, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(__file__))
@@ -38,7 +39,7 @@ def spawn(cmd, **kw):
 env = dict(os.environ, DISPLAY=DISPLAY, HOME=HOME, TAURI_WEBVIEW_AUTOMATION="true",
            PATH=BASE + "/bin:" + os.environ["PATH"], WEBKIT_DISABLE_COMPOSITING_MODE="1")
 env.pop("XDG_DATA_HOME", None)
-if MODE in ("nokeyring", "clip"):
+if MODE in ("nokeyring", "clip", "api"):
     env.pop("DBUS_SESSION_BUS_ADDRESS", None)
 
 # fake xdg-open (records what the opener plugin asks for) and an app wrapper capturing stderr
@@ -81,6 +82,10 @@ def app_window():
     ids = xdo("search", "--onlyvisible", "--name", "^myDownloader$").split()
     return ids[0] if ids else None
 
+def ctl(path):
+    import urllib.request
+    return urllib.request.urlopen(api.rsplit("/api/v2", 1)[0] + "/ctl/" + path, timeout=10).read().decode()
+
 def md5(path):
     h = hashlib.md5()
     with open(path, "rb") as f:
@@ -99,7 +104,11 @@ class App:
         self.w = WD()
         self.w.start(BASE + "/bin/app")
         w = self.w
-        w.wait(lambda: w.js("return !!window.__TAURI_INTERNALS__ && document.querySelector('nav')"), 30, "UI")
+        try:
+            w.wait(lambda: w.js("return !!window.__TAURI_INTERNALS__ && !!document.querySelector('nav')"), 30, "UI")
+        except TimeoutError:
+            print("DEBUG page:", w.js("return [location.href, !!window.__TAURI_INTERNALS__, document.body && document.body.innerHTML.slice(0,400)]"))
+            raise
         # record failed IPC calls and unhandled rejections for the report
         w.js("""window.__errs=[]; const i=window.__TAURI_INTERNALS__.invoke.bind(window.__TAURI_INTERNALS__);
           window.__TAURI_INTERNALS__.invoke=(c,a,o)=>i(c,a,o).catch(e=>{window.__errs.push(c+': '+String(e));throw e});
@@ -187,6 +196,108 @@ def clip_phase(a, w):
     close_dialog()
     return
 
+def run_api_mode(a, w):
+    ok(w.js("return location.protocol") == "tauri:", "page is served by the Tauri protocol")
+    w.invoke("login", email="test@example.com", password="secret", code=None, remember=False)
+    w.wait(lambda: not w.find_all(css="[role=dialog]"), 15, "login dialog closed")
+    st = w.invoke("get_api_status")
+    ok(st == {"available": True, "message": None, "retryAt": None}, f"get_api_status when healthy: {st}")
+    ok(w.invoke("get_settings")["connectionsPerFile"] == 2, "default connectionsPerFile is 2")
+    w.js("""window.__ev=[]; const cb=window.__TAURI_INTERNALS__.transformCallback(e=>window.__ev.push(e.payload));
+      window.__TAURI_INTERNALS__.invoke('plugin:event|listen',{event:'api:status',target:{kind:'Any'},handler:cb});""")
+
+    # ---- Japanese text next to a link must not hang the add dialog (it used to panic)
+    click_text(w, "リンクを追加", exact=False)
+    jp = ("こちら→https://rapidgator.net/file/11111111111111111111111111111111/backup-small.bin.htmlです\n"
+          "https://rapidgator.net/file/22222222222222222222222222222222/バックアップ\n"
+          "https://rapidgator.net/file/33333333333333333333333333333333/photos.zip。次のリンク")
+    setval(w, "#add-text", jp)
+    click_text(w, "リンクを確認")
+    w.wait(lambda: len(w.find_all(css="[role=table] label")) == 3, 20, "3 checked rows (no hang)")
+    ok(True, "Japanese text around links: check_links answered, three rows listed (no hang)")
+    xshot("20-japanese-links")
+    w.js("document.querySelector('[role=dialog] button[aria-label=Close]')?.click()")
+    time.sleep(0.5)
+    direct = w.invoke("check_links", text=jp)
+    ok(len(direct) == 3 and direct[0]["name"] == "backup-small.bin", f"check_links via IPC returns names without the Japanese tail: {[d['name'] for d in direct]}")
+    for bad in ("relative/dir", "~nobody/x"):
+        try:
+            w.invoke("add_package", name="x", destDir=bad, password=None, autoStart=False,
+                     links=[{"url": "u", "fileId": "44444444444444444444444444444444", "name": "n", "size": 1, "relativeDir": ""}])
+            ok(False, f"relative destination {bad!r} must be rejected")
+        except RuntimeError as e:
+            ok("full path" in str(e), f"relative destination rejected: {str(e)[:80]}")
+
+    # ---- backend reveal commands, with the opener permissions removed
+    dest = BASE + "/dest/api"
+    pid = w.invoke("add_package", name="api-pkg", destDir=dest, password=None, autoStart=True,
+                   links=[{"url": "u", "fileId": "44444444444444444444444444444444", "name": "notes.txt", "size": 4321, "relativeDir": "sub"}])
+    w.wait(lambda: item(w, "notes.txt")["state"] == "completed", 30, "notes.txt completed")
+    it = item(w, "notes.txt")
+    ok(it["verified"] is True, "completed item with a matching MD5 is verified=true")
+    open(OPENLOG, "w").close()
+    w.invoke("reveal_item", id=it["id"]); time.sleep(1.0)
+    log = open(OPENLOG).read()
+    ok(dest + "/sub" in log, f"reveal_item reached the OS file manager with the real path: {log.strip()!r}")
+    open(OPENLOG, "w").close()
+    w.invoke("open_package_dir", packageId=pid); time.sleep(1.0)
+    log = open(OPENLOG).read()
+    ok(dest in log, f"open_package_dir opened the destination folder: {log.strip()!r}")
+    os.remove(dest + "/sub/notes.txt"); open(OPENLOG, "w").close()
+    w.invoke("reveal_item", id=it["id"]); time.sleep(1.0)
+    ok(dest + "/sub" in open(OPENLOG).read(), "reveal_item for a missing file opens its folder instead")
+    for cmd, args in (("plugin:opener|open_path", {"path": "/tmp"}),
+                      ("plugin:opener|reveal_item_in_dir", {"paths": ["/etc/hostname"]}),
+                      ("plugin:opener|open_url", {"url": "https://example.com"})):
+        try:
+            w.invoke(cmd, **args); ok(False, f"{cmd} must not be allowed from the webview")
+        except RuntimeError as e:
+            ok("not allowed" in str(e).lower() or "permission" in str(e).lower(), f"{cmd} is denied to the webview: {str(e)[:90]}")
+    try:
+        w.invoke("reveal_item", id=999999); ok(False, "unknown id rejected")
+    except RuntimeError as e:
+        ok("no longer exists" in str(e), f"reveal_item with an unknown id rejects: {e}")
+    open(OPENLOG, "w").close()
+    w.invoke("open_log_dir"); time.sleep(0.7)
+    ok("logs" in open(OPENLOG).read(), "open_log_dir still works from Rust")
+
+    # ---- API outage: the queue is held, nothing hammers the API, resume ends it
+    ctl("fail/503/100000/file/download")
+    d0 = int(ctl("count/file/download"))
+    links = [{"url": "u", "fileId": m["id"], "name": m["name"], "size": m["size"], "relativeDir": ""} for m in manifest.values()]
+    pid2 = w.invoke("add_package", name="outage", destDir=BASE + "/dest/outage", password=None, links=links, autoStart=True)
+    w.wait(lambda: w.invoke("get_api_status")["available"] is False, 20, "api hold")
+    st = w.invoke("get_api_status")
+    ok(st["message"] and st["retryAt"] and st["retryAt"] > time.time() + 30, f"hold visible via get_api_status: {st}")
+    xshot("21-api-hold")
+    time.sleep(4)
+    n = int(ctl("count/file/download")) - d0
+    sts = sorted(i["state"] for i in items(w) if i["name"] in [m["name"] for m in manifest.values()] and i["packageId"] == pid2)
+    time.sleep(2)
+    n_later = int(ctl("count/file/download")) - d0
+    # items already running when the outage starts each make their 3 tries (3 slots => at most 9), then silence
+    ok(3 <= n <= 9 and n % 3 == 0 and n_later == n, f"4 queued items, 3 slots, API down: {n} file/download requests in total (3 tries per item that was already running), none after the hold started ({n_later})")
+    ok(all(s == "queued" for s in sts), f"items stay queued (not failed): {sts}")
+    evs = w.js("return window.__ev")
+    ok(evs and evs[-1]["available"] is False, f"api:status event delivered: {evs[-1] if evs else None}")
+    st = w.invoke("resume_api")
+    time.sleep(3)
+    n2 = int(ctl("count/file/download")) - d0
+    ok(n2 == n + 3, f"resume_api with the outage still on: a single probe item (3 more tries), total {n2}")
+    ok(w.invoke("get_api_status")["available"] is False, "still held after a failed probe")
+    ctl("fail/503/0/file/download")
+    w.invoke("resume_api")
+    w.wait(lambda: all(i["state"] == "completed" for i in items(w) if i["packageId"] == pid2), 120, "outage package completes after resume")
+    ok(w.invoke("get_api_status")["available"] is True, "hold released after a successful probe")
+    evs = w.js("return window.__ev")
+    ok(evs[-1]["available"] is True and any(e["available"] is False for e in evs), f"api:status events: {[e['available'] for e in evs]}")
+    ok(all(i["verified"] for i in items(w) if i["packageId"] == pid2), "all outage-package files verified by MD5")
+    for m in manifest.values():
+        path = f"{BASE}/dest/outage/{m['name']}"
+        ok(os.path.exists(path) and md5(path) == m["md5"], f"bytes identical after the outage: {m['name']}")
+    xshot("22-after-resume")
+    print("page-side IPC errors:", a.errs())
+
 # ===================================================================== run
 try:
     a = App(); w = a.start()
@@ -199,6 +310,10 @@ try:
         time.sleep(2.5)
         packages = lambda w: w.invoke("list_packages")
         clip_phase(a, w); print("CLIP PASS"); raise SystemExit(0)
+
+    if MODE == "api":
+        run_api_mode(a, w)
+        print("API PASS", sum(1 for r in results if r[0]), "checks"); raise SystemExit(0)
     ok(w.js("return location.protocol") == "tauri:", "page is served by the Tauri protocol (not the browser mock)")
     acc = w.invoke("get_account")
     ok(acc["loggedIn"] is False and acc["credentialsSaved"] is False, "fresh install: logged out, nothing saved")

@@ -1,12 +1,15 @@
 //! Download engine: scheduler, per-item workers, progress, extraction.
 
+use crate::api::ApiError;
 use crate::db::{Db, ItemRow, SegRow};
 use crate::error::{CoreError, Result};
 use crate::extract::{ExtractOptions, Extractor};
 use crate::session::Session;
-use crate::transfer::{run_transfer, Limiter, SegState, TransferEnd, TransferParams};
+use crate::transfer::{
+    remove_part_files, run_transfer, seg_path, Limiter, SegState, TransferEnd, TransferParams,
+};
 use crate::types::*;
-use crate::util::{fmt_bytes, is_within, safe_join};
+use crate::util::{fmt_bytes, is_within, now_secs, redact_urls, safe_join, sanitize_component};
 use md5::{Digest, Md5};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -32,6 +35,9 @@ pub struct Tuning {
     pub min_segment_size: u64,
     /// Upper bound for the `delay` the API asks us to wait.
     pub max_download_delay: Duration,
+    /// How long the whole queue stays on hold after the API failed, per
+    /// consecutive failure (the last entry repeats).
+    pub hold_backoff: Vec<Duration>,
 }
 
 impl Default for Tuning {
@@ -44,6 +50,12 @@ impl Default for Tuning {
             checkpoint_interval: Duration::from_secs(1),
             min_segment_size: 4 * 1024 * 1024,
             max_download_delay: Duration::from_secs(120),
+            hold_backoff: vec![
+                Duration::from_secs(60),
+                Duration::from_secs(120),
+                Duration::from_secs(300),
+                Duration::from_secs(600),
+            ],
         }
     }
 }
@@ -122,6 +134,24 @@ enum Exit {
     Completed,
     Failed(String),
     Cancelled,
+    /// The API is failing: back to `queued`, the queue is on hold.
+    Requeue,
+}
+
+/// API health as the queue sees it. A failed request (after the client's own
+/// three tries) puts the whole queue on hold; when the backoff is over a
+/// single item probes the API, and only a success releases the rest.
+struct Gate {
+    /// Some API call succeeded since the last failure (or since startup).
+    verified: bool,
+    held: bool,
+    until: Instant,
+    retry_at: i64,
+    message: Option<String>,
+    /// Index into `Tuning::hold_backoff` for the next failure.
+    step: usize,
+    /// Item currently probing the API.
+    probe: Option<i64>,
 }
 
 pub struct Engine {
@@ -140,6 +170,7 @@ pub struct Engine {
     dirty: Mutex<HashSet<i64>>,
     extracting: Mutex<HashSet<i64>>,
     path_lock: Mutex<()>,
+    gate: Mutex<Gate>,
 }
 
 async fn or_cancel<T>(token: &CancellationToken, fut: impl Future<Output = T>) -> Option<T> {
@@ -153,6 +184,47 @@ fn part_path(p: &Path) -> PathBuf {
     let mut s = p.as_os_str().to_owned();
     s.push(".part");
     PathBuf::from(s)
+}
+
+/// Compound archive suffixes that must stay intact when a counter is added.
+fn compound_suffix() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)(\.part\d+\.rar|\.(?:7z|zip|rar)\.\d{2,4}|\.tar\.(?:gz|bz2|xz|zst))$",
+        )
+        .unwrap()
+    })
+}
+
+/// `("x", ".part1.rar")`, `("x", ".7z.001")`, or stem and last extension.
+fn split_name(name: &str) -> (String, String) {
+    if let Some(m) = compound_suffix().find(name) {
+        if m.start() > 0 {
+            return (name[..m.start()].to_string(), name[m.start()..].to_string());
+        }
+    }
+    let p = Path::new(name);
+    match (p.file_stem(), p.extension()) {
+        (Some(st), Some(ext)) => (
+            st.to_string_lossy().into_owned(),
+            format!(".{}", ext.to_string_lossy()),
+        ),
+        _ => (name.to_string(), String::new()),
+    }
+}
+
+/// Suffixes that belong to a multi-volume set (as opposed to `.tar.gz`).
+fn is_volume_suffix(suffix: &str) -> bool {
+    let l = suffix.to_ascii_lowercase();
+    compound_suffix().is_match(&l) && !l.starts_with(".tar.")
+}
+
+/// The counter in `base (n)suffix`, if `name` has that shape.
+fn counter_of(name: &str, base: &str, suffix: &str) -> Option<u32> {
+    let rest = name.strip_prefix(base)?.strip_prefix(" (")?;
+    let n = rest.strip_suffix(suffix)?.strip_suffix(')')?;
+    n.parse().ok()
 }
 
 fn is_md5(s: &str) -> bool {
@@ -225,6 +297,15 @@ impl Engine {
             dirty: Mutex::new(HashSet::new()),
             extracting: Mutex::new(HashSet::new()),
             path_lock: Mutex::new(()),
+            gate: Mutex::new(Gate {
+                verified: false,
+                held: false,
+                until: Instant::now(),
+                retry_at: 0,
+                message: None,
+                step: 0,
+                probe: None,
+            }),
         });
         e.apply_settings(settings);
         e
@@ -260,6 +341,126 @@ impl Engine {
         self.events.emit(CoreEvent::DownloadsChanged);
     }
 
+    // ------------------------------------------------------ API hold
+
+    fn status_of(&self, g: &Gate) -> ApiStatus {
+        let waiting = g.held && Instant::now() < g.until;
+        ApiStatus {
+            available: !g.held,
+            message: if g.held { g.message.clone() } else { None },
+            retry_at: waiting.then_some(g.retry_at),
+        }
+    }
+
+    pub fn api_status(&self) -> ApiStatus {
+        let g = self.gate.lock().unwrap();
+        self.status_of(&g)
+    }
+
+    fn emit_status(&self) {
+        self.events.emit(CoreEvent::ApiStatus(self.api_status()));
+    }
+
+    /// No API request may be made right now.
+    fn hold_blocks(&self) -> bool {
+        let g = self.gate.lock().unwrap();
+        g.held && Instant::now() < g.until
+    }
+
+    /// An API call got an answer (a definitive error counts as an answer).
+    fn api_ok(&self) {
+        let was_held = {
+            let mut g = self.gate.lock().unwrap();
+            if g.verified && !g.held {
+                return;
+            }
+            let was = g.held;
+            g.verified = true;
+            g.held = false;
+            g.step = 0;
+            g.probe = None;
+            g.message = None;
+            was
+        };
+        if was_held {
+            self.emit_status();
+        }
+        self.schedule();
+    }
+
+    /// An API call failed with a retryable error even after the client's
+    /// three tries: hold the queue.
+    fn api_failed(self: &Arc<Self>, e: &ApiError) {
+        let delay = {
+            let mut g = self.gate.lock().unwrap();
+            if g.held && Instant::now() < g.until {
+                // Several workers saw the same outage: count it once.
+                return;
+            }
+            let steps = &self.tuning.hold_backoff;
+            let delay = steps
+                .get(g.step.min(steps.len().saturating_sub(1)))
+                .copied()
+                .unwrap_or(Duration::from_secs(60));
+            g.step = (g.step + 1).min(steps.len().saturating_sub(1));
+            g.verified = false;
+            g.held = true;
+            g.until = Instant::now() + delay;
+            g.retry_at = now_secs() + delay.as_secs().max(1) as i64;
+            g.message = Some(redact_urls(&e.details));
+            g.probe = None;
+            delay
+        };
+        self.emit_status();
+        let eng = self.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = eng.root.cancelled() => {}
+                _ = tokio::time::sleep(delay) => {
+                    // Probing starts now: the retry time has passed.
+                    eng.emit_status();
+                    eng.schedule();
+                }
+            }
+        });
+    }
+
+    /// Looks at the outcome of an API call. Returns true when the queue is
+    /// now on hold because of it.
+    fn note_api<T>(self: &Arc<Self>, r: &std::result::Result<T, ApiError>) -> bool {
+        match r {
+            Err(e) if e.retryable() => {
+                self.api_failed(e);
+                true
+            }
+            _ => {
+                self.api_ok();
+                false
+            }
+        }
+    }
+
+    /// Ends the hold now. The next item probes the API; its success releases
+    /// the rest of the queue.
+    pub fn resume_api(&self) -> ApiStatus {
+        let changed = {
+            let mut g = self.gate.lock().unwrap();
+            if g.held {
+                g.until = Instant::now();
+                g.step = 0;
+                g.probe = None;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.emit_status();
+        }
+        self.schedule();
+        self.api_status()
+    }
+
     // ------------------------------------------------------ scheduler
 
     async fn scheduler_loop(self: Arc<Self>) {
@@ -278,6 +479,15 @@ impl Engine {
         }
         let max = self.settings().max_concurrent_downloads as usize;
         let mut started = false;
+        // On hold: nothing starts. Right after a hold (or at startup): one
+        // item at a time until an API call has succeeded.
+        let probe_only = {
+            let g = self.gate.lock().unwrap();
+            if g.held && Instant::now() < g.until {
+                return;
+            }
+            !g.verified
+        };
         {
             let mut running = self.running.lock().unwrap();
             if running.len() >= max {
@@ -294,7 +504,18 @@ impl Engine {
                 if running.contains_key(&id) {
                     continue;
                 }
+                if probe_only {
+                    let mut g = self.gate.lock().unwrap();
+                    if g.probe.is_some() {
+                        break;
+                    }
+                    g.probe = Some(id);
+                }
                 if self.db.set_state(id, ItemState::Resolving, None).is_err() {
+                    let mut g = self.gate.lock().unwrap();
+                    if g.probe == Some(id) {
+                        g.probe = None;
+                    }
                     continue;
                 }
                 let base = self
@@ -328,6 +549,9 @@ impl Engine {
                 });
                 *run.handle.lock().unwrap() = Some(h);
                 started = true;
+                if probe_only {
+                    break;
+                }
             }
         }
         if started {
@@ -361,11 +585,24 @@ impl Engine {
 
     fn finish(self: &Arc<Self>, id: i64, run: &Arc<Running>, exit: Exit) {
         let item = self.db.get_item(id).ok().flatten();
+        {
+            let mut g = self.gate.lock().unwrap();
+            if g.probe == Some(id) {
+                g.probe = None;
+            }
+        }
         match exit {
             Exit::Completed => {}
             Exit::Failed(msg) => {
                 self.persist(id, run);
-                let _ = self.db.set_state(id, ItemState::Failed, Some(&msg));
+                // Never keep a (temporary, secret) URL in the database.
+                let _ = self
+                    .db
+                    .set_state(id, ItemState::Failed, Some(&redact_urls(&msg)));
+            }
+            Exit::Requeue => {
+                self.persist(id, run);
+                let _ = self.db.set_state(id, ItemState::Queued, None);
             }
             Exit::Cancelled => {
                 self.persist(id, run);
@@ -424,31 +661,84 @@ impl Engine {
 
     // --------------------------------------------------------- worker
 
+    /// A free path for item `id`, based on `wanted`. A clash is resolved by
+    /// numbering: `name (1).ext`. The counter goes in front of a compound
+    /// archive suffix (`x (1).part1.rar`, `x (1).7z.001`, `x (1).tar.gz`) so
+    /// the file is still recognised as an archive, and all volumes of one set
+    /// in a package get the same counter so the set stays a set.
     fn unique_path(&self, id: i64, wanted: &Path) -> PathBuf {
-        let taken = |p: &Path| {
+        let dir = wanted.parent().unwrap_or(Path::new("")).to_path_buf();
+        let name = wanted
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let (base, suffix) = split_name(&name);
+        struct Member {
+            id: i64,
+            suffix: String,
+            final_path: Option<String>,
+        }
+        let mut members = vec![Member {
+            id,
+            suffix: suffix.clone(),
+            final_path: None,
+        }];
+        let mut preferred: Option<u32> = None;
+        if let Some(me) = self.db.get_item(id).ok().flatten() {
+            if is_volume_suffix(&suffix) {
+                for o in self
+                    .db
+                    .items_of_package(me.package_id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|o| o.id != id && o.relative_dir == me.relative_dir)
+                {
+                    let (ob, os) = split_name(&sanitize_component(&o.name));
+                    if !ob.eq_ignore_ascii_case(&base) || !is_volume_suffix(&os) {
+                        continue;
+                    }
+                    if let Some(fp) = &o.final_path {
+                        let fname = Path::new(fp)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        if preferred.is_none() {
+                            preferred = counter_of(&fname, &base, &os);
+                        }
+                    }
+                    members.push(Member {
+                        id: o.id,
+                        suffix: os,
+                        final_path: o.final_path.clone(),
+                    });
+                }
+            }
+        }
+        let cand = |n: u32, suffix: &str| -> PathBuf {
+            if n == 0 {
+                dir.join(format!("{base}{suffix}"))
+            } else {
+                dir.join(format!("{base} ({n}){suffix}"))
+            }
+        };
+        let taken_by = |p: &Path, m: &Member| -> bool {
+            if m.final_path.as_deref() == Some(&*p.to_string_lossy()) {
+                return false; // the member's own file
+            }
             p.exists()
                 || part_path(p).exists()
                 || self
                     .db
-                    .final_path_in_use(&p.to_string_lossy(), id)
+                    .final_path_in_use(&p.to_string_lossy(), m.id)
                     .unwrap_or(false)
         };
-        if !taken(wanted) {
-            return wanted.to_path_buf();
+        let free = |n: u32| members.iter().all(|m| !taken_by(&cand(n, &m.suffix), m));
+        if let Some(n) = preferred.filter(|n| *n > 0 && free(*n)) {
+            return cand(n, &suffix);
         }
-        let dir = wanted.parent().unwrap_or(Path::new(""));
-        let stem = wanted
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let ext = wanted
-            .extension()
-            .map(|e| format!(".{}", e.to_string_lossy()))
-            .unwrap_or_default();
-        for n in 1..10_000 {
-            let cand = dir.join(format!("{stem} ({n}){ext}"));
-            if !taken(&cand) {
-                return cand;
+        for n in 0..10_000 {
+            if free(n) {
+                return cand(n, &suffix);
             }
         }
         wanted.to_path_buf()
@@ -474,9 +764,24 @@ impl Engine {
         // ---- 1. name / size / hash
         if !item.info_done {
             if item.hash.is_empty() {
-                match or_cancel(token, self.session.file_info(&item.file_id)).await {
+                if self.hold_blocks() {
+                    return Exit::Requeue;
+                }
+                let res = match or_cancel(token, self.session.file_info(&item.file_id)).await {
                     None => return Exit::Cancelled,
-                    Some(Ok(info)) => {
+                    Some(r) => r,
+                };
+                // Only a failure is noted here: the API counts as working
+                // once `file/download` has answered too.
+                let on_hold = match &res {
+                    Err(e) if e.retryable() => {
+                        self.api_failed(e);
+                        true
+                    }
+                    _ => false,
+                };
+                match res {
+                    Ok(info) => {
                         let name = if info.name.is_empty() {
                             item.name.clone()
                         } else {
@@ -489,9 +794,13 @@ impl Engine {
                         item.size = size;
                         item.hash = hash;
                     }
-                    Some(Err(e)) if e.is_session_error() => return Exit::Failed(e.details),
-                    // Any other failure: continue with what we have, skip MD5.
-                    Some(Err(_)) => {}
+                    Err(e) if e.is_session_error() => return Exit::Failed(e.details),
+                    // The API is failing (not answering "no"): never record
+                    // this item as "info done", it would lose its MD5 check
+                    // for good. Wait until the API works again.
+                    Err(_) if on_hold => return Exit::Requeue,
+                    // A definitive answer (e.g. unknown file): go on without a hash.
+                    Err(_) => {}
                 }
             }
             tri!(self.db.set_info_done(id));
@@ -527,7 +836,21 @@ impl Engine {
         let part = part_path(&final_path);
         let settings = self.settings();
         if item.size > 0 {
-            let need = item.size.saturating_sub(item.downloaded.min(item.size));
+            let mut need = item.size.saturating_sub(item.downloaded.min(item.size));
+            // Joining the segments needs room for one extra segment.
+            let n_seg = plan_segments(
+                item.size,
+                if item.single_conn {
+                    1
+                } else {
+                    settings.connections_per_file
+                },
+                self.tuning.min_segment_size,
+            )
+            .len() as u64;
+            if n_seg > 1 {
+                need += item.size.div_ceil(n_seg);
+            }
             if let Some(dir) = final_path.parent() {
                 if let Ok(free) = fs4::available_space(dir) {
                     if free < need {
@@ -555,10 +878,20 @@ impl Engine {
             let u = match url.clone() {
                 Some(u) => u,
                 None => {
+                    if self.hold_blocks() {
+                        return Exit::Requeue;
+                    }
                     self.set_state(id, run, ItemState::Resolving);
-                    match or_cancel(token, self.session.file_download(&item.file_id)).await {
-                        None => return Exit::Cancelled,
-                        Some(Ok(d)) => {
+                    let res =
+                        match or_cancel(token, self.session.file_download(&item.file_id)).await {
+                            None => return Exit::Cancelled,
+                            Some(r) => r,
+                        };
+                    if self.note_api(&res) {
+                        return Exit::Requeue;
+                    }
+                    match res {
+                        Ok(d) => {
                             let wait =
                                 Duration::from_secs(d.delay).min(self.tuning.max_download_delay);
                             if !wait.is_zero()
@@ -569,19 +902,7 @@ impl Engine {
                             url = Some(d.download_url.clone());
                             d.download_url
                         }
-                        Some(Err(e)) => {
-                            if e.retryable() {
-                                stalls += 1;
-                                if stalls > max_stalls {
-                                    return Exit::Failed(e.details);
-                                }
-                                if !self.backoff(token, stalls).await {
-                                    return Exit::Cancelled;
-                                }
-                                continue;
-                            }
-                            return Exit::Failed(e.details);
-                        }
+                        Err(e) => return Exit::Failed(e.details),
                     }
                 }
             };
@@ -635,9 +956,25 @@ impl Engine {
                     // The file was replaced: the cached MD5 is stale. Refresh it
                     // (one call); if that fails, skip verification.
                     item.hash.clear();
-                    match or_cancel(token, self.session.file_info(&item.file_id)).await {
+                    if self.hold_blocks() {
+                        let _ = self.db.reset_info(id);
+                        return Exit::Requeue;
+                    }
+                    let res = match or_cancel(token, self.session.file_info(&item.file_id)).await {
                         None => return Exit::Cancelled,
-                        Some(Ok(info)) => {
+                        Some(r) => r,
+                    };
+                    if matches!(&res, Err(e) if e.retryable()) {
+                        if let Err(e) = &res {
+                            self.api_failed(e);
+                        }
+                        // Ask again once the API is back; do not verify
+                        // against the old file's hash.
+                        let _ = self.db.reset_info(id);
+                        return Exit::Requeue;
+                    }
+                    match res {
+                        Ok(info) => {
                             let size = if info.size > 0 { info.size } else { item.size };
                             let name = if info.name.is_empty() {
                                 item.name.clone()
@@ -648,8 +985,8 @@ impl Engine {
                             item.size = size;
                             let _ = self.db.set_info(id, &name, size, &item.hash);
                         }
-                        Some(Err(e)) if e.is_session_error() => return Exit::Failed(e.details),
-                        Some(Err(_)) => {
+                        Err(e) if e.is_session_error() => return Exit::Failed(e.details),
+                        Err(_) => {
                             let _ = self.db.set_info(id, &item.name, item.size, "");
                         }
                     }
@@ -677,7 +1014,7 @@ impl Engine {
             }
         }
 
-        // ---- 4. verify + finalize
+        // ---- 4. join segments, verify, finalize
         if item.size == 0 {
             let total: u64 = run
                 .rt
@@ -691,6 +1028,26 @@ impl Engine {
             let _ = self.db.set_size(id, total);
         }
         self.set_state(id, run, ItemState::Verifying);
+        let rows = self.segment_rows(run);
+        if rows.len() > 1 {
+            let flag = Arc::new(AtomicBool::new(false));
+            let (db, p2, f2) = (self.db.clone(), part.clone(), flag.clone());
+            let mut h = tokio::task::spawn_blocking(move || join_segments(&db, id, &p2, rows, &f2));
+            let res = tokio::select! {
+                _ = token.cancelled() => { flag.store(true, Ordering::Relaxed); let _ = h.await; self.reload_segments(id, run); return Exit::Cancelled; }
+                r = &mut h => r,
+            };
+            self.reload_segments(id, run);
+            match res {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => return Exit::Cancelled,
+                Ok(Err(e)) => {
+                    return Exit::Failed(format!("Cannot join the downloaded parts: {e}"))
+                }
+                Err(e) => return Exit::Failed(format!("Internal error: {e}")),
+            }
+        }
+        let mut verified = false;
         if settings.verify_md5 && is_md5(&item.hash) {
             let flag = Arc::new(AtomicBool::new(false));
             let (p2, f2) = (part.clone(), flag.clone());
@@ -717,6 +1074,7 @@ impl Engine {
                     got
                 ));
             }
+            verified = true;
         }
         let mut target = final_path.clone();
         if target.exists() {
@@ -731,8 +1089,51 @@ impl Engine {
         run.rt.base_downloaded.store(item.size, Ordering::Relaxed);
         let _ = self.db.clear_segments(id);
         let _ = self.db.set_downloaded(id, item.size);
+        if verified {
+            let _ = self.db.set_verified(id);
+        }
+        // Leftovers of an interrupted join.
+        let (dir, name) = (part.parent().map(Path::to_path_buf), part.file_name());
+        if let (Some(dir), Some(name)) = (dir, name) {
+            let prefix = format!("{}.", name.to_string_lossy());
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for e in rd.flatten() {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    if n.strip_prefix(&prefix)
+                        .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+                    {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                }
+            }
+        }
         let _ = self.db.set_state(id, ItemState::Completed, None);
         Exit::Completed
+    }
+
+    /// After a join the database holds the merged segments: make the runtime
+    /// state match, or the next checkpoint would write the old ones back.
+    fn reload_segments(&self, id: i64, run: &Running) {
+        if let Ok(rows) = self.db.load_segments(id) {
+            *run.rt.segs.lock().unwrap() = rows
+                .iter()
+                .map(|r| Arc::new(SegState::new(r.start, r.end, r.pos)))
+                .collect();
+        }
+    }
+
+    fn segment_rows(&self, run: &Running) -> Vec<SegRow> {
+        run.rt
+            .segs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| SegRow {
+                start: s.start,
+                end: s.end.load(Ordering::Relaxed),
+                pos: s.pos.load(Ordering::Relaxed),
+            })
+            .collect()
     }
 
     async fn backoff(&self, token: &CancellationToken, attempt: u32) -> bool {
@@ -754,29 +1155,28 @@ impl Engine {
         } else {
             self.db.load_segments(item.id)?
         };
-        let part_len = tokio::fs::metadata(part).await.map(|m| m.len()).ok();
-        let required = rows
-            .iter()
-            .filter(|r| r.pos > 0)
-            .map(|r| r.start + r.pos)
-            .max()
-            .unwrap_or(0);
-        let valid = !rows.is_empty()
-            && segments_valid(&rows, item.size)
-            && match part_len {
-                Some(l) => l >= required && (item.size == 0 || l >= item.size),
-                None => false,
-            };
+        let mut valid = !rows.is_empty() && segments_valid(&rows, item.size);
+        if valid {
+            for r in rows.iter().filter(|r| r.pos > 0) {
+                let len = tokio::fs::metadata(seg_path(part, r.start))
+                    .await
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                if len < r.pos {
+                    valid = false;
+                }
+            }
+        }
         if !valid {
             rows = plan_segments(
                 item.size,
                 if item.single_conn { 1 } else { conns },
                 self.tuning.min_segment_size,
             );
-            let f = tokio::fs::File::create(part).await?;
-            if item.size > 0 {
-                f.set_len(item.size).await?;
-            }
+            // No full-size preallocation: every segment writes its own file
+            // from offset 0 (see `seg_path`).
+            remove_part_files(part);
+            tokio::fs::File::create(part).await?;
             self.db.save_segments(item.id, &rows, 0)?;
         }
         let segs: Vec<Arc<SegState>> = rows
@@ -882,6 +1282,7 @@ impl Engine {
                 state: r.state,
                 error: r.error,
                 speed,
+                verified: r.verified,
             });
         }
         Ok(self
@@ -920,23 +1321,21 @@ impl Engine {
     }
 
     pub async fn pause(self: &Arc<Self>, ids: &[i64]) -> Result<()> {
-        for &id in ids {
-            for _ in 0..3 {
-                if let Some(run) = self.running_of(id) {
-                    self.stop(&run, REASON_PAUSE).await;
-                    break;
-                }
-                if self
-                    .db
-                    .transition(id, &[ItemState::Queued], ItemState::Paused)?
-                {
-                    break;
-                }
-                match self.db.get_item(id)? {
-                    Some(i) if i.state.is_active() => tokio::task::yield_now().await,
-                    _ => break,
-                }
+        // Queued items first, in one statement: when the running ones stop
+        // and free their slots, the scheduler must find nothing of ours
+        // left to start.
+        self.db.pause_queued(ids)?;
+        for _ in 0..3 {
+            let runs: Vec<Arc<Running>> =
+                ids.iter().filter_map(|id| self.running_of(*id)).collect();
+            if runs.is_empty() {
+                break;
             }
+            for run in runs {
+                self.stop(&run, REASON_PAUSE).await;
+            }
+            // A stopped worker may have put its item back in the queue.
+            self.db.pause_queued(ids)?;
         }
         self.changed();
         Ok(())
@@ -953,21 +1352,26 @@ impl Engine {
         self.pause(&ids).await
     }
 
+    /// Queues the items of `ids` that are in one of the `from` states.
     pub fn start_items(&self, ids: &[i64], from: &[ItemState]) -> Result<()> {
-        for &id in ids {
-            self.db.transition(id, from, ItemState::Queued)?;
-        }
+        self.db.transition_many(ids, from, ItemState::Queued)?;
         self.changed();
         self.schedule();
         Ok(())
     }
 
+    /// Queues every paused and failed item and lifts an API hold.
     pub fn start_all(&self) -> Result<()> {
         let ids: Vec<i64> = self.db.all_items()?.into_iter().map(|i| i.id).collect();
-        self.start_items(&ids, &[ItemState::Paused])
+        self.start_items(&ids, &[ItemState::Paused, ItemState::Failed])?;
+        self.resume_api();
+        Ok(())
     }
 
     pub async fn remove_items(self: &Arc<Self>, ids: &[i64], delete_files: bool) -> Result<()> {
+        // Stop the queue from starting any of them while the running ones
+        // are being stopped.
+        self.db.pause_queued(ids)?;
         let mut pkgs = HashSet::new();
         for &id in ids {
             if let Some(run) = self.running_of(id) {
@@ -976,9 +1380,7 @@ impl Engine {
             let Some(item) = self.db.get_item(id)? else {
                 continue;
             };
-            if delete_files {
-                self.delete_item_files(&item);
-            }
+            self.delete_item_files(&item, delete_files);
             self.db.delete_item(id)?;
             self.dirty.lock().unwrap().insert(id);
             pkgs.insert(item.package_id);
@@ -995,15 +1397,13 @@ impl Engine {
     }
 
     pub async fn remove_packages(self: &Arc<Self>, ids: &[i64], delete_files: bool) -> Result<()> {
+        let mut item_ids: Vec<i64> = vec![];
         for &pid in ids {
-            let item_ids: Vec<i64> = self
-                .db
-                .items_of_package(pid)?
-                .into_iter()
-                .map(|i| i.id)
-                .collect();
-            // Stop and delete the items first, then drop the package row itself.
-            self.remove_items(&item_ids, delete_files).await?;
+            item_ids.extend(self.db.items_of_package(pid)?.into_iter().map(|i| i.id));
+        }
+        // All items of all packages at once, so none is started on the way.
+        self.remove_items(&item_ids, delete_files).await?;
+        for &pid in ids {
             self.db.delete_package(pid)?;
         }
         self.changed();
@@ -1021,7 +1421,9 @@ impl Engine {
         Ok(())
     }
 
-    fn delete_item_files(&self, item: &ItemRow) {
+    /// The `.part` data of an unfinished item always goes; the finished
+    /// file only when `delete_finished` is set.
+    fn delete_item_files(&self, item: &ItemRow, delete_finished: bool) {
         let Some(fp) = &item.final_path else { return };
         let fp = PathBuf::from(fp);
         let dest = self
@@ -1034,8 +1436,8 @@ impl Engine {
         if !is_within(&fp, &dest) {
             return;
         }
-        let _ = std::fs::remove_file(part_path(&fp));
-        if item.state == ItemState::Completed {
+        remove_part_files(&part_path(&fp));
+        if delete_finished && item.state == ItemState::Completed {
             let _ = std::fs::remove_file(&fp);
         }
     }
@@ -1174,6 +1576,67 @@ impl Engine {
     }
 }
 
+/// Appends the segment files to the first one (the `.part` file), one at a
+/// time, recording each merge in the database so an interrupted join resumes
+/// where it stopped. `Ok(false)` when `stop` was raised.
+fn join_segments(
+    db: &Db,
+    id: i64,
+    part: &Path,
+    mut rows: Vec<SegRow>,
+    stop: &AtomicBool,
+) -> std::io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let bad = |m: String| std::io::Error::new(std::io::ErrorKind::InvalidData, m);
+    if rows
+        .iter()
+        .any(|r| r.end == u64::MAX || r.pos < r.end - r.start)
+    {
+        return Err(bad("a segment is incomplete".into()));
+    }
+    let mut buf = vec![0u8; 1 << 20];
+    while rows.len() > 1 {
+        let head_len = rows[0].end - rows[0].start;
+        let next = rows[1];
+        let next_len = next.end - next.start;
+        let src_path = seg_path(part, next.start);
+        let mut src = std::fs::File::open(&src_path)?;
+        if src.metadata()?.len() < next_len {
+            return Err(bad(format!("{} is too short", src_path.display())));
+        }
+        let mut dst = std::fs::OpenOptions::new().write(true).open(part)?;
+        // Drop whatever an interrupted join left behind.
+        dst.set_len(head_len)?;
+        dst.seek(SeekFrom::Start(head_len))?;
+        let mut left = next_len;
+        while left > 0 {
+            if stop.load(Ordering::Relaxed) {
+                dst.set_len(head_len)?;
+                return Ok(false);
+            }
+            let want = left.min(buf.len() as u64) as usize;
+            let n = src.read(&mut buf[..want])?;
+            if n == 0 {
+                return Err(bad(format!("{} ended early", src_path.display())));
+            }
+            dst.write_all(&buf[..n])?;
+            left -= n as u64;
+        }
+        dst.sync_data()?;
+        rows[0].end = next.end;
+        rows[0].pos = rows[0].end - rows[0].start;
+        rows.remove(1);
+        let done: u64 = rows.iter().map(|r| r.pos).sum();
+        db.save_segments(id, &rows, done)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        drop(src);
+        let _ = std::fs::remove_file(&src_path);
+    }
+    let f = std::fs::OpenOptions::new().write(true).open(part)?;
+    f.set_len(rows[0].end)?;
+    Ok(true)
+}
+
 /// MD5 of a file; `None` when `stop` was raised.
 fn md5_file(path: &Path, stop: &AtomicBool) -> std::io::Result<Option<String>> {
     use std::io::Read;
@@ -1196,4 +1659,114 @@ fn md5_file(path: &Path, stop: &AtomicBool) -> std::io::Result<Option<String>> {
             .map(|b| format!("{b:02x}"))
             .collect::<String>(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::NewItem;
+
+    fn setup(dir: &Path, lens: &[u64]) -> (Db, i64, PathBuf, Vec<SegRow>, Vec<u8>) {
+        let db = Db::open_memory().unwrap();
+        let pid = db
+            .insert_package(
+                "p",
+                "/x",
+                None,
+                0,
+                &[NewItem {
+                    file_id: "1".into(),
+                    url: "u".into(),
+                    name: "n".into(),
+                    relative_dir: String::new(),
+                    size: lens.iter().sum(),
+                    hash: String::new(),
+                }],
+                ItemState::Queued,
+            )
+            .unwrap();
+        let id = db.items_of_package(pid).unwrap()[0].id;
+        let part = dir.join("n.part");
+        let (mut rows, mut all, mut at) = (vec![], vec![], 0u64);
+        for (i, l) in lens.iter().enumerate() {
+            let bytes: Vec<u8> = (0..*l).map(|j| (i as u64 * 7 + j) as u8).collect();
+            std::fs::write(seg_path(&part, at), &bytes).unwrap();
+            all.extend(bytes);
+            rows.push(SegRow {
+                start: at,
+                end: at + l,
+                pos: *l,
+            });
+            at += l;
+        }
+        db.save_segments(id, &rows, at).unwrap();
+        (db, id, part, rows, all)
+    }
+
+    #[test]
+    fn join_concatenates_and_records_each_merge() {
+        let d = tempfile::tempdir().unwrap();
+        let (db, id, part, rows, all) = setup(d.path(), &[3_000_000, 2_000_000, 1_000_001]);
+        let stop = AtomicBool::new(false);
+        assert!(join_segments(&db, id, &part, rows, &stop).unwrap());
+        assert_eq!(std::fs::read(&part).unwrap(), all);
+        let mut names: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["n.part"]);
+        let saved = db.load_segments(id).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(
+            (saved[0].start, saved[0].end, saved[0].pos),
+            (0, 6_000_001, 6_000_001)
+        );
+    }
+
+    #[test]
+    fn interrupted_join_can_be_resumed() {
+        let d = tempfile::tempdir().unwrap();
+        let (db, id, part, rows, all) = setup(d.path(), &[1000, 1000, 1000]);
+        // Stopped before anything is merged: nothing changes.
+        let stop = AtomicBool::new(true);
+        assert!(!join_segments(&db, id, &part, rows.clone(), &stop).unwrap());
+        assert_eq!(std::fs::metadata(&part).unwrap().len(), 1000);
+        assert_eq!(db.load_segments(id).unwrap().len(), 3);
+        // Garbage left by an interrupted append is dropped, then the join finishes.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&part)
+            .unwrap();
+        std::io::Write::write_all(&mut f, b"garbage-from-a-crash").unwrap();
+        drop(f);
+        let stop = AtomicBool::new(false);
+        assert!(join_segments(&db, id, &part, rows, &stop).unwrap());
+        assert_eq!(std::fs::read(&part).unwrap(), all);
+        // A missing segment file is an error, not silent corruption.
+        let (db, id, part, rows, _) = setup(d.path(), &[10, 10]);
+        std::fs::remove_file(seg_path(&part, 10)).unwrap();
+        assert!(join_segments(&db, id, &part, rows, &AtomicBool::new(false)).is_err());
+    }
+
+    #[test]
+    fn collision_names_keep_archive_suffixes() {
+        assert_eq!(split_name("x.part1.rar"), ("x".into(), ".part1.rar".into()));
+        assert_eq!(
+            split_name("X.PART12.RAR"),
+            ("X".into(), ".PART12.RAR".into())
+        );
+        assert_eq!(split_name("x.7z.001"), ("x".into(), ".7z.001".into()));
+        assert_eq!(split_name("a.b.tar.gz"), ("a.b".into(), ".tar.gz".into()));
+        assert_eq!(split_name("photo.jpg"), ("photo".into(), ".jpg".into()));
+        assert_eq!(split_name("noext"), ("noext".into(), String::new()));
+        assert_eq!(
+            split_name("日本語.zip.001"),
+            ("日本語".into(), ".zip.001".into())
+        );
+        assert_eq!(counter_of("x (2).part1.rar", "x", ".part1.rar"), Some(2));
+        assert_eq!(counter_of("x.part1.rar", "x", ".part1.rar"), None);
+        assert!(is_volume_suffix(".part3.rar") && is_volume_suffix(".7z.002"));
+        assert!(!is_volume_suffix(".tar.gz") && !is_volume_suffix(".rar"));
+    }
 }

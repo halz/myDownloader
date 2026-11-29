@@ -39,10 +39,12 @@ async fn dto_json_matches_types_ts() {
         "state",
         "error",
         "speed",
+        "verified",
     ] {
         assert!(it.get(k).is_some(), "item.{k}");
     }
     assert_eq!(it["state"], "paused");
+    assert_eq!(it["verified"], false);
     assert_eq!(it["fileId"], "9001");
     assert!(it["error"].is_null());
 
@@ -68,6 +70,7 @@ async fn dto_json_matches_types_ts() {
         assert!(s.get(k).is_some(), "settings.{k}");
     }
     assert_eq!(s["language"], "ja");
+    assert_eq!(s["connectionsPerFile"], 2);
     let back: Settings = serde_json::from_value(s).unwrap();
     assert_eq!(back, env.core.get_settings());
 
@@ -109,6 +112,16 @@ fn events_match_names_and_payloads() {
     assert_eq!(
         ev.payload(),
         json!({"items":[{"id":1,"downloaded":2,"speed":3,"state":"downloading"}],"totalSpeed":3})
+    );
+    let st = CoreEvent::ApiStatus(ApiStatus {
+        available: false,
+        message: Some("boom".into()),
+        retry_at: Some(1_900_000_000),
+    });
+    assert_eq!(st.name(), "api:status");
+    assert_eq!(
+        st.payload(),
+        json!({"available":false,"message":"boom","retryAt":1900000000})
     );
     assert_eq!(CoreEvent::DownloadsChanged.name(), "downloads:changed");
     assert!(CoreEvent::DownloadsChanged.payload().is_null());

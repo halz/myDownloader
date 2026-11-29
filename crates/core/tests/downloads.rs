@@ -282,8 +282,10 @@ async fn falls_back_to_single_connection_without_range_support() {
     assert!(ranges[4].starts_with("bytes=0-"));
 }
 
+/// Was `file_info_failure_skips_md5_but_downloads`: a transient failure must
+/// not silently turn verification off. The item waits (queued) for the API.
 #[tokio::test]
-async fn file_info_failure_skips_md5_but_downloads() {
+async fn file_info_failure_holds_the_item_and_never_skips_md5() {
     let env = setup(conns(1)).await;
     let data = payload(30_000, 11);
     env.mock.state.add_file("1011", "noinfo.bin", data.clone());
@@ -298,9 +300,21 @@ async fn file_info_failure_skips_md5_but_downloads() {
     env.mock.state.fail_endpoint("file/info", 500, 100);
     env.add(vec![env.link("1011", "noinfo.bin", Some(30_000))], true)
         .await;
-    env.wait_state("1011", ItemState::Completed).await;
-    assert_eq!(std::fs::read(env.dest().join("noinfo.bin")).unwrap(), data);
+    let t = Instant::now();
+    while env.mock.state.count("file/info") < 3 {
+        assert!(t.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(env.mock.state.count("file/info"), 3, "3-tries cap");
+    assert_eq!(env.item_by_file("1011").state, ItemState::Queued);
+    assert_eq!(env.mock.state.count("file/download"), 0);
+    assert!(!env.core.get_api_status().available);
+    // Back to normal: the real hash is fetched and the corrupt file is caught.
+    env.mock.state.fail_endpoint("file/info", 500, 0);
+    env.core.resume_api();
+    let it = env.wait_state("1011", ItemState::Failed).await;
+    assert!(it.error.unwrap().contains("MD5 mismatch"));
 }
 
 #[tokio::test]

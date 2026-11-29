@@ -16,7 +16,7 @@ mod transfer;
 pub mod types;
 pub mod util;
 
-pub use crate::core::{Core, CoreConfig, Tuning};
+pub use crate::core::{Core, CoreConfig, RevealTarget, Tuning};
 pub use crate::extract::{Extractor, RealExtractor};
 pub use crate::session::{CredentialStore, MemoryCredentialStore, StoredCredentials};
 pub use crate::types::*;

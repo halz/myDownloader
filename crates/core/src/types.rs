@@ -100,6 +100,8 @@ pub struct DownloadItem {
     pub state: ItemState,
     pub error: Option<String>,
     pub speed: u64,
+    /// True once the finished file's MD5 matched the hash from the API.
+    pub verified: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -249,7 +251,7 @@ impl Settings {
             default_dest_dir,
             recent_dest_dirs: vec![],
             max_concurrent_downloads: 3,
-            connections_per_file: 4,
+            connections_per_file: 2,
             speed_limit_enabled: false,
             speed_limit_kib: 1024,
             auto_start: true,
@@ -318,6 +320,17 @@ pub struct AuthRequiredEvent {
     pub message: String,
 }
 
+/// While the Rapidgator API keeps failing the queue is put on hold; see
+/// `ApiStatus` in `types.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiStatus {
+    pub available: bool,
+    pub message: Option<String>,
+    /// Unix seconds of the next automatic attempt.
+    pub retry_at: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PackageCompletedEvent {
@@ -348,6 +361,8 @@ pub enum CoreEvent {
     ClipboardLinks(ClipboardLinksEvent),
     #[serde(rename = "account:changed")]
     AccountChanged(AccountState),
+    #[serde(rename = "api:status")]
+    ApiStatus(ApiStatus),
     #[serde(rename = "auth:required")]
     AuthRequired(AuthRequiredEvent),
 }
@@ -362,6 +377,7 @@ impl CoreEvent {
             CoreEvent::ExtractProgress(_) => "extract:progress",
             CoreEvent::ClipboardLinks(_) => "clipboard:links",
             CoreEvent::AccountChanged(_) => "account:changed",
+            CoreEvent::ApiStatus(_) => "api:status",
             CoreEvent::AuthRequired(_) => "auth:required",
         }
     }

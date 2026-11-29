@@ -49,6 +49,7 @@ pub struct ItemRow {
     pub info_done: bool,
     pub final_path: Option<String>,
     pub single_conn: bool,
+    pub verified: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +61,7 @@ pub struct SegRow {
     pub pos: u64,
 }
 
-const ITEM_COLS: &str = "id, package_id, file_id, url, name, relative_dir, size, downloaded, state, error, hash, info_done, final_path, single_conn";
+const ITEM_COLS: &str = "id, package_id, file_id, url, name, relative_dir, size, downloaded, state, error, hash, info_done, final_path, single_conn, verified";
 
 fn item_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ItemRow> {
     Ok(ItemRow {
@@ -78,6 +79,7 @@ fn item_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ItemRow> {
         info_done: r.get::<_, i64>(11)? != 0,
         final_path: r.get(12)?,
         single_conn: r.get::<_, i64>(13)? != 0,
+        verified: r.get::<_, i64>(14)? != 0,
     })
 }
 
@@ -151,6 +153,16 @@ impl Db {
                 PRIMARY KEY(item_id, idx));
              CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
+        // Columns added after the first release.
+        let has_verified: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('items') WHERE name='verified'")?
+            .exists([])?;
+        if !has_verified {
+            conn.execute(
+                "ALTER TABLE items ADD COLUMN verified INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         Ok(Db {
             conn: Mutex::new(conn),
         })
@@ -325,20 +337,64 @@ impl Db {
         })
     }
 
-    /// Conditional transition (used by user commands so they never clobber a
-    /// state a worker changed meanwhile).
-    pub fn transition(&self, id: i64, from: &[ItemState], to: ItemState) -> Result<bool> {
+    /// Moves every item of `ids` that is `queued` to `paused` in one
+    /// statement, so the scheduler can never start one of them in between.
+    pub fn pause_queued(&self, ids: &[i64]) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
         self.with(|c| {
-            let list = from
+            let list = ids
+                .iter()
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            c.execute(
+                &format!(
+                    "UPDATE items SET state='paused', error=NULL WHERE state='queued' AND id IN ({list})"
+                ),
+                [],
+            )
+        })
+    }
+
+    /// Several conditional transitions in one transaction.
+    pub fn transition_many(&self, ids: &[i64], from: &[ItemState], to: ItemState) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        self.with(|c| {
+            let states = from
                 .iter()
                 .map(|s| format!("'{}'", s.as_str()))
                 .collect::<Vec<_>>()
                 .join(",");
-            let n = c.execute(
-                &format!("UPDATE items SET state=?2, error=NULL WHERE id=?1 AND state IN ({list})"),
-                params![id, to.as_str()],
-            )?;
-            Ok(n > 0)
+            let list = ids
+                .iter()
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            c.execute(
+                &format!(
+                    "UPDATE items SET state=?1, error=NULL WHERE state IN ({states}) AND id IN ({list})"
+                ),
+                params![to.as_str()],
+            )
+        })
+    }
+
+    pub fn set_verified(&self, id: i64) -> Result<()> {
+        self.with(|c| {
+            c.execute("UPDATE items SET verified=1 WHERE id=?1", [id])
+                .map(|_| ())
+        })
+    }
+
+    /// Forget name/hash knowledge so the next run asks `file/info` again.
+    pub fn reset_info(&self, id: i64) -> Result<()> {
+        self.with(|c| {
+            c.execute("UPDATE items SET hash='', info_done=0 WHERE id=?1", [id])
+                .map(|_| ())
         })
     }
 

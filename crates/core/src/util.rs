@@ -152,6 +152,32 @@ pub fn is_within(path: &Path, root: &Path) -> bool {
             .all(|c| !matches!(c, Component::ParentDir | Component::CurDir))
 }
 
+/// Replaces every `http(s)://...` in `s` with a placeholder. Network errors
+/// quote the request URL; for downloads that URL is a temporary secret that
+/// must not end up in the database, the UI or logs.
+pub fn redact_urls(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let pos = match (lower.find("http://"), lower.find("https://")) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let Some(i) = pos else {
+            out.push_str(rest);
+            return out;
+        };
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')'))
+            .unwrap_or(tail.len());
+        out.push_str("[link removed]");
+        rest = &tail[end..];
+    }
+}
+
 pub fn fmt_bytes(n: u64) -> String {
     const U: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut v = n as f64;
@@ -186,6 +212,19 @@ mod tests {
         assert!(p.starts_with("/dl"));
         assert!(p.components().all(|c| c != Component::ParentDir));
         assert_eq!(p, Path::new("/dl/etc/C_/x/.._passwd"));
+    }
+
+    #[test]
+    fn urls_are_redacted() {
+        let e = "error sending request for url (https://dl.example.net/abc/SECRET?k=1): connection refused";
+        let r = redact_urls(e);
+        assert!(!r.contains("SECRET") && !r.contains("example"), "{r}");
+        assert!(r.contains("connection refused"));
+        assert_eq!(redact_urls("no link, 日本語"), "no link, 日本語");
+        assert_eq!(
+            redact_urls("a http://x/y b HTTPS://z/w"),
+            "a [link removed] b [link removed]"
+        );
     }
 
     #[test]

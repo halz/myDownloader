@@ -275,7 +275,7 @@ fn short_err(e: &reqwest::Error) -> String {
         s.push_str(&x.to_string());
         src = x.source();
     }
-    s
+    crate::util::redact_urls(&s)
 }
 
 #[derive(Deserialize)]

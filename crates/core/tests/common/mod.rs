@@ -15,6 +15,19 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Decrements `a` unless it is zero; true when it did. (A compare-exchange
+/// loop: `fetch_update` is deprecated on newer toolchains.)
+pub fn take_one(a: &AtomicUsize) -> bool {
+    let mut cur = a.load(Ordering::SeqCst);
+    while cur > 0 {
+        match a.compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(v) => cur = v,
+        }
+    }
+    false
+}
+
 pub fn md5_hex(data: &[u8]) -> String {
     let mut h = Md5::new();
     h.update(data);
@@ -270,11 +283,7 @@ async fn dl(
         .lock()
         .unwrap()
         .push(range.clone().unwrap_or_else(|| "-".into()));
-    if st
-        .reject_next_dl
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
-        .is_ok()
-    {
+    if take_one(&st.reject_next_dl) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let Some(file) = st.files.lock().unwrap().get(&id).cloned() else {
@@ -294,16 +303,12 @@ async fn dl(
         }
         _ => (0, total, false),
     };
-    let drop_at: Option<usize> = if st.drop_after.load(Ordering::SeqCst) >= 0
-        && st
-            .drop_times
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
-            .is_ok()
-    {
-        Some(st.drop_after.load(Ordering::SeqCst) as usize)
-    } else {
-        None
-    };
+    let drop_at: Option<usize> =
+        if st.drop_after.load(Ordering::SeqCst) >= 0 && take_one(&st.drop_times) {
+            Some(st.drop_after.load(Ordering::SeqCst) as usize)
+        } else {
+            None
+        };
     let delay = st.chunk_delay_ms.load(Ordering::SeqCst);
     let data = Arc::new(file.data);
     let n = st.dl_active.fetch_add(1, Ordering::SeqCst) + 1;
@@ -357,12 +362,30 @@ async fn dl(
     r.body(Body::from_stream(stream)).unwrap()
 }
 
+/// `/ctl/fail/<http>/<times>/<endpoint>` makes an endpoint answer with that
+/// HTTP status for the next `times` requests; `/ctl/count/<endpoint>` returns
+/// how many requests it has received. Lets an end-to-end script cause and end
+/// an outage in the running mock.
+async fn ctl_fail(
+    State(st): State<Arc<MockState>>,
+    Path((code, times, ep)): Path<(u16, usize, String)>,
+) -> String {
+    st.fail_endpoint(&ep, code, times);
+    "ok".into()
+}
+
+async fn ctl_count(State(st): State<Arc<MockState>>, Path(ep): Path<String>) -> String {
+    st.count(&ep).to_string()
+}
+
 pub async fn start_mock() -> Mock {
     let state = Arc::new(MockState::default());
     state.drop_after.store(-1, Ordering::SeqCst);
     let app = Router::new()
         .route("/api/v2/{*ep}", post(api))
         .route("/dl/{nonce}/{id}", get(dl))
+        .route("/ctl/fail/{code}/{times}/{*ep}", get(ctl_fail))
+        .route("/ctl/count/{*ep}", get(ctl_count))
         .with_state(state.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
@@ -490,6 +513,7 @@ pub fn tuning(min_segment: u64) -> Tuning {
         checkpoint_interval: Duration::from_millis(80),
         min_segment_size: min_segment,
         max_download_delay: Duration::from_secs(2),
+        hold_backoff: vec![Duration::from_millis(400), Duration::from_millis(800)],
     }
 }
 

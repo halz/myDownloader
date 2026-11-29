@@ -56,29 +56,62 @@ fn main_window_focused(app: &AppHandle) -> bool {
         .unwrap_or(false)
 }
 
+/// One poll decision, shielded: a panic while looking at clipboard text
+/// (arbitrary user content) is logged and counts as "nothing to publish",
+/// never as the end of the monitor.
+fn safe_tick(
+    tracker: &mut Tracker,
+    enabled: bool,
+    text: Option<String>,
+    focused: bool,
+) -> Option<String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tracker.tick(enabled, text, focused)
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("myDownloader: clipboard check failed unexpectedly; skipping this content");
+        None
+    })
+}
+
+async fn poll_loop(app: AppHandle, core: Core) {
+    let mut tracker = Tracker::default();
+    let mut interval = tokio::time::interval(POLL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        let enabled = core.get_settings().clipboard_monitor;
+        let text = if enabled {
+            // Off the main thread: reading can block on Linux.
+            let handle = app.clone();
+            tauri::async_runtime::spawn_blocking(move || handle.clipboard().read_text().ok())
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let focused = main_window_focused(&app);
+        if let Some(text) = safe_tick(&mut tracker, enabled, text, focused) {
+            core.emit(CoreEvent::ClipboardLinks(ClipboardLinksEvent { text }));
+        }
+    }
+}
+
 /// Spawns the polling task. It follows the setting on every tick, so there is
-/// nothing to start or stop explicitly. It never touches window focus.
+/// nothing to start or stop explicitly. It never touches window focus. If the
+/// loop ever dies from a panic it is logged and started again: the monitor
+/// must not end silently.
 pub fn spawn(app: AppHandle, core: Core) {
     tauri::async_runtime::spawn(async move {
-        let mut tracker = Tracker::default();
-        let mut interval = tokio::time::interval(POLL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            interval.tick().await;
-            let enabled = core.get_settings().clipboard_monitor;
-            let text = if enabled {
-                // Off the main thread: reading can block on Linux.
-                let handle = app.clone();
-                tauri::async_runtime::spawn_blocking(move || handle.clipboard().read_text().ok())
-                    .await
-                    .ok()
-                    .flatten()
-            } else {
-                None
-            };
-            let focused = main_window_focused(&app);
-            if let Some(text) = tracker.tick(enabled, text, focused) {
-                core.emit(CoreEvent::ClipboardLinks(ClipboardLinksEvent { text }));
+            let run = tauri::async_runtime::spawn(poll_loop(app.clone(), core.clone()));
+            match run.await {
+                Ok(()) => break,
+                Err(e) => {
+                    eprintln!("myDownloader: clipboard monitor crashed ({e}); restarting");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
             }
         }
     });
@@ -140,6 +173,16 @@ mod tests {
         let mut k = Tracker::default();
         k.tick(true, t("a"), false);
         assert_eq!(k.tick(true, t(LINK), true), t(LINK));
+    }
+
+    #[test]
+    fn japanese_text_around_a_link_is_published_and_never_panics() {
+        let mut k = Tracker::default();
+        k.tick(true, t("a"), false);
+        let jp = "こちら→https://rapidgator.net/file/12345/a.rar.htmlです。次のリンク";
+        assert_eq!(safe_tick(&mut k, true, t(jp), false), t(jp));
+        let jp2 = "https://rapidgator.net/folder/777/旅行";
+        assert_eq!(safe_tick(&mut k, true, t(jp2), false), t(jp2));
     }
 
     #[test]

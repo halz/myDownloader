@@ -133,7 +133,45 @@ fn chain(e: &dyn std::error::Error) -> String {
         s.push_str(&x.to_string());
         src = x.source();
     }
-    s
+    // The request URL of a download is a temporary secret: never keep it.
+    crate::util::redact_urls(&s)
+}
+
+/// File that holds the bytes of the segment starting at `start`. The first
+/// segment is the `.part` file itself; every other one has its own file next
+/// to it (`.part.<start>`). Writing every segment from offset 0 of its own
+/// file avoids sparse, far-offset writes into one big file, which make
+/// Windows (NTFS, exFAT) zero-fill everything before the write position
+/// (minutes for a 20 GB file) and so would stall pause and shutdown.
+/// The segments are joined into the `.part` file once all are complete.
+pub fn seg_path(part: &std::path::Path, start: u64) -> PathBuf {
+    if start == 0 {
+        part.to_path_buf()
+    } else {
+        let mut s = part.as_os_str().to_owned();
+        s.push(format!(".{start}"));
+        PathBuf::from(s)
+    }
+}
+
+/// Removes `<part>` and every `<part>.<digits>` segment file.
+pub fn remove_part_files(part: &std::path::Path) {
+    let _ = std::fs::remove_file(part);
+    let (Some(dir), Some(name)) = (part.parent(), part.file_name()) else {
+        return;
+    };
+    let prefix = format!("{}.", name.to_string_lossy());
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if let Some(rest) = n.strip_prefix(&prefix) {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
 }
 
 /// Parses `bytes a-b/total`.
@@ -213,16 +251,19 @@ async fn run_segment(
         s => return TransferEnd::Fatal(format!("Unexpected HTTP status {s}")),
     }
 
+    let path = seg_path(&p.part, seg.start);
     let mut file = match tokio::fs::OpenOptions::new()
         .write(true)
-        .open(&p.part)
+        .create(true)
+        .truncate(false)
+        .open(&path)
         .await
     {
         Ok(f) => f,
-        Err(e) => return TransferEnd::Fatal(format!("Cannot write {}: {e}", p.part.display())),
+        Err(e) => return TransferEnd::Fatal(format!("Cannot write {}: {e}", path.display())),
     };
-    if let Err(e) = file.seek(SeekFrom::Start(from)).await {
-        return TransferEnd::Fatal(format!("Cannot seek in {}: {e}", p.part.display()));
+    if let Err(e) = file.seek(SeekFrom::Start(from - seg.start)).await {
+        return TransferEnd::Fatal(format!("Cannot seek in {}: {e}", path.display()));
     }
     macro_rules! commit {
         () => {{

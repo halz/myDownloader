@@ -74,12 +74,47 @@ pub struct Core {
 
 type R<T> = std::result::Result<T, String>;
 
-fn norm_dest(dest: &str) -> R<String> {
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
+/// A download folder must be an absolute path: a relative one would be
+/// resolved against the process's working directory, which is arbitrary for
+/// a desktop app. A leading `~` is expanded to the home directory.
+fn expand_dest(dest: &str, home: Option<&Path>) -> R<String> {
     let d = dest.trim();
     if d.is_empty() {
         return Err("Please choose a download folder".into());
     }
-    Ok(d.to_string())
+    let expanded: PathBuf = match d {
+        "~" => home.map(Path::to_path_buf),
+        _ => d
+            .strip_prefix("~/")
+            .or_else(|| d.strip_prefix("~\\"))
+            .map(|rest| home.map(|h| h.join(rest.trim_start_matches(['/', '\\']))))
+            .unwrap_or_else(|| Some(PathBuf::from(d))),
+    }
+    .ok_or_else(|| {
+        "Cannot expand \"~\": the home folder is unknown. Please type the full path.".to_string()
+    })?;
+    if !expanded.is_absolute() {
+        return Err(format!(
+            "The download folder must be a full path (for example {}), not \"{d}\".",
+            if cfg!(windows) {
+                "C:\\Downloads"
+            } else {
+                "/home/you/Downloads"
+            }
+        ));
+    }
+    Ok(expanded.to_string_lossy().into_owned())
+}
+
+fn norm_dest(dest: &str) -> R<String> {
+    expand_dest(dest, home_dir().as_deref())
 }
 
 fn file_url(id: &str) -> String {
@@ -114,6 +149,25 @@ fn join_rel(parent: &str, name: &str) -> String {
     }
 }
 
+const MAX_FOLDER_CALLS: u32 = 5000;
+const MAX_FOLDER_DEPTH: u32 = 30;
+
+/// Where an item is shown in the OS file manager.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevealTarget {
+    /// Select this file.
+    File(PathBuf),
+    /// Open this folder.
+    Dir(PathBuf),
+}
+
+fn existing_dir(dir: &Path) -> R<PathBuf> {
+    dir.ancestors()
+        .find(|d| d.is_dir())
+        .map(Path::to_path_buf)
+        .ok_or_else(|| format!("The folder {} does not exist", dir.display()))
+}
+
 struct FolderFile {
     rel_dir: String,
     file: FileNode,
@@ -138,7 +192,12 @@ impl Core {
                 backoff: cfg.tuning.api_backoff,
             },
         ));
-        let session = Arc::new(Session::new(api, cfg.credentials.clone(), events.clone()));
+        let session = Arc::new(Session::new(
+            api,
+            cfg.credentials.clone(),
+            events.clone(),
+            db.clone(),
+        ));
 
         // Settings: stored values over defaults.
         let defaults = Settings::with_defaults(cfg.default_dest_dir.to_string_lossy().into_owned());
@@ -375,21 +434,43 @@ impl Core {
     /// All files below a folder (all pages, recursively). The folder's own
     /// name is the first component of every `rel_dir`.
     async fn walk_folder(&self, root_id: &str) -> std::result::Result<Vec<FolderFile>, ApiError> {
+        self.walk_folder_limited(root_id, MAX_FOLDER_CALLS, MAX_FOLDER_DEPTH)
+            .await
+    }
+
+    async fn walk_folder_limited(
+        &self,
+        root_id: &str,
+        max_calls: u32,
+        max_depth: u32,
+    ) -> std::result::Result<Vec<FolderFile>, ApiError> {
+        let too_big = || {
+            ApiError::new(
+                ApiErrorKind::Api,
+                0,
+                format!(
+                    "This folder is too large to list completely (more than {max_calls} requests or {max_depth} levels deep). Nothing was added; download its subfolders separately."
+                ),
+            )
+        };
         let mut out = vec![];
         let mut queue: VecDeque<(String, String, u32)> = VecDeque::new();
         queue.push_back((root_id.to_string(), String::new(), 0));
         let mut visited: HashSet<String> = HashSet::new();
-        let mut calls = 0;
+        let mut calls = 0u32;
         while let Some((fid, parent_rel, depth)) = queue.pop_front() {
-            if !visited.insert(fid.clone()) || depth > 30 {
+            if !visited.insert(fid.clone()) {
                 continue;
+            }
+            if depth > max_depth {
+                return Err(too_big());
             }
             let mut page = 1u32;
             let mut my_rel: Option<String> = None;
             loop {
                 calls += 1;
-                if calls > 5000 {
-                    return Ok(out);
+                if calls > max_calls {
+                    return Err(too_big());
                 }
                 let fc = self
                     .inner
@@ -494,8 +575,11 @@ impl Core {
         Ok(self.eng().list_packages()?)
     }
 
+    /// Queues paused and failed items.
     pub fn start_items(&self, ids: &[i64]) -> R<()> {
-        Ok(self.eng().start_items(ids, &[ItemState::Paused])?)
+        Ok(self
+            .eng()
+            .start_items(ids, &[ItemState::Paused, ItemState::Failed])?)
     }
 
     pub async fn pause_items(&self, ids: &[i64]) -> R<()> {
@@ -514,6 +598,16 @@ impl Core {
         Ok(self.eng().remove_packages(ids, delete_files).await?)
     }
 
+    pub fn get_api_status(&self) -> ApiStatus {
+        self.eng().api_status()
+    }
+
+    /// Ends an API hold now; the next item probes the API.
+    pub fn resume_api(&self) -> ApiStatus {
+        self.eng().resume_api()
+    }
+
+    /// Queues every paused and failed item and lifts an API hold.
     pub fn start_all(&self) -> R<()> {
         Ok(self.eng().start_all()?)
     }
@@ -524,6 +618,40 @@ impl Core {
 
     pub fn clear_completed(&self) -> R<()> {
         Ok(self.eng().clear_completed()?)
+    }
+
+    /// What to show in the file manager for an item: the finished file when
+    /// it exists, otherwise the folder it is (or will be) downloaded into.
+    /// Never creates anything: a folder that does not exist yet is replaced
+    /// by its nearest existing parent.
+    pub fn reveal_target(&self, id: i64) -> R<RevealTarget> {
+        let db = &self.inner.db;
+        let item = db.get_item(id)?.ok_or("This item no longer exists")?;
+        let pkg = db
+            .get_package(item.package_id)?
+            .ok_or("This package no longer exists")?;
+        let path = match &item.final_path {
+            Some(p) => PathBuf::from(p),
+            None => {
+                crate::util::safe_join(Path::new(&pkg.dest_dir), &item.relative_dir, &item.name)
+            }
+        };
+        if item.state == ItemState::Completed && path.is_file() {
+            return Ok(RevealTarget::File(path));
+        }
+        let dir = path.parent().unwrap_or(Path::new(&pkg.dest_dir));
+        Ok(RevealTarget::Dir(existing_dir(dir)?))
+    }
+
+    /// A package's destination folder (nearest existing parent when it has
+    /// not been created yet).
+    pub fn package_dir(&self, package_id: i64) -> R<PathBuf> {
+        let pkg = self
+            .inner
+            .db
+            .get_package(package_id)?
+            .ok_or("This package no longer exists")?;
+        existing_dir(Path::new(&pkg.dest_dir))
     }
 
     /// Starts extraction in the background; progress arrives as
@@ -641,6 +769,8 @@ impl Core {
         let mut s = settings.normalized();
         if s.default_dest_dir.trim().is_empty() {
             s.default_dest_dir = self.eng().settings().default_dest_dir;
+        } else {
+            s.default_dest_dir = norm_dest(&s.default_dest_dir)?;
         }
         self.persist_settings(&s)?;
         self.inner.api_log.set_enabled(s.api_log);
@@ -669,4 +799,28 @@ fn load_settings(db: &Db, defaults: &Settings) -> Settings {
     serde_json::from_value::<Settings>(v)
         .unwrap_or_else(|_| defaults.clone())
         .normalized()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn destination_must_be_absolute() {
+        let home = Path::new("/home/u");
+        assert_eq!(expand_dest(" /data/dl ", Some(home)).unwrap(), "/data/dl");
+        assert_eq!(
+            expand_dest("~/Downloads/x", Some(home)).unwrap(),
+            "/home/u/Downloads/x"
+        );
+        assert_eq!(expand_dest("~", Some(home)).unwrap(), "/home/u");
+        assert!(expand_dest("Downloads", Some(home))
+            .unwrap_err()
+            .contains("full path"));
+        assert!(expand_dest("./dl", Some(home)).is_err());
+        assert!(expand_dest("../dl", Some(home)).is_err());
+        assert!(expand_dest("~other/dl", Some(home)).is_err());
+        assert!(expand_dest("~/dl", None).unwrap_err().contains("home"));
+        assert!(expand_dest("  ", Some(home)).is_err());
+    }
 }
