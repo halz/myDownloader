@@ -173,6 +173,9 @@ pub struct CheckedLink {
     pub source_url: Option<String>,
     pub title_key: Option<TitleKey>,
     pub exists_locally: bool,
+    /// The `url` of the earlier link of this result that is the same volume
+    /// of the same work (and is the one kept), or null.
+    pub duplicate_of: Option<String>,
 }
 
 /// What a file "is", independent of how it is named.
@@ -581,6 +584,9 @@ pub struct WatchesAddedEvent {
     pub watch_id: i64,
     pub title: String,
     pub count: u32,
+    /// Links of the same check that were held back (already existing, or a
+    /// duplicate volume).
+    pub skipped: u32,
 }
 
 impl CoreEvent {
@@ -635,4 +641,36 @@ impl Default for EventBus {
     fn default() -> Self {
         Self::new()
     }
+}
+
+// ---------------------------------------------------------- batch rename
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameOptions {
+    pub find: String,
+    pub replace: String,
+    pub regex: bool,
+    pub case_sensitive: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RenameStatus {
+    Ok,
+    Unchanged,
+    Conflict,
+    Invalid,
+    Busy,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameRow {
+    pub id: i64,
+    pub old_name: String,
+    pub new_name: String,
+    pub status: RenameStatus,
+    pub error: Option<String>,
 }

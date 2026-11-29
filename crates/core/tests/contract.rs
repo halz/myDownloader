@@ -200,6 +200,8 @@ async fn new_dtos_match_types_ts() {
     let s = serde_json::to_value(env.core.get_settings()).unwrap();
     for k in [
         "skipExisting",
+        "skipDuplicateVolumes",
+        "packageSubfolder",
         "packageNameFromPageTitle",
         "groupByWorkTitle",
         "folderRules",
@@ -208,6 +210,8 @@ async fn new_dtos_match_types_ts() {
         assert!(s.get(k).is_some(), "settings.{k}");
     }
     assert_eq!(s["skipExisting"], true);
+    assert_eq!(s["skipDuplicateVolumes"], true);
+    assert_eq!(s["packageSubfolder"], true);
     assert_eq!(s["packageNameFromPageTitle"], true);
     assert_eq!(s["groupByWorkTitle"], false);
     assert_eq!(s["folderRules"], json!([]));
@@ -270,6 +274,7 @@ async fn new_dtos_match_types_ts() {
             ..Default::default()
         }),
         exists_locally: true,
+        duplicate_of: None,
     };
     let lj = serde_json::to_value(&l).unwrap();
     assert_eq!(
@@ -284,7 +289,8 @@ async fn new_dtos_match_types_ts() {
             "error",
             "sourceUrl",
             "titleKey",
-            "existsLocally"
+            "existsLocally",
+            "duplicateOf"
         ])
     );
     assert_eq!(
@@ -361,11 +367,12 @@ async fn new_dtos_match_types_ts() {
         watch_id: 3,
         title: "T".into(),
         count: 2,
+        skipped: 1,
     });
     assert_eq!(added.name(), "watches:added");
     assert_eq!(
         added.payload(),
-        json!({"watchId": 3, "title": "T", "count": 2})
+        json!({"watchId": 3, "title": "T", "count": 2, "skipped": 1})
     );
     assert_eq!(CoreEvent::WatchesChanged.name(), "watches:changed");
     assert!(CoreEvent::WatchesChanged.payload().is_null());

@@ -897,6 +897,44 @@ pub fn contains_key(
     k: &TitleKey,
     size: Option<u64>,
 ) -> bool {
+    contains_key_with(set, k, size, false)
+}
+
+/// A key with a clear volume number and a title that says what the book is:
+/// the only kind of name for which two different brackets in front are taken
+/// as two services' names for one book (see [`contains_key_with`]).
+pub fn is_clear_volume(k: &TitleKey) -> bool {
+    is_meaningful(k)
+        && !is_weak(k)
+        && k.volume.bytes().any(|b| b.is_ascii_digit())
+}
+
+/// What makes two links the same volume of the same work whatever bracket
+/// (`[Service]`) is in front: the folded title, the volume, the split part
+/// and the `(n)` counter. `None` unless the name has a clear volume and a
+/// title that is neither generic nor weak.
+pub fn duplicate_signature(k: &TitleKey) -> Option<String> {
+    if !is_clear_volume(k) {
+        return None;
+    }
+    let (_, c) = split_variant(&k.variant);
+    Some(format!(
+        "{}\u{1}{}\u{1}{}\u{1}{}",
+        fold(&k.title),
+        canon_volume(&k.volume),
+        canon_part(&k.part),
+        c
+    ))
+}
+
+/// [`contains_key`]; with `loose` a different bracket in front on both sides
+/// no longer keeps two names apart, but only for a [`is_clear_volume`] key.
+pub fn contains_key_with(
+    set: &std::collections::HashSet<KeyId>,
+    k: &TitleKey,
+    size: Option<u64>,
+    loose: bool,
+) -> bool {
     if !is_meaningful(k) {
         return false;
     }
@@ -908,7 +946,12 @@ pub fn contains_key(
         if v.is_empty() {
             vec![(String::new(), false), ("*".to_string(), needs)]
         } else {
-            vec![(v.to_string(), false), (String::new(), needs)]
+            let mut out = vec![(v.to_string(), false), (String::new(), needs)];
+            if loose && is_clear_volume(k) {
+                // a file with some other bracket in front
+                out.push(("*".to_string(), false));
+            }
+            out
         }
     };
     for (ps, pn) in cands(p, needs_for_prefix) {

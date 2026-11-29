@@ -357,6 +357,7 @@ impl Core {
                     .map(|p| p.title.clone())
                     .unwrap_or_else(|| w.title.clone()),
                 count: progress.added,
+                skipped: progress.skipped,
             }));
         }
         res
@@ -471,6 +472,7 @@ impl Core {
                         source_url: Some(w.url.clone()),
                         title_key: None,
                         exists_locally: false,
+                duplicate_of: None,
                     }),
                     _ => unanswered = true,
                 }
@@ -479,8 +481,18 @@ impl Core {
                 .await;
             let mut to_queue: Vec<NewLink> = vec![];
             let mut held: Vec<SkippedRow> = vec![];
+            let pending = progress
+                .pending
+                .get_or_insert_with(|| self.pending_signatures())
+                .clone();
             for l in &online {
-                if settings.skip_existing && l.exists_locally {
+                let sig = self.link_signature(l, &settings);
+                let dup = l.duplicate_of.is_some()
+                    || sig
+                        .as_ref()
+                        .is_some_and(|s| progress.kept.contains(s) || pending.contains(s));
+                if (settings.skip_existing && l.exists_locally) || dup {
+                    progress.skipped += 1;
                     held.push(SkippedRow {
                         file_id: l.file_id.clone(),
                         url: l.url.clone(),
@@ -488,6 +500,9 @@ impl Core {
                         size: l.size,
                     });
                 } else {
+                    if let Some(s) = sig {
+                        progress.kept.insert(s);
+                    }
                     rec.push((format!("f:{}", l.file_id), "queued"));
                     to_queue.push(new_link(l, &w.url));
                 }
@@ -545,13 +560,34 @@ impl Core {
                 source_url: Some(w.url.clone()),
                 title_key: None,
                 exists_locally: false,
+                duplicate_of: None,
             })
             .collect();
         self.annotate_with(idx, &mut links, Some(&w.dest_dir)).await;
-        let released: Vec<&CheckedLink> = links
-            .iter()
-            .filter(|l| !(settings.skip_existing && l.exists_locally))
-            .collect();
+        // Still held: the book is there, or another copy of it is already
+        // queued (a held link is released only when nothing stands in for it).
+        let pending = progress
+            .pending
+            .get_or_insert_with(|| self.pending_signatures())
+            .clone();
+        let mut released: Vec<&CheckedLink> = vec![];
+        for l in &links {
+            if settings.skip_existing && l.exists_locally {
+                continue;
+            }
+            let sig = self.link_signature(l, settings);
+            let dup = l.duplicate_of.is_some()
+                || sig
+                    .as_ref()
+                    .is_some_and(|s| progress.kept.contains(s) || pending.contains(s));
+            if dup {
+                continue;
+            }
+            if let Some(s) = sig {
+                progress.kept.insert(s);
+            }
+            released.push(l);
+        }
         if released.is_empty() {
             return Ok(());
         }
@@ -563,6 +599,32 @@ impl Core {
             .collect();
         db.upsert_watch_links(w.id, &rec, now)?;
         Ok(())
+    }
+
+    /// The duplicate signature of a link (`None` with the setting off, or for
+    /// a name that is not a clear volume of a clear title).
+    fn link_signature(&self, l: &CheckedLink, settings: &Settings) -> Option<String> {
+        if !settings.skip_duplicate_volumes {
+            return None;
+        }
+        l.title_key
+            .as_ref()
+            .and_then(crate::titlekey::duplicate_signature)
+    }
+
+    /// Signatures of the volumes in the download list that are still on their
+    /// way (queued, paused, running); failed ones stand in for nothing.
+    fn pending_signatures(&self) -> HashSet<String> {
+        self.inner
+            .db
+            .all_items()
+            .unwrap_or_default()
+            .into_iter()
+            // (a finished one whose file is there counts as existing)
+            .filter(|i| !matches!(i.state, ItemState::Failed | ItemState::Completed))
+            .filter_map(|i| crate::titlekey::title_key(&i.name))
+            .filter_map(|k| crate::titlekey::duplicate_signature(&k))
+            .collect()
     }
 
     /// Adds links to this check's package (created on first use).
@@ -620,6 +682,13 @@ struct Progress {
     /// This check's package, once one was needed.
     package: Option<i64>,
     added: u32,
+    /// Links held back in this check (existing, or a duplicate volume).
+    skipped: u32,
+    /// Duplicate signatures of the links queued in this check: the first of
+    /// a group is kept, the others are held.
+    kept: HashSet<String>,
+    /// Duplicate signatures of what is in the download list already.
+    pending: Option<HashSet<String>>,
 }
 
 fn new_link(l: &CheckedLink, source: &str) -> NewLink {

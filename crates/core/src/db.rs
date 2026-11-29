@@ -73,6 +73,12 @@ pub struct ItemRow {
     /// (`<size>:<md5>`), '' until then. A file found at the planned name is
     /// taken for the moved book only when it matches.
     pub ai_src: String,
+    /// The user renamed this item before it started: keep the name when the
+    /// API reports another one.
+    pub name_locked: bool,
+    /// While a finished file is being renamed on disk: the path it is going
+    /// to ('' otherwise). Makes the rename finish (or undo) after a crash.
+    pub rename_to: String,
 }
 
 #[derive(Debug, Clone)]
@@ -110,7 +116,7 @@ pub struct SegRow {
     pub pos: u64,
 }
 
-const ITEM_COLS: &str = "id, package_id, file_id, url, name, relative_dir, size, downloaded, state, error, hash, info_done, final_path, single_conn, verified, dest_dir, ai_state, ai_error, source_url, ai_job, ai_target, ai_info, ai_src";
+const ITEM_COLS: &str = "id, package_id, file_id, url, name, relative_dir, size, downloaded, state, error, hash, info_done, final_path, single_conn, verified, dest_dir, ai_state, ai_error, source_url, ai_job, ai_target, ai_info, ai_src, name_locked, rename_to";
 
 fn item_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ItemRow> {
     Ok(ItemRow {
@@ -137,6 +143,8 @@ fn item_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ItemRow> {
         ai_target: r.get(20)?,
         ai_info: r.get(21)?,
         ai_src: r.get(22)?,
+        name_locked: r.get::<_, i64>(23)? != 0,
+        rename_to: r.get(24)?,
     })
 }
 
@@ -282,6 +290,8 @@ impl Db {
             ("ai_target", "TEXT NOT NULL DEFAULT ''"),
             ("ai_info", "TEXT"),
             ("ai_src", "TEXT NOT NULL DEFAULT ''"),
+            ("name_locked", "INTEGER NOT NULL DEFAULT 0"),
+            ("rename_to", "TEXT NOT NULL DEFAULT ''"),
         ] {
             let has: bool = conn
                 .prepare("SELECT 1 FROM pragma_table_info('items') WHERE name=?1")?
@@ -793,6 +803,45 @@ impl Db {
             let mut st = c.prepare("SELECT path FROM ai_tmp")?;
             let rows = st.query_map([], |r| r.get(0))?;
             rows.collect()
+        })
+    }
+
+    /// An item that has not started gets another name (kept when the API
+    /// reports its own); its reserved path, if any, is forgotten.
+    pub fn rename_unstarted(&self, id: i64, name: &str) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE items SET name=?2, name_locked=1, final_path=NULL WHERE id=?1",
+                params![id, name],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// A finished file is about to be renamed on disk to `to`.
+    pub fn rename_begin(&self, id: i64, to: &str) -> Result<()> {
+        self.with(|c| {
+            c.execute("UPDATE items SET rename_to=?2 WHERE id=?1", params![id, to])
+                .map(|_| ())
+        })
+    }
+
+    /// The file is at its new path: name and path change together.
+    pub fn rename_finish(&self, id: i64, name: &str, final_path: &str) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE items SET name=?2, final_path=?3, rename_to='' WHERE id=?1",
+                params![id, name, final_path],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// The rename did not happen.
+    pub fn rename_clear(&self, id: i64) -> Result<()> {
+        self.with(|c| {
+            c.execute("UPDATE items SET rename_to='' WHERE id=?1", [id])
+                .map(|_| ())
         })
     }
 

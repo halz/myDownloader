@@ -9,7 +9,9 @@ use crate::extract::{Extractor, RealExtractor};
 use crate::links::{extract_links, ParsedLink};
 use crate::pages::{fetch_page, page_urls, PageClient, PageOutcome};
 use crate::session::{CredentialStore, Session};
-use crate::titlekey::{contains_key, insert_key, title_key, KeyId};
+use crate::titlekey::{
+    contains_key_with, duplicate_signature, insert_key, title_key, KeyId,
+};
 use crate::types::*;
 use crate::util::now_secs;
 use std::collections::{HashSet, VecDeque};
@@ -521,6 +523,7 @@ impl Core {
                                 source_url: source.clone(),
                                 title_key: None,
                                 exists_locally: false,
+                duplicate_of: None,
                             }));
                         }
                     }
@@ -536,6 +539,7 @@ impl Core {
                         source_url: source,
                         title_key: None,
                         exists_locally: false,
+                duplicate_of: None,
                     })),
                 },
             }
@@ -570,6 +574,7 @@ impl Core {
                     source_url: p.source.clone(),
                     title_key: None,
                     exists_locally: false,
+                duplicate_of: None,
                 };
                 match &res {
                     Err(e) if e.is_session_error() => return Err(e.details.clone()),
@@ -670,11 +675,14 @@ impl Core {
         for (l, dirs) in links.iter_mut().zip(dirs_of) {
             let Some(k) = &l.title_key else { continue };
             let size = l.size;
-            l.exists_locally = dirs
-                .iter()
-                .any(|d| idx.trees.get(d).is_some_and(|t| contains_key(t, k, size)))
-                || contains_key(extra, k, size);
+            let loose = settings.skip_duplicate_volumes;
+            l.exists_locally = dirs.iter().any(|d| {
+                idx.trees
+                    .get(d)
+                    .is_some_and(|t| contains_key_with(t, k, size, loose))
+            }) || contains_key_with(extra, k, size, loose);
         }
+        mark_duplicates(links, settings.skip_duplicate_volumes);
     }
 
     /// With `skipExisting`: keys of the finished downloads whose file is
@@ -729,6 +737,7 @@ impl Core {
         let dest = norm_dest(dest_dir)?;
         let settings = self.eng().settings();
         let extra = self.extra_known_keys(&settings).await;
+        let loose = settings.skip_duplicate_volumes;
         let d = PathBuf::from(dest);
         let have = tokio::task::spawn_blocking(move || crate::existing::collect_keys(&d))
             .await
@@ -736,7 +745,9 @@ impl Core {
         Ok(keys
             .iter()
             // No size is known here: a weak title is never "existing".
-            .map(|k| contains_key(&have, k, None) || contains_key(&extra, k, None))
+            .map(|k| {
+                contains_key_with(&have, k, None, loose) || contains_key_with(&extra, k, None, loose)
+            })
             .collect())
     }
 
@@ -1272,6 +1283,45 @@ fn merge_json(base: &mut serde_json::Value, over: serde_json::Value) {
             }
         }
         (b, o) => *b = o,
+    }
+}
+
+/// Marks the links that are another copy of an earlier link of the same
+/// result: the same work, volume and split part (whatever bracket such as
+/// `[Service]` is in front). The first one that is online is kept, every
+/// other one points at its `url`. A copy of a link that exists locally exists
+/// locally too.
+pub(crate) fn mark_duplicates(links: &mut [CheckedLink], on: bool) {
+    for l in links.iter_mut() {
+        l.duplicate_of = None;
+    }
+    if !on {
+        return;
+    }
+    let sigs: Vec<Option<String>> = links
+        .iter()
+        .map(|l| l.title_key.as_ref().and_then(duplicate_signature))
+        .collect();
+    let mut keeper: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (i, l) in links.iter().enumerate() {
+        if let Some(sig) = &sigs[i] {
+            if l.status == LinkStatus::Online {
+                keeper.entry(sig.as_str()).or_insert(i);
+            }
+        }
+    }
+    for i in 0..links.len() {
+        let Some(sig) = &sigs[i] else { continue };
+        let Some(&k) = keeper.get(sig.as_str()) else {
+            continue;
+        };
+        if k != i {
+            let (url, exists) = (links[k].url.clone(), links[k].exists_locally);
+            links[i].duplicate_of = Some(url);
+            if exists {
+                links[i].exists_locally = true;
+            }
+        }
     }
 }
 

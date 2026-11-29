@@ -150,7 +150,7 @@ export function SettingsScreen() {
             </Row>
           </Group>
 
-          <Group title={t('settings.group.existing')}>
+          <Group title={t('settings.group.existing')} id="existing">
             {check('skipExisting', t('settings.skipExisting'), t('settings.skipExistingHint'))}
             {check('skipDuplicateVolumes', t('settings.skipDuplicateVolumes'), t('settings.skipDuplicateVolumesHint'))}
             {check('packageSubfolder', t('settings.packageSubfolder'), t('settings.packageSubfolderHint'))}

@@ -27,7 +27,7 @@ async function openAdd(page, { check = true } = {}) {
   }
 }
 
-const PAGE_TEXT = 'https://scans.example.test/list/hoshifuru\nhttps://scans.example.test/list/broken';
+const PAGE_TEXT = 'https://scans.example.test/list/hoshifuru\nhttps://scans.example.test/list/twoservices\nhttps://scans.example.test/list/broken';
 
 async function openAddPages(page) {
   await page.getByRole('button', { name: /リンクを追加|Add links/ }).first().click();
@@ -35,6 +35,18 @@ async function openAddPages(page) {
   await page.locator('#add-text').press('Control+Enter');
   await page.locator('[role=table] label').first().waitFor();
   await page.waitForTimeout(400);
+}
+
+/** Opens the rename dialog for the scan package with a pattern that gives mixed statuses. */
+async function openRename(page) {
+  await page.locator('[role=row][aria-expanded]', { hasText: '星降る図書館の司書 (スキャン)' }).first().click({ button: 'right' });
+  await page.getByRole('menuitem', { name: /名前を置換|Replace in names/ }).click();
+  await page.getByLabel(/^正規表現$|^Regular expression$/).check();
+  await page.locator('#rn-find').fill('\\d\\d$');
+  await page.locator('#rn-replace').fill('00');
+  await page.locator('[data-testid=rename-preview]').waitFor();
+  await page.waitForFunction(() => document.querySelectorAll('[role=row][data-status]').length === 5);
+  await page.waitForTimeout(250);
 }
 
 /** Scrolls the settings column so that the group with this id starts at the top. */
@@ -78,6 +90,12 @@ async function run(theme, lang, vp, tag, which) {
     await page.getByTestId('watch-card').first().waitFor();
     await page.waitForTimeout(300);
     await page.screenshot({ path: path.join(out, 'watches.png') });
+    await page.getByRole('button', { name: /^ダウンロード$|^Downloads$/ }).click();
+    await page.locator('[role=grid]').evaluate((el) => (el.scrollTop = el.scrollHeight));
+    await openRename(page);
+    await page.screenshot({ path: path.join(out, 'rename.png') });
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', { name: /^監視$|^Watches$/ }).click();
     await page.getByRole('button', { name: /^設定$|^Settings$/ }).click();
     await page.waitForTimeout(300);
     await scrollToGroup(page, 'rules');
@@ -123,10 +141,17 @@ async function run(theme, lang, vp, tag, which) {
   await page.locator('input[id$="-dir"]').fill('/mnt/nas/books');
   await page.waitForTimeout(700);
   await shot('add-pages-existing');
-  await page.getByRole('button', { name: /このページを監視|Watch this page/ }).click();
+  await page.locator('input[id$="-dir"]').fill('/home/user/Downloads');
+  await page.getByRole('button', { name: /このページを監視|Watch this page/ }).first().click();
   await page.waitForTimeout(250);
   await shot('watch-dialog-prefilled');
   await page.keyboard.press('Escape');
+  await page.keyboard.press('Escape');
+  // downloads: rename dialog with mixed statuses
+  await page.locator('[role=grid]').evaluate((el) => (el.scrollTop = el.scrollHeight));
+  await page.waitForTimeout(300);
+  await openRename(page);
+  await shot('rename');
   await page.keyboard.press('Escape');
   // downloads: AI states, menu, manual form
   await page.locator('main .scroll-thin, [role=grid]').first().evaluate((el) => (el.scrollTop = el.scrollHeight));
@@ -166,6 +191,8 @@ async function run(theme, lang, vp, tag, which) {
   await shot('settings');
   await page.locator('main .scroll-thin').first().evaluate((el) => (el.scrollTop = el.scrollHeight));
   await shot('settings-bottom');
+  await scrollToGroup(page, 'existing');
+  await shot('settings-existing');
   await scrollToGroup(page, 'rules');
   await shot('rules');
   // an invalid rule: inline validation
