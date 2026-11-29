@@ -392,7 +392,9 @@ async fn skip_existing_also_looks_at_the_download_list_and_staging() {
             ("5802", "Unlisted Book 第01巻.zip"),
         ],
     );
-    // an item with that key is already in the list (paused, not started)
+    // an item with that key is in the list but paused, never downloaded: the
+    // book is not "existing" (it would never arrive if a re-upload were
+    // skipped for it)
     env.add(
         vec![env.link("5801", "[x] Listed Book v5 [Raw].zip", Some(2000))],
         false,
@@ -404,17 +406,27 @@ async fn skip_existing_also_looks_at_the_download_list_and_staging() {
         .check_links(text, Some(&env.dest_str()), true)
         .await
         .unwrap();
-    assert!(res.links[0].exists_locally, "{:?}", res.links[0]);
+    assert!(!res.links[0].exists_locally, "{:?}", res.links[0]);
     assert!(!res.links[1].exists_locally);
-    // switched off: the list is not consulted
-    let mut s = env.core.get_settings();
-    s.skip_existing = false;
-    env.core.set_settings(s).unwrap();
+    // once it is downloaded, it is
+    let id = env.item_by_file("5801").id;
+    env.core.start_items(&[id]).unwrap();
+    env.wait_state("5801", ItemState::Completed).await;
     let res = env
         .core
         .check_links(text, Some(&env.dest_str()), true)
         .await
         .unwrap();
+    assert!(res.links[0].exists_locally, "{:?}", res.links[0]);
+    assert!(!res.links[1].exists_locally);
+    // the list counts without a destination, too (the file is where it is) ...
+    let res = env.core.check_links(text, None, true).await.unwrap();
+    assert!(res.links[0].exists_locally, "{:?}", res.links[0]);
+    // ... and not when switched off
+    let mut s = env.core.get_settings();
+    s.skip_existing = false;
+    env.core.set_settings(s).unwrap();
+    let res = env.core.check_links(text, None, true).await.unwrap();
     assert!(!res.links[0].exists_locally);
     // staging folder counts when AI renaming is on
     let staging = env.dir.path().join("staging");
