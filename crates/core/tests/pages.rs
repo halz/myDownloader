@@ -508,8 +508,13 @@ async fn a_huge_hostile_page_title_is_cheap_and_bounded() {
         .await
         .unwrap();
     assert_eq!(w.added_links, 1);
+    // The page is about 4 MiB and is fetched and decoded twice here, which is
+    // linear work that takes a few seconds in a debug build (5.3 s on a CI
+    // runner). The quadratic scan this guards against needed 20 s for 80,000
+    // characters, i.e. hours for this input, so a generous bound still
+    // catches it without depending on the speed of the machine.
     assert!(
-        t.elapsed() < std::time::Duration::from_secs(5),
+        t.elapsed() < std::time::Duration::from_secs(30),
         "took {:?}",
         t.elapsed()
     );
