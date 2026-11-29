@@ -2,7 +2,9 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Exactly what the myDownloader UI uses: event subscription, folder picker, opening/revealing download folders, notifications and copying text.",
-  "windows": ["main"],
+  "windows": [
+    "main"
+  ],
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-unlisten",
@@ -11,10 +13,12 @@
     {
       "identifier": "opener:allow-open-path",
       "allow": [
-        { "path": "/**" },
-        { "path": "[A-Za-z]:/**" },
-        { "path": "[A-Za-z]:\\**" },
-        { "path": "\\\\**" }
+        {
+          "path": "/**"
+        },
+        {
+          "path": "[A-Za-z]:/**"
+        }
       ]
     },
     "notification:allow-is-permission-granted",
