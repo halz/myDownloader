@@ -121,6 +121,12 @@ export interface CheckedLink {
 export interface TitleKey {
   title: string;
   volume: string;
+  /**
+   * Which piece of a split archive this is ('' for a whole file, otherwise
+   * e.g. '2' for `.part2.rar` / `.002`), so the parts of one book never
+   * count as each other's duplicates.
+   */
+  part: string;
 }
 
 /** A web page that was read for links. */
@@ -175,6 +181,11 @@ export interface WatchPage {
   knownLinks: number;
   /** Links this watch has queued for download so far. */
   addedLinks: number;
+  /**
+   * Links currently held back because the same book already exists. They are
+   * judged again at every check and queued once that is no longer true.
+   */
+  skippedLinks: number;
 }
 
 // ------------------------------------------------------------ folder rules
@@ -352,8 +363,15 @@ export interface Commands {
    * URLs in the text are treated as link-list pages: each is fetched once with
    * a plain GET and the Rapidgator links in its HTML are added to the result.
    * `destDir` is where the files would go; it is used for `existsLocally`.
+   * With `readPages: false` no page is fetched: only the Rapidgator links
+   * written in the text itself are used and `pages` is empty. The UI passes
+   * `true` only when the user asked for the check themselves, never for text
+   * that arrived from the clipboard monitor.
    */
-  check_links: { args: { text: string; destDir: string | null }; result: LinkCheckResult };
+  check_links: {
+    args: { text: string; destDir: string | null; readPages: boolean };
+    result: LinkCheckResult;
+  };
   /** Returns the new package id. */
   add_package: {
     args: {
