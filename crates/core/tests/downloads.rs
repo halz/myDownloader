@@ -16,8 +16,10 @@ async fn full_download_with_md5_and_events() {
     let env = setup(conns(1)).await;
     let data = payload(300_000, 1);
     env.mock.state.add_file("1001", "movie.bin", data.clone());
-    env.mock.state.chunk_delay_ms.store(2, Ordering::SeqCst);
-    let pid = env.add(vec![env.link("1001", "movie.bin", None)], true).await;
+    env.mock.state.chunk_delay_ms.store(10, Ordering::SeqCst);
+    let pid = env
+        .add(vec![env.link("1001", "movie.bin", None)], true)
+        .await;
     let it = env.wait_state("1001", ItemState::Completed).await;
     assert_eq!(it.size, 300_000);
     assert_eq!(it.downloaded, 300_000);
@@ -58,7 +60,10 @@ async fn full_download_with_md5_and_events() {
         }
     }
     let l = last.unwrap();
-    assert_eq!((l.downloaded, l.state, l.speed), (300_000, ItemState::Completed, 0));
+    assert_eq!(
+        (l.downloaded, l.state, l.speed),
+        (300_000, ItemState::Completed, 0)
+    );
     // The JSON shape of an event matches the TS contract.
     let j = serde_json::to_value(&done[0]).unwrap();
     assert_eq!(j["event"], "downloads:package-completed");
@@ -68,8 +73,17 @@ async fn full_download_with_md5_and_events() {
 #[tokio::test]
 async fn md5_mismatch_fails_and_removes_file() {
     let env = setup(Opts::default()).await;
-    env.mock.state.add_file("1002", "bad.bin", payload(50_000, 2));
-    env.mock.state.files.lock().unwrap().get_mut("1002").unwrap().hash = "0".repeat(32);
+    env.mock
+        .state
+        .add_file("1002", "bad.bin", payload(50_000, 2));
+    env.mock
+        .state
+        .files
+        .lock()
+        .unwrap()
+        .get_mut("1002")
+        .unwrap()
+        .hash = "0".repeat(32);
     env.add(vec![env.link("1002", "bad.bin", None)], true).await;
     let it = env.wait_state("1002", ItemState::Failed).await;
     assert!(it.error.unwrap().contains("MD5 mismatch"));
@@ -77,12 +91,23 @@ async fn md5_mismatch_fails_and_removes_file() {
     assert!(!env.dest().join("bad.bin.part").exists());
     // Fix the remote hash, retry: now it works from zero.
     let good = md5_hex(&payload(50_000, 2));
-    env.mock.state.files.lock().unwrap().get_mut("1002").unwrap().hash = good;
+    env.mock
+        .state
+        .files
+        .lock()
+        .unwrap()
+        .get_mut("1002")
+        .unwrap()
+        .hash = good;
     // item has the old hash cached; re-adding resolves it freshly
     env.add(vec![env.link("1002", "bad.bin", None)], true).await;
     let t = Instant::now();
     loop {
-        let n = env.items().iter().filter(|i| i.state == ItemState::Completed).count();
+        let n = env
+            .items()
+            .iter()
+            .filter(|i| i.state == ItemState::Completed)
+            .count();
         if n == 1 {
             break;
         }
@@ -99,7 +124,14 @@ async fn verify_md5_can_be_disabled() {
     })
     .await;
     env.mock.state.add_file("1003", "x.bin", payload(10_000, 3));
-    env.mock.state.files.lock().unwrap().get_mut("1003").unwrap().hash = "0".repeat(32);
+    env.mock
+        .state
+        .files
+        .lock()
+        .unwrap()
+        .get_mut("1003")
+        .unwrap()
+        .hash = "0".repeat(32);
     env.add(vec![env.link("1003", "x.bin", None)], true).await;
     env.wait_state("1003", ItemState::Completed).await;
 }
@@ -136,7 +168,13 @@ async fn pause_then_resume_continues_from_saved_offset() {
     // and a fresh download URL was requested for it.
     let ranges = env.mock.state.ranges.lock().unwrap().clone();
     let resumed = &ranges[n_ranges];
-    let start: u64 = resumed.trim_start_matches("bytes=").split('-').next().unwrap().parse().unwrap();
+    let start: u64 = resumed
+        .trim_start_matches("bytes=")
+        .split('-')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
     assert_eq!(start, paused.downloaded);
     assert_eq!(env.mock.state.count("file/download"), 2);
     assert_eq!(env.mock.state.count("file/info"), 1);
@@ -149,14 +187,22 @@ async fn dropped_connection_resumes_automatically() {
     env.mock.state.add_file("1005", "drop.bin", data.clone());
     env.mock.state.drop_after.store(60_000, Ordering::SeqCst);
     env.mock.state.drop_times.store(2, Ordering::SeqCst);
-    env.add(vec![env.link("1005", "drop.bin", None)], true).await;
+    env.add(vec![env.link("1005", "drop.bin", None)], true)
+        .await;
     env.wait_state("1005", ItemState::Completed).await;
     assert_eq!(std::fs::read(env.dest().join("drop.bin")).unwrap(), data);
     let ranges = env.mock.state.ranges.lock().unwrap().clone();
     assert_eq!(ranges.len(), 3, "{ranges:?}");
     let starts: Vec<u64> = ranges
         .iter()
-        .map(|r| r.trim_start_matches("bytes=").split('-').next().unwrap().parse().unwrap())
+        .map(|r| {
+            r.trim_start_matches("bytes=")
+                .split('-')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        })
         .collect();
     assert_eq!(starts[0], 0);
     assert!(starts[1] > 0 && starts[1] <= 60_000);
@@ -168,12 +214,15 @@ async fn dropped_connection_resumes_automatically() {
 #[tokio::test]
 async fn gives_up_after_repeated_failures_without_progress() {
     let env = setup(conns(1)).await;
-    env.mock.state.add_file("1006", "never.bin", payload(50_000, 6));
+    env.mock
+        .state
+        .add_file("1006", "never.bin", payload(50_000, 6));
     env.mock.state.drop_after.store(0, Ordering::SeqCst);
     env.mock.state.drop_times.store(1000, Ordering::SeqCst);
-    env.add(vec![env.link("1006", "never.bin", None)], true).await;
+    env.add(vec![env.link("1006", "never.bin", None)], true)
+        .await;
     let it = env.wait_state("1006", ItemState::Failed).await;
-    assert!(it.error.unwrap().contains("Network error") || true);
+    assert!(it.error.unwrap().contains("Network error"));
     // max_stall_retries = 4 in test tuning => 5 attempts
     assert_eq!(env.mock.state.ranges.lock().unwrap().len(), 5);
 }
@@ -223,7 +272,8 @@ async fn falls_back_to_single_connection_without_range_support() {
     let data = payload(100_000, 10);
     env.mock.state.add_file("1010", "norange.bin", data.clone());
     env.mock.state.ignore_range.store(true, Ordering::SeqCst);
-    env.add(vec![env.link("1010", "norange.bin", None)], true).await;
+    env.add(vec![env.link("1010", "norange.bin", None)], true)
+        .await;
     env.wait_state("1010", ItemState::Completed).await;
     assert_eq!(std::fs::read(env.dest().join("norange.bin")).unwrap(), data);
     let ranges = env.mock.state.ranges.lock().unwrap().clone();
@@ -237,9 +287,17 @@ async fn file_info_failure_skips_md5_but_downloads() {
     let env = setup(conns(1)).await;
     let data = payload(30_000, 11);
     env.mock.state.add_file("1011", "noinfo.bin", data.clone());
-    env.mock.state.files.lock().unwrap().get_mut("1011").unwrap().hash = "0".repeat(32);
+    env.mock
+        .state
+        .files
+        .lock()
+        .unwrap()
+        .get_mut("1011")
+        .unwrap()
+        .hash = "0".repeat(32);
     env.mock.state.fail_endpoint("file/info", 500, 100);
-    env.add(vec![env.link("1011", "noinfo.bin", Some(30_000))], true).await;
+    env.add(vec![env.link("1011", "noinfo.bin", Some(30_000))], true)
+        .await;
     env.wait_state("1011", ItemState::Completed).await;
     assert_eq!(std::fs::read(env.dest().join("noinfo.bin")).unwrap(), data);
     assert_eq!(env.mock.state.count("file/info"), 3, "3-tries cap");
@@ -249,7 +307,8 @@ async fn file_info_failure_skips_md5_but_downloads() {
 async fn api_error_on_download_fails_with_details() {
     let env = setup(Opts::default()).await;
     // Unknown on the download side => file/info 404 (skipped) and file/download 404.
-    env.add(vec![env.link("4040", "ghost.bin", Some(10))], true).await;
+    env.add(vec![env.link("4040", "ghost.bin", Some(10))], true)
+        .await;
     let it = env.wait_state("4040", ItemState::Failed).await;
     assert_eq!(it.error.as_deref(), Some("Error: File not found"));
     assert_eq!(env.mock.state.count("file/download"), 1);
@@ -262,11 +321,18 @@ async fn api_error_on_download_fails_with_details() {
 #[tokio::test]
 async fn session_expiry_during_download_relogs_once() {
     let env = setup(conns(1)).await;
-    env.mock.state.add_file("1012", "s.bin", payload(20_000, 12));
-    env.mock.state.add_file("1013", "t.bin", payload(20_000, 13));
+    env.mock
+        .state
+        .add_file("1012", "s.bin", payload(20_000, 12));
+    env.mock
+        .state
+        .add_file("1013", "t.bin", payload(20_000, 13));
     env.mock.state.expire_tokens();
     env.add(
-        vec![env.link("1012", "s.bin", None), env.link("1013", "t.bin", None)],
+        vec![
+            env.link("1012", "s.bin", None),
+            env.link("1013", "t.bin", None),
+        ],
         true,
     )
     .await;
@@ -283,7 +349,10 @@ async fn failed_relogin_fails_items_with_message_and_no_loop() {
     env.mock.state.expire_tokens();
     env.add(vec![env.link("1014", "a.bin", None)], true).await;
     let it = env.wait_state("1014", ItemState::Failed).await;
-    assert_eq!(it.error.as_deref(), Some("Error: Login or password is wrong"));
+    assert_eq!(
+        it.error.as_deref(),
+        Some("Error: Login or password is wrong")
+    );
     assert_eq!(env.mock.state.count("user/login"), 2);
     env.wait_event(|e| e.name() == "auth:required").await;
 }
@@ -299,9 +368,12 @@ async fn speed_limit_is_enforced_and_adjustable() {
         ..Default::default()
     })
     .await;
-    env.mock.state.add_file("1015", "slow.bin", payload(150_000, 15));
+    env.mock
+        .state
+        .add_file("1015", "slow.bin", payload(150_000, 15));
     let t = Instant::now();
-    env.add(vec![env.link("1015", "slow.bin", None)], true).await;
+    env.add(vec![env.link("1015", "slow.bin", None)], true)
+        .await;
     env.wait_state("1015", ItemState::Completed).await;
     let el = t.elapsed().as_secs_f64();
     // 150_000 B at 102_400 B/s with a 25 kB burst => about 1.2 s.
@@ -312,9 +384,12 @@ async fn speed_limit_is_enforced_and_adjustable() {
     let mut s = env.core.get_settings();
     s.speed_limit_enabled = false;
     env.core.set_settings(s).unwrap();
-    env.mock.state.add_file("1016", "fast.bin", payload(150_000, 16));
+    env.mock
+        .state
+        .add_file("1016", "fast.bin", payload(150_000, 16));
     let t = Instant::now();
-    env.add(vec![env.link("1016", "fast.bin", None)], true).await;
+    env.add(vec![env.link("1016", "fast.bin", None)], true)
+        .await;
     env.wait_state("1016", ItemState::Completed).await;
     assert!(t.elapsed().as_secs_f64() < 0.9);
 }
@@ -332,13 +407,19 @@ async fn concurrency_is_limited_and_adjustable() {
     let mut links = vec![];
     for i in 0..5 {
         let id = format!("{}", 2000 + i);
-        env.mock.state.add_file(&id, &format!("c{i}.bin"), payload(300_000, i as u8));
+        env.mock
+            .state
+            .add_file(&id, &format!("c{i}.bin"), payload(300_000, i as u8));
         links.push(env.link(&id, &format!("c{i}.bin"), None));
     }
     env.mock.state.chunk_delay_ms.store(20, Ordering::SeqCst);
     env.add(links, true).await;
     tokio::time::sleep(Duration::from_millis(150)).await;
-    let active = env.items().iter().filter(|i| i.state.is_active_like()).count();
+    let active = env
+        .items()
+        .iter()
+        .filter(|i| i.state.is_active_like())
+        .count();
     assert_eq!(active, 2);
     assert_eq!(env.mock.state.max_dl_active.load(Ordering::SeqCst), 2);
     // raise live
@@ -352,7 +433,8 @@ async fn concurrency_is_limited_and_adjustable() {
     }
     env.mock.state.chunk_delay_ms.store(0, Ordering::SeqCst);
     for i in 0..5 {
-        env.wait_state(&format!("{}", 2000 + i), ItemState::Completed).await;
+        env.wait_state(&format!("{}", 2000 + i), ItemState::Completed)
+            .await;
     }
     assert!(env.mock.state.max_dl_active.load(Ordering::SeqCst) <= 4);
 }
@@ -362,7 +444,10 @@ trait ActiveLike {
 }
 impl ActiveLike for ItemState {
     fn is_active_like(&self) -> bool {
-        matches!(self, ItemState::Resolving | ItemState::Downloading | ItemState::Verifying)
+        matches!(
+            self,
+            ItemState::Resolving | ItemState::Downloading | ItemState::Verifying
+        )
     }
 }
 
@@ -371,10 +456,14 @@ async fn restart_restores_state_and_resumes() {
     let mut env = setup(conns(2)).await;
     let data = payload(500_000, 17);
     env.mock.state.add_file("1017", "resume.bin", data.clone());
-    env.mock.state.add_file("1018", "kept_paused.bin", payload(1000, 18));
+    env.mock
+        .state
+        .add_file("1018", "kept_paused.bin", payload(1000, 18));
     env.mock.state.chunk_delay_ms.store(4, Ordering::SeqCst);
-    env.add(vec![env.link("1017", "resume.bin", None)], true).await;
-    env.add(vec![env.link("1018", "kept_paused.bin", None)], false).await;
+    env.add(vec![env.link("1017", "resume.bin", None)], true)
+        .await;
+    env.add(vec![env.link("1018", "kept_paused.bin", None)], false)
+        .await;
     let t = Instant::now();
     while env.item_by_file("1017").downloaded < 150_000 {
         assert!(t.elapsed() < Duration::from_secs(10));
@@ -395,17 +484,28 @@ async fn restart_restores_state_and_resumes() {
     // Resumed requests (after restart) never start at 0 for the segment that had progress.
     let after: Vec<&String> = ranges.iter().skip(before).collect();
     assert!(!after.is_empty());
-    assert!(after.iter().any(|r| !r.starts_with("bytes=0-")), "{after:?}");
+    assert!(
+        after.iter().any(|r| !r.starts_with("bytes=0-")),
+        "{after:?}"
+    );
     assert_eq!(env.item_by_file("1018").state, ItemState::Paused);
-    assert_eq!(env.mock.state.count("user/login"), 1, "token restored from the credential store");
+    assert_eq!(
+        env.mock.state.count("user/login"),
+        1,
+        "token restored from the credential store"
+    );
 }
 
 #[tokio::test]
 async fn malicious_paths_cannot_escape_destination() {
     let env = setup(conns(1)).await;
-    env.mock.state.add_file("1019", "../../evil.txt", payload(100, 19));
+    env.mock
+        .state
+        .add_file("1019", "../../evil.txt", payload(100, 19));
     env.mock.state.add_file("1020", "CON.txt", payload(100, 20));
-    env.mock.state.add_file("1021", "a:b*c?.txt", payload(100, 21));
+    env.mock
+        .state
+        .add_file("1021", "a:b*c?.txt", payload(100, 21));
     let mut l1 = env.link("1019", "x", None);
     l1.relative_dir = "../../outside\\..\\x/C:/abs/".into();
     let mut l2 = env.link("1020", "x", None);
@@ -424,8 +524,14 @@ async fn malicious_paths_cannot_escape_destination() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     top.sort();
-    assert_eq!(top, vec!["data", "dl", "logs"].into_iter().map(String::from).collect::<Vec<_>>().into_iter().filter(|n| top.contains(n)).collect::<Vec<_>>());
-    assert!(!top.iter().any(|n| n.contains("evil") || n.contains("outside")));
+    assert!(
+        top.iter()
+            .all(|n| ["data", "dl", "logs"].contains(&n.as_str())),
+        "{top:?}"
+    );
+    assert!(!top
+        .iter()
+        .any(|n| n.contains("evil") || n.contains("outside")));
     // Every file below dl/
     fn walk(p: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for e in std::fs::read_dir(p).unwrap() {
@@ -452,16 +558,33 @@ async fn name_collisions_get_numbered() {
     let env = setup(conns(1)).await;
     std::fs::create_dir_all(env.dest()).unwrap();
     std::fs::write(env.dest().join("same.bin"), b"existing").unwrap();
-    env.mock.state.add_file("1030", "same.bin", payload(500, 30));
-    env.mock.state.add_file("1031", "same.bin", payload(600, 31));
-    env.add(vec![env.link("1030", "same.bin", None), env.link("1031", "same.bin", None)], true)
-        .await;
+    env.mock
+        .state
+        .add_file("1030", "same.bin", payload(500, 30));
+    env.mock
+        .state
+        .add_file("1031", "same.bin", payload(600, 31));
+    env.add(
+        vec![
+            env.link("1030", "same.bin", None),
+            env.link("1031", "same.bin", None),
+        ],
+        true,
+    )
+    .await;
     env.wait_state("1030", ItemState::Completed).await;
     env.wait_state("1031", ItemState::Completed).await;
-    assert_eq!(std::fs::read(env.dest().join("same.bin")).unwrap(), b"existing");
+    assert_eq!(
+        std::fs::read(env.dest().join("same.bin")).unwrap(),
+        b"existing"
+    );
     let mut sizes = vec![
-        std::fs::metadata(env.dest().join("same (1).bin")).unwrap().len(),
-        std::fs::metadata(env.dest().join("same (2).bin")).unwrap().len(),
+        std::fs::metadata(env.dest().join("same (1).bin"))
+            .unwrap()
+            .len(),
+        std::fs::metadata(env.dest().join("same (2).bin"))
+            .unwrap()
+            .len(),
     ];
     sizes.sort();
     assert_eq!(sizes, vec![500, 600]);
@@ -470,13 +593,19 @@ async fn name_collisions_get_numbered() {
 #[tokio::test]
 async fn removal_deletes_part_files_and_completed_files() {
     let env = setup(conns(1)).await;
-    env.mock.state.add_file("1040", "running.bin", payload(400_000, 40));
-    env.mock.state.add_file("1041", "done.bin", payload(1_000, 41));
-    env.add(vec![env.link("1041", "done.bin", None)], true).await;
+    env.mock
+        .state
+        .add_file("1040", "running.bin", payload(400_000, 40));
+    env.mock
+        .state
+        .add_file("1041", "done.bin", payload(1_000, 41));
+    env.add(vec![env.link("1041", "done.bin", None)], true)
+        .await;
     env.wait_state("1041", ItemState::Completed).await;
     assert!(env.dest().join("done.bin").exists());
     env.mock.state.chunk_delay_ms.store(5, Ordering::SeqCst);
-    env.add(vec![env.link("1040", "running.bin", None)], true).await;
+    env.add(vec![env.link("1040", "running.bin", None)], true)
+        .await;
     let t = Instant::now();
     while env.item_by_file("1040").downloaded < 50_000 {
         assert!(t.elapsed() < Duration::from_secs(10));
@@ -488,7 +617,10 @@ async fn removal_deletes_part_files_and_completed_files() {
     assert!(!env.dest().join("running.bin.part").exists());
     assert!(!env.dest().join("running.bin").exists());
     assert!(env.items().iter().all(|i| i.file_id != "1040"));
-    assert!(env.core.list_packages().unwrap().len() == 1, "empty package removed");
+    assert!(
+        env.core.list_packages().unwrap().len() == 1,
+        "empty package removed"
+    );
     // Without deleteFiles the finished file stays.
     let id = env.item_by_file("1041").id;
     env.core.remove_items(&[id], false).await.unwrap();
@@ -499,8 +631,12 @@ async fn removal_deletes_part_files_and_completed_files() {
 #[tokio::test]
 async fn remove_package_with_files_and_clear_completed() {
     let env = setup(conns(1)).await;
-    env.mock.state.add_file("1050", "p1.bin", payload(1_000, 50));
-    env.mock.state.add_file("1051", "p2.bin", payload(1_000, 51));
+    env.mock
+        .state
+        .add_file("1050", "p1.bin", payload(1_000, 50));
+    env.mock
+        .state
+        .add_file("1051", "p2.bin", payload(1_000, 51));
     let p1 = env.add(vec![env.link("1050", "p1.bin", None)], true).await;
     let _p2 = env.add(vec![env.link("1051", "p2.bin", None)], true).await;
     env.wait_state("1050", ItemState::Completed).await;
@@ -577,7 +713,8 @@ async fn missing_part_file_restarts_from_zero() {
     let data = payload(300_000, 73);
     env.mock.state.add_file("1073", "gone.bin", data.clone());
     env.mock.state.chunk_delay_ms.store(3, Ordering::SeqCst);
-    env.add(vec![env.link("1073", "gone.bin", None)], true).await;
+    env.add(vec![env.link("1073", "gone.bin", None)], true)
+        .await;
     let t = Instant::now();
     while env.item_by_file("1073").downloaded < 60_000 {
         assert!(t.elapsed() < Duration::from_secs(10));

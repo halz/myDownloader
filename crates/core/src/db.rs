@@ -241,7 +241,10 @@ impl Db {
     }
 
     pub fn delete_package(&self, id: i64) -> Result<()> {
-        self.with(|c| c.execute("DELETE FROM packages WHERE id=?1", [id]).map(|_| ()))
+        self.with(|c| {
+            c.execute("DELETE FROM packages WHERE id=?1", [id])
+                .map(|_| ())
+        })
     }
 
     pub fn set_extract(
@@ -358,15 +361,21 @@ impl Db {
 
     pub fn set_size(&self, id: i64, size: u64) -> Result<()> {
         self.with(|c| {
-            c.execute("UPDATE items SET size=?2 WHERE id=?1", params![id, size as i64])
-                .map(|_| ())
+            c.execute(
+                "UPDATE items SET size=?2 WHERE id=?1",
+                params![id, size as i64],
+            )
+            .map(|_| ())
         })
     }
 
     pub fn set_final_path(&self, id: i64, path: Option<&str>) -> Result<()> {
         self.with(|c| {
-            c.execute("UPDATE items SET final_path=?2 WHERE id=?1", params![id, path])
-                .map(|_| ())
+            c.execute(
+                "UPDATE items SET final_path=?2 WHERE id=?1",
+                params![id, path],
+            )
+            .map(|_| ())
         })
     }
 
@@ -382,8 +391,11 @@ impl Db {
 
     pub fn set_downloaded(&self, id: i64, n: u64) -> Result<()> {
         self.with(|c| {
-            c.execute("UPDATE items SET downloaded=?2 WHERE id=?1", params![id, n as i64])
-                .map(|_| ())
+            c.execute(
+                "UPDATE items SET downloaded=?2 WHERE id=?1",
+                params![id, n as i64],
+            )
+            .map(|_| ())
         })
     }
 
@@ -428,9 +440,8 @@ impl Db {
 
     pub fn load_segments(&self, id: i64) -> Result<Vec<SegRow>> {
         self.with(|c| {
-            let mut st = c.prepare(
-                "SELECT start, end, pos FROM segments WHERE item_id=?1 ORDER BY idx",
-            )?;
+            let mut st =
+                c.prepare("SELECT start, end, pos FROM segments WHERE item_id=?1 ORDER BY idx")?;
             let rows = st.query_map([id], |r| {
                 let end: i64 = r.get(1)?;
                 Ok(SegRow {

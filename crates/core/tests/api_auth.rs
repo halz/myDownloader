@@ -56,7 +56,9 @@ async fn login_wrong_password_is_not_retried() {
 #[tokio::test]
 async fn login_two_factor() {
     let env = setup(no_login()).await;
-    env.mock.state.add_user("2fa@example.com", "pw", Some("123456"));
+    env.mock
+        .state
+        .add_user("2fa@example.com", "pw", Some("123456"));
     let e = env
         .core
         .login("2fa@example.com".into(), "pw".into(), None, false)
@@ -65,13 +67,23 @@ async fn login_two_factor() {
     assert_eq!(e, "Error: Invalid auth code");
     let e = env
         .core
-        .login("2fa@example.com".into(), "pw".into(), Some("000000".into()), false)
+        .login(
+            "2fa@example.com".into(),
+            "pw".into(),
+            Some("000000".into()),
+            false,
+        )
         .await
         .unwrap_err();
     assert_eq!(e, "Error: Invalid auth code");
     let st = env
         .core
-        .login("2fa@example.com".into(), "pw".into(), Some("123456".into()), false)
+        .login(
+            "2fa@example.com".into(),
+            "pw".into(),
+            Some("123456".into()),
+            false,
+        )
         .await
         .unwrap();
     assert!(st.logged_in);
@@ -104,7 +116,11 @@ async fn parallel_calls_share_one_relogin() {
     for f in futs {
         f.await.unwrap().unwrap();
     }
-    assert_eq!(env.mock.state.count("user/login"), 2, "exactly one re-login");
+    assert_eq!(
+        env.mock.state.count("user/login"),
+        2,
+        "exactly one re-login"
+    );
 }
 
 fn auth_events(env: &Env) -> Vec<AuthRequiredEvent> {
@@ -143,9 +159,16 @@ async fn failed_relogin_emits_auth_required_without_loop() {
 async fn auth_required_reasons() {
     // two_factor
     let env = setup(no_login()).await;
-    env.mock.state.add_user("2fa@example.com", "pw", Some("123456"));
+    env.mock
+        .state
+        .add_user("2fa@example.com", "pw", Some("123456"));
     env.core
-        .login("2fa@example.com".into(), "pw".into(), Some("123456".into()), true)
+        .login(
+            "2fa@example.com".into(),
+            "pw".into(),
+            Some("123456".into()),
+            true,
+        )
         .await
         .unwrap();
     env.mock.state.expire_tokens();
@@ -233,8 +256,12 @@ async fn check_links_batches_of_25_and_statuses() {
     let mut text = String::from("Here are links:\n");
     for i in 0..52 {
         let id = format!("{}", 5000 + i);
-        env.mock.state.add_file(&id, &format!("file{i}.bin"), vec![0u8; 10 + i]);
-        text.push_str(&format!("https://rapidgator.net/file/{id}/file{i}.bin.html\n"));
+        env.mock
+            .state
+            .add_file(&id, &format!("file{i}.bin"), vec![0u8; 10 + i]);
+        text.push_str(&format!(
+            "https://rapidgator.net/file/{id}/file{i}.bin.html\n"
+        ));
     }
     // duplicate (different host spelling), an offline one, noise
     text.push_str("dup https://www.rg.to/file/5000 \n[URL]https://rapidgator.asia/file/9999/gone.rar.html[/URL] http://example.com/file/1\n");
@@ -257,7 +284,11 @@ async fn check_links_failure_marks_unknown() {
     let env = setup(Opts::default()).await;
     env.mock.state.add_file("77", "a.bin", vec![1; 3]);
     env.mock.state.fail_endpoint("file/check_link", 500, 100);
-    let res = env.core.check_links("https://rapidgator.net/file/77").await.unwrap();
+    let res = env
+        .core
+        .check_links("https://rapidgator.net/file/77")
+        .await
+        .unwrap();
     assert_eq!(res[0].status, LinkStatus::Unknown);
     assert!(res[0].error.is_some());
     assert_eq!(env.mock.state.count("file/check_link"), 3);
@@ -277,7 +308,12 @@ fn add_folder(env: &Env, id: &str, name: &str, files: &[&str], subs: &[&str]) {
 #[tokio::test]
 async fn folder_links_are_expanded_recursively_with_pagination() {
     let env = setup(Opts::default()).await;
-    for (id, n) in [("201", "one.bin"), ("202", "two.bin"), ("203", "three.bin"), ("204", "four.bin")] {
+    for (id, n) in [
+        ("201", "one.bin"),
+        ("202", "two.bin"),
+        ("203", "three.bin"),
+        ("204", "four.bin"),
+    ] {
         env.mock.state.add_file(id, n, vec![9; 5]);
     }
     add_folder(&env, "10", "Root", &["201", "202"], &["11"]);
@@ -286,7 +322,10 @@ async fn folder_links_are_expanded_recursively_with_pagination() {
     env.mock.state.folder_page_size.store(1, Ordering::SeqCst);
     let text = "https://rapidgator.net/file/201 https://rapidgator.net/folder/10/Root.html";
     let res = env.core.check_links(text).await.unwrap();
-    let got: Vec<(String, String)> = res.iter().map(|l| (l.file_id.clone(), l.relative_dir.clone())).collect();
+    let got: Vec<(String, String)> = res
+        .iter()
+        .map(|l| (l.file_id.clone(), l.relative_dir.clone()))
+        .collect();
     // 201 was pasted first (plain link, no dir) and is not duplicated by the folder.
     assert_eq!(
         got,
@@ -329,18 +368,39 @@ async fn browse_and_add_remote() {
 
     let pid = env
         .core
-        .add_remote("mine".into(), env.dest_str(), None, l.files.clone(), vec!["20".into()], true)
+        .add_remote(
+            "mine".into(),
+            env.dest_str(),
+            None,
+            l.files.clone(),
+            vec!["20".into()],
+            true,
+        )
         .await
         .unwrap();
     for id in ["301", "302", "303"] {
         env.wait_state(id, ItemState::Completed).await;
     }
     assert_eq!(std::fs::read(env.dest().join("top.bin")).unwrap(), d1);
-    assert_eq!(std::fs::read(env.dest().join("Album/in_a.bin")).unwrap(), d2);
-    assert_eq!(std::fs::read(env.dest().join("Album/Disc 2/in_b.bin")).unwrap(), d3);
+    assert_eq!(
+        std::fs::read(env.dest().join("Album/in_a.bin")).unwrap(),
+        d2
+    );
+    assert_eq!(
+        std::fs::read(env.dest().join("Album/Disc 2/in_b.bin")).unwrap(),
+        d3
+    );
     // Hashes came from My Files: no file/info calls at all.
     assert_eq!(env.mock.state.count("file/info"), 0);
-    assert!(env.core.list_packages().unwrap().iter().any(|p| p.id == pid));
+    assert!(env
+        .core
+        .list_packages()
+        .unwrap()
+        .iter()
+        .any(|p| p.id == pid));
     // recent dirs updated
-    assert_eq!(env.core.get_settings().recent_dest_dirs, vec![env.dest_str()]);
+    assert_eq!(
+        env.core.get_settings().recent_dest_dirs,
+        vec![env.dest_str()]
+    );
 }

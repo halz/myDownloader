@@ -121,7 +121,15 @@ mod tests {
              dup https://rapidgator.net/file/{}/other.html",
             h.to_lowercase()
         );
-        assert_eq!(ids(&t), vec![format!("f{}", h.to_lowercase()), "f12345".into(), "f99".into(), "d777".into()]);
+        assert_eq!(
+            ids(&t),
+            vec![
+                format!("f{}", h.to_lowercase()),
+                "f12345".into(),
+                "f99".into(),
+                "d777".into()
+            ]
+        );
         match &extract_links(&t)[0] {
             ParsedLink::File { name, .. } => assert_eq!(name.as_deref(), Some("My.File.part1.rar")),
             _ => panic!(),
@@ -131,8 +139,13 @@ mod tests {
     #[test]
     fn rejects_bad() {
         assert!(ids("https://rapidgator.net/file/abc123").is_empty());
-        assert!(ids("https://evil.com/file/12345 https://rapidgator.net.evil.com/file/1").is_empty());
+        assert!(
+            ids("https://evil.com/file/12345 https://rapidgator.net.evil.com/file/1").is_empty()
+        );
         assert!(ids("ftp://rapidgator.net/file/12345").is_empty());
-        assert_eq!(ids("(https://rapidgator.net/file/12345.html)"), vec!["f12345"]);
+        assert_eq!(
+            ids("(https://rapidgator.net/file/12345.html)"),
+            vec!["f12345"]
+        );
     }
 }

@@ -312,7 +312,10 @@ impl Engine {
                         segs: Mutex::new(vec![]),
                         received: Arc::new(AtomicU64::new(0)),
                         base_downloaded: AtomicU64::new(base),
-                        speed: Mutex::new(SpeedCalc { last: 0, speed: 0.0 }),
+                        speed: Mutex::new(SpeedCalc {
+                            last: 0,
+                            speed: 0.0,
+                        }),
                     }),
                     handle: Mutex::new(None),
                 });
@@ -405,11 +408,12 @@ impl Engine {
         let Ok(Some(pkg)) = self.db.get_package(pid) else {
             return;
         };
-        self.events.emit(CoreEvent::PackageCompleted(PackageCompletedEvent {
-            package_id: pid,
-            name: pkg.name,
-            dest_dir: pkg.dest_dir,
-        }));
+        self.events
+            .emit(CoreEvent::PackageCompleted(PackageCompletedEvent {
+                package_id: pid,
+                name: pkg.name,
+                dest_dir: pkg.dest_dir,
+            }));
         if self.settings().auto_extract {
             let e = self.clone();
             tokio::spawn(async move {
@@ -503,7 +507,10 @@ impl Engine {
                 let wanted = safe_join(&dest, &item.relative_dir, &item.name);
                 if let Some(dir) = wanted.parent() {
                     if let Err(e) = std::fs::create_dir_all(dir) {
-                        return Exit::Failed(format!("Cannot create folder {}: {e}", dir.display()));
+                        return Exit::Failed(format!(
+                            "Cannot create folder {}: {e}",
+                            dir.display()
+                        ));
                     }
                 }
                 let p = self.unique_path(id, &wanted);
@@ -552,7 +559,8 @@ impl Engine {
                     match or_cancel(token, self.session.file_download(&item.file_id)).await {
                         None => return Exit::Cancelled,
                         Some(Ok(d)) => {
-                            let wait = Duration::from_secs(d.delay).min(self.tuning.max_download_delay);
+                            let wait =
+                                Duration::from_secs(d.delay).min(self.tuning.max_download_delay);
                             if !wait.is_zero()
                                 && or_cancel(token, tokio::time::sleep(wait)).await.is_none()
                             {
@@ -607,7 +615,9 @@ impl Engine {
                 TransferEnd::NoRange => {
                     restarts += 1;
                     if restarts > 3 {
-                        return Exit::Failed("The server does not support resuming this download".into());
+                        return Exit::Failed(
+                            "The server does not support resuming this download".into(),
+                        );
                     }
                     item.single_conn = true;
                     let _ = self.db.set_single_conn(id, true);
@@ -621,6 +631,27 @@ impl Engine {
                     if t > 0 {
                         item.size = t;
                         let _ = self.db.set_size(id, t);
+                    }
+                    // The file was replaced: the cached MD5 is stale. Refresh it
+                    // (one call); if that fails, skip verification.
+                    item.hash.clear();
+                    match or_cancel(token, self.session.file_info(&item.file_id)).await {
+                        None => return Exit::Cancelled,
+                        Some(Ok(info)) => {
+                            let size = if info.size > 0 { info.size } else { item.size };
+                            let name = if info.name.is_empty() {
+                                item.name.clone()
+                            } else {
+                                info.name
+                            };
+                            item.hash = info.hash.trim().to_ascii_lowercase();
+                            item.size = size;
+                            let _ = self.db.set_info(id, &name, size, &item.hash);
+                        }
+                        Some(Err(e)) if e.is_session_error() => return Exit::Failed(e.details),
+                        Some(Err(_)) => {
+                            let _ = self.db.set_info(id, &item.name, item.size, "");
+                        }
                     }
                     reset = true;
                 }
@@ -648,7 +679,14 @@ impl Engine {
 
         // ---- 4. verify + finalize
         if item.size == 0 {
-            let total: u64 = run.rt.segs.lock().unwrap().iter().map(|s| s.pos.load(Ordering::Relaxed)).sum();
+            let total: u64 = run
+                .rt
+                .segs
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|s| s.pos.load(Ordering::Relaxed))
+                .sum();
             item.size = total;
             let _ = self.db.set_size(id, total);
         }
@@ -813,10 +851,11 @@ impl Engine {
                 }
             }
             if !items.is_empty() {
-                self.events.emit(CoreEvent::DownloadsProgress(ProgressEvent {
-                    items,
-                    total_speed: total,
-                }));
+                self.events
+                    .emit(CoreEvent::DownloadsProgress(ProgressEvent {
+                        items,
+                        total_speed: total,
+                    }));
             }
         }
     }
@@ -854,7 +893,11 @@ impl Engine {
                 name: p.name,
                 dest_dir: p.dest_dir,
                 created_at: p.created_at,
-                has_password: p.password.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+                has_password: p
+                    .password
+                    .as_deref()
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false),
                 extract_state: p.extract_state,
                 extract_progress: p.extract_progress,
                 extract_error: p.extract_error,
@@ -883,7 +926,10 @@ impl Engine {
                     self.stop(&run, REASON_PAUSE).await;
                     break;
                 }
-                if self.db.transition(id, &[ItemState::Queued], ItemState::Paused)? {
+                if self
+                    .db
+                    .transition(id, &[ItemState::Queued], ItemState::Paused)?
+                {
                     break;
                 }
                 match self.db.get_item(id)? {
@@ -927,7 +973,9 @@ impl Engine {
             if let Some(run) = self.running_of(id) {
                 self.stop(&run, REASON_REMOVE).await;
             }
-            let Some(item) = self.db.get_item(id)? else { continue };
+            let Some(item) = self.db.get_item(id)? else {
+                continue;
+            };
             if delete_files {
                 self.delete_item_files(&item);
             }
@@ -948,7 +996,12 @@ impl Engine {
 
     pub async fn remove_packages(self: &Arc<Self>, ids: &[i64], delete_files: bool) -> Result<()> {
         for &pid in ids {
-            let item_ids: Vec<i64> = self.db.items_of_package(pid)?.into_iter().map(|i| i.id).collect();
+            let item_ids: Vec<i64> = self
+                .db
+                .items_of_package(pid)?
+                .into_iter()
+                .map(|i| i.id)
+                .collect();
             // Stop and delete the items first, then drop the package row itself.
             self.remove_items(&item_ids, delete_files).await?;
             self.db.delete_package(pid)?;
@@ -1028,7 +1081,9 @@ impl Engine {
             self.extracting.lock().unwrap().remove(&pid);
             return Err("No archives found in this package".into());
         }
-        let _ = self.db.set_extract(pid, ExtractState::Extracting, 0.0, None);
+        let _ = self
+            .db
+            .set_extract(pid, ExtractState::Extracting, 0.0, None);
         self.emit_extract(pid, ExtractState::Extracting, 0.0, None, None);
         self.changed();
 
@@ -1069,7 +1124,13 @@ impl Engine {
                         last_emit = Instant::now();
                         let frac = (i as f64 + p.fraction.clamp(0.0, 1.0) as f64) / total as f64;
                         let _ = e2.db.set_extract(pid, ExtractState::Extracting, frac, None);
-                        e2.emit_extract(pid, ExtractState::Extracting, frac, Some(p.current_file), None);
+                        e2.emit_extract(
+                            pid,
+                            ExtractState::Extracting,
+                            frac,
+                            Some(p.current_file),
+                            None,
+                        );
                     };
                     if let Err(e) = ex.extract(set, &dest, &opts, &mut cb, &cancel) {
                         errors.push(format!("{name}: {e}"));
@@ -1084,7 +1145,9 @@ impl Engine {
                 eng.emit_extract(pid, ExtractState::Done, 1.0, None, None);
             } else {
                 let msg = errors.join("; ");
-                let _ = eng.db.set_extract(pid, ExtractState::Failed, 0.0, Some(&msg));
+                let _ = eng
+                    .db
+                    .set_extract(pid, ExtractState::Failed, 0.0, Some(&msg));
                 eng.emit_extract(pid, ExtractState::Failed, 0.0, None, Some(msg));
             }
             eng.extracting.lock().unwrap().remove(&pid);

@@ -49,7 +49,9 @@ impl ApiError {
         self.details.to_ascii_lowercase().contains("auth code")
     }
     pub fn is_bad_credentials(&self) -> bool {
-        self.details.to_ascii_lowercase().contains("login or password")
+        self.details
+            .to_ascii_lowercase()
+            .contains("login or password")
     }
 }
 
@@ -146,9 +148,7 @@ pub struct ApiClient {
 pub fn is_loopback_url(url: &str) -> bool {
     let rest = url.split("://").nth(1).unwrap_or(url);
     let host = rest.split(['/', '?']).next().unwrap_or("");
-    host.starts_with("127.")
-        || host.starts_with("localhost")
-        || host.starts_with("[::1]")
+    host.starts_with("127.") || host.starts_with("localhost") || host.starts_with("[::1]")
 }
 
 impl ApiClient {
@@ -202,9 +202,7 @@ impl ApiClient {
         let started = Instant::now();
         let r = self.send(endpoint, params).await;
         match &r {
-            Ok(_) => self
-                .log
-                .write(endpoint, 200, "ok", started.elapsed()),
+            Ok(_) => self.log.write(endpoint, 200, "ok", started.elapsed()),
             Err(e) => self
                 .log
                 .write(endpoint, e.status, &e.details, started.elapsed()),

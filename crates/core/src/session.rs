@@ -132,7 +132,8 @@ impl Session {
     }
 
     fn emit_account(&self) {
-        self.events.emit(CoreEvent::AccountChanged(self.account_state()));
+        self.events
+            .emit(CoreEvent::AccountChanged(self.account_state()));
     }
 
     /// Manual login. Never retried. `remember` stores the credentials via the
@@ -198,11 +199,7 @@ impl Session {
 
     /// Calls an authenticated endpoint. On a 401 session error: one single-flight
     /// re-login with the stored credentials, then the call is retried once.
-    pub async fn authed(
-        &self,
-        endpoint: &str,
-        params: &[(&str, &str)],
-    ) -> Result<Value, ApiError> {
+    pub async fn authed(&self, endpoint: &str, params: &[(&str, &str)]) -> Result<Value, ApiError> {
         let (token, gen) = {
             let g = self.inner.lock().unwrap();
             (g.token.clone(), g.generation)
@@ -254,7 +251,10 @@ impl Session {
                 401,
             ));
         };
-        let params = [("login", c.email.as_str()), ("password", c.password.as_str())];
+        let params = [
+            ("login", c.email.as_str()),
+            ("password", c.password.as_str()),
+        ];
         let res = self.api.call("user/login", &params, false).await;
         match res {
             Ok(v) => {
@@ -330,7 +330,9 @@ impl Session {
     }
 
     pub async fn file_download(&self, file_id: &str) -> Result<DownloadResponse, ApiError> {
-        let v = self.authed("file/download", &[("file_id", file_id)]).await?;
+        let v = self
+            .authed("file/download", &[("file_id", file_id)])
+            .await?;
         let r: DownloadResponse = parse(v)?;
         if r.download_url.is_empty() {
             return Err(ApiError::new(

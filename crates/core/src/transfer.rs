@@ -213,7 +213,11 @@ async fn run_segment(
         s => return TransferEnd::Fatal(format!("Unexpected HTTP status {s}")),
     }
 
-    let mut file = match tokio::fs::OpenOptions::new().write(true).open(&p.part).await {
+    let mut file = match tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&p.part)
+        .await
+    {
         Ok(f) => f,
         Err(e) => return TransferEnd::Fatal(format!("Cannot write {}: {e}", p.part.display())),
     };
@@ -347,7 +351,10 @@ mod tests {
 
     #[test]
     fn content_range() {
-        assert_eq!(parse_content_range("bytes 10-19/100"), Some((10, Some(100))));
+        assert_eq!(
+            parse_content_range("bytes 10-19/100"),
+            Some((10, Some(100)))
+        );
         assert_eq!(parse_content_range("bytes 0-0/*"), Some((0, None)));
         assert_eq!(parse_content_range("garbage"), None);
     }
@@ -361,7 +368,11 @@ mod tests {
             l.acquire(20_000).await;
         }
         // 100 kB at 100 kB/s with a 25 kB burst: well over half a second.
-        assert!(t.elapsed() > Duration::from_millis(600), "{:?}", t.elapsed());
+        assert!(
+            t.elapsed() > Duration::from_millis(600),
+            "{:?}",
+            t.elapsed()
+        );
         l.set_rate(None);
         let t = Instant::now();
         l.acquire(10_000_000).await;

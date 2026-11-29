@@ -102,7 +102,11 @@ fn join_rel(parent: &str, name: &str) -> String {
         .chars()
         .map(|c| if c == '/' || c == '\\' { '_' } else { c })
         .collect();
-    let name = if name.trim().is_empty() { "_".into() } else { name };
+    let name = if name.trim().is_empty() {
+        "_".into()
+    } else {
+        name
+    };
     if parent.is_empty() {
         name
     } else {
@@ -117,11 +121,15 @@ struct FolderFile {
 
 impl Core {
     pub async fn open(cfg: CoreConfig) -> R<Core> {
-        std::fs::create_dir_all(&cfg.data_dir).map_err(|e| format!("Cannot create data folder: {e}"))?;
+        std::fs::create_dir_all(&cfg.data_dir)
+            .map_err(|e| format!("Cannot create data folder: {e}"))?;
         let db = Arc::new(Db::open(&cfg.data_dir.join("mydownloader.sqlite3"))?);
         let events = EventBus::new();
         let api_log = ApiLog::new(cfg.log_dir.clone());
-        let base = cfg.api_base.clone().unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+        let base = cfg
+            .api_base
+            .clone()
+            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
         let api = Arc::new(ApiClient::new(
             &base,
             api_log.clone(),
@@ -152,8 +160,13 @@ impl Core {
         if is_loopback_url(&base) {
             hb = hb.no_proxy();
         }
-        let http = hb.build().map_err(|e| format!("Cannot create HTTP client: {e}"))?;
-        let extractor = cfg.extractor.clone().unwrap_or_else(|| Arc::new(RealExtractor));
+        let http = hb
+            .build()
+            .map_err(|e| format!("Cannot create HTTP client: {e}"))?;
+        let extractor = cfg
+            .extractor
+            .clone()
+            .unwrap_or_else(|| Arc::new(RealExtractor));
         let engine = Engine::new(
             db.clone(),
             session.clone(),
@@ -208,7 +221,12 @@ impl Core {
     }
 
     pub async fn refresh_account(&self) -> R<AccountState> {
-        let st = self.inner.session.refresh_user().await.map_err(|e| e.details)?;
+        let st = self
+            .inner
+            .session
+            .refresh_user()
+            .await
+            .map_err(|e| e.details)?;
         self.save_account_cache();
         Ok(st)
     }
@@ -263,7 +281,11 @@ impl Core {
                 ParsedLink::File { id, url, name } => {
                     if seen.insert(id.clone()) {
                         slots.push(Slot::Pending(pend.len()));
-                        pend.push(Pend { id, url, hint: name });
+                        pend.push(Pend {
+                            id,
+                            url,
+                            hint: name,
+                        });
                     }
                 }
                 ParsedLink::Folder { id, url } => match self.walk_folder(&id).await {
@@ -369,7 +391,11 @@ impl Core {
                 if calls > 5000 {
                     return Ok(out);
                 }
-                let fc = self.inner.session.folder_content(Some(&fid), page, None).await?;
+                let fc = self
+                    .inner
+                    .session
+                    .folder_content(Some(&fid), page, None)
+                    .await?;
                 let rel = my_rel
                     .get_or_insert_with(|| join_rel(&parent_rel, &fc.folder.name))
                     .clone();
@@ -412,7 +438,11 @@ impl Core {
                     .name
                     .filter(|n| !n.trim().is_empty())
                     .unwrap_or_else(|| name_from_url(&l.url, &l.file_id)),
-                url: if l.url.is_empty() { file_url(&l.file_id) } else { l.url },
+                url: if l.url.is_empty() {
+                    file_url(&l.file_id)
+                } else {
+                    l.url
+                },
                 file_id: l.file_id,
                 relative_dir: l.relative_dir,
                 size: l.size.unwrap_or(0),
@@ -434,13 +464,21 @@ impl Core {
             return Err("No links to add".into());
         }
         let dest = norm_dest(&dest_dir)?;
-        let name = if name.trim().is_empty() { "Package".to_string() } else { name.trim().to_string() };
-        let state = if auto_start { ItemState::Queued } else { ItemState::Paused };
+        let name = if name.trim().is_empty() {
+            "Package".to_string()
+        } else {
+            name.trim().to_string()
+        };
+        let state = if auto_start {
+            ItemState::Queued
+        } else {
+            ItemState::Paused
+        };
         let pw = password.filter(|p| !p.is_empty());
-        let id = self
-            .inner
-            .db
-            .insert_package(&name, &dest, pw.as_deref(), now_secs(), &items, state)?;
+        let id =
+            self.inner
+                .db
+                .insert_package(&name, &dest, pw.as_deref(), now_secs(), &items, state)?;
         // Recent destinations, most recent first, max 10.
         let mut s = self.eng().settings();
         s.recent_dest_dirs.retain(|d| d != &dest);
@@ -560,7 +598,11 @@ impl Core {
             }
             items.push(NewItem {
                 file_id: f.file_id.clone(),
-                url: if f.url.is_empty() { file_url(&f.file_id) } else { f.url.clone() },
+                url: if f.url.is_empty() {
+                    file_url(&f.file_id)
+                } else {
+                    f.url.clone()
+                },
                 name: f.name.clone(),
                 relative_dir: rel,
                 size: f.size,
@@ -615,9 +657,10 @@ impl Core {
 fn load_settings(db: &Db, defaults: &Settings) -> Settings {
     let mut v = serde_json::to_value(defaults).unwrap_or_default();
     if let Ok(Some(j)) = db.kv_get("settings") {
-        if let (Ok(serde_json::Value::Object(stored)), Some(base)) =
-            (serde_json::from_str::<serde_json::Value>(&j), v.as_object_mut())
-        {
+        if let (Ok(serde_json::Value::Object(stored)), Some(base)) = (
+            serde_json::from_str::<serde_json::Value>(&j),
+            v.as_object_mut(),
+        ) {
             for (k, val) in stored {
                 base.insert(k, val);
             }

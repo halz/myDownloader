@@ -167,14 +167,19 @@ async fn api(
             let id = p.get("file_id").cloned().unwrap_or_default();
             match st.files.lock().unwrap().get(&id) {
                 None => err(404, "Error: File not found"),
-                Some(f) => ok(json!({"file": {"file_id": id, "mode": "0", "mode_label": "All",
+                Some(f) => ok(
+                    json!({"file": {"file_id": id, "mode": "0", "mode_label": "All",
                     "folder_id": null, "name": f.name, "hash": f.hash,
                     "size": f.data.len().to_string(), "created": "1700000000",
-                    "url": format!("https://rapidgator.net/file/{id}")}})),
+                    "url": format!("https://rapidgator.net/file/{id}")}}),
+                ),
             }
         }
         "file/check_link" => {
-            let urls: Vec<&str> = p.get("url").map(|u| u.split(',').collect()).unwrap_or_default();
+            let urls: Vec<&str> = p
+                .get("url")
+                .map(|u| u.split(',').collect())
+                .unwrap_or_default();
             st.batches.lock().unwrap().push(urls.len());
             if urls.len() > 25 {
                 return err(400, "Error: Many links");
@@ -219,9 +224,11 @@ async fn api(
                 .skip((page - 1) * ps)
                 .take(ps)
                 .filter_map(|id| files.get(id).map(|x| (id, x)))
-                .map(|(id, x)| json!({"file_id": id, "mode": 0, "name": x.name, "hash": x.hash,
+                .map(|(id, x)| {
+                    json!({"file_id": id, "mode": 0, "name": x.name, "hash": x.hash,
                     "size": x.data.len().to_string(), "created": 1700000000,
-                    "url": format!("https://rapidgator.net/file/{id}/{}.html", x.name)}))
+                    "url": format!("https://rapidgator.net/file/{id}/{}.html", x.name)})
+                })
                 .collect();
             let subs: Vec<Value> = if page == 1 {
                 f.folders
@@ -232,10 +239,12 @@ async fn api(
             } else {
                 vec![]
             };
-            ok(json!({"folder": {"folder_id": fid, "mode": 0, "parent_folder_id": null,
+            ok(
+                json!({"folder": {"folder_id": fid, "mode": 0, "parent_folder_id": null,
                 "name": f.name, "url": "", "nb_folders": f.folders.len().to_string(),
                 "nb_files": f.files.len().to_string(), "size_files": "0", "created": 1,
-                "folders": subs, "files": chunk}, "pager": {"current": page.to_string(), "total": total}}))
+                "folders": subs, "files": chunk}, "pager": {"current": page.to_string(), "total": total}}),
+            )
         }
         _ => err(404, "Error: Unknown method"),
     }
@@ -311,7 +320,10 @@ async fn dl(
                     // Let the client drain what was sent before the reset.
                     tokio::time::sleep(Duration::from_millis(150)).await;
                     return Some((
-                        Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "drop")),
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionReset,
+                            "drop",
+                        )),
                         (end, sent, st, data, guard),
                     ));
                 }
@@ -326,7 +338,10 @@ async fn dl(
             let to = (pos + n).min(end);
             st.served.fetch_add((to - pos) as u64, Ordering::SeqCst);
             let b = Bytes::copy_from_slice(&data[pos..to]);
-            Some((Ok::<_, std::io::Error>(b), (to, sent + (to - pos), st, data, guard)))
+            Some((
+                Ok::<_, std::io::Error>(b),
+                (to, sent + (to - pos), st, data, guard),
+            ))
         },
     );
     let mut r = Response::builder()
@@ -334,7 +349,10 @@ async fn dl(
         .header("accept-ranges", "bytes")
         .header("content-length", (end - start).to_string());
     if partial {
-        r = r.header("content-range", format!("bytes {}-{}/{}", start, end - 1, total));
+        r = r.header(
+            "content-range",
+            format!("bytes {}-{}/{}", start, end - 1, total),
+        );
     }
     r.body(Body::from_stream(stream)).unwrap()
 }
@@ -419,7 +437,10 @@ impl Env {
             .collect()
     }
     pub fn item_by_file(&self, file_id: &str) -> DownloadItem {
-        self.items().into_iter().find(|i| i.file_id == file_id).unwrap()
+        self.items()
+            .into_iter()
+            .find(|i| i.file_id == file_id)
+            .unwrap()
     }
     pub async fn wait_state(&self, file_id: &str, st: ItemState) -> DownloadItem {
         let t = Instant::now();
@@ -440,10 +461,12 @@ impl Env {
     }
 }
 
+pub type Tweak = Box<dyn Fn(&mut Settings)>;
+
 pub struct Opts {
     pub min_segment: u64,
     pub extractor: Option<Arc<dyn Extractor>>,
-    pub tweak: Option<Box<dyn Fn(&mut Settings)>>,
+    pub tweak: Option<Tweak>,
     pub login: bool,
 }
 
@@ -470,7 +493,12 @@ pub fn tuning(min_segment: u64) -> Tuning {
     }
 }
 
-pub fn config(mock_api: &str, dir: &std::path::Path, store: Arc<MemoryCredentialStore>, o: &Opts) -> CoreConfig {
+pub fn config(
+    mock_api: &str,
+    dir: &std::path::Path,
+    store: Arc<MemoryCredentialStore>,
+    o: &Opts,
+) -> CoreConfig {
     let mut cfg = CoreConfig::new(dir.join("data"), dir.join("logs"), store, dir.join("dl"));
     cfg.api_base = Some(mock_api.to_string());
     cfg.extractor = o.extractor.clone();

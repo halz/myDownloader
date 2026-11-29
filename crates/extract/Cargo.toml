@@ -2,7 +2,6 @@
 name = "mydownloader-extract"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
 description = "Archive detection and extraction (zip / 7z / rar) for myDownloader"
 
 [dependencies]

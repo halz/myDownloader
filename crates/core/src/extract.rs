@@ -5,7 +5,9 @@ use mydownloader_extract as ex;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-pub use ex::{ArchiveKind, ArchiveSet, ExtractError, ExtractOptions, ExtractProgress, ExtractReport};
+pub use ex::{
+    ArchiveKind, ArchiveSet, ExtractError, ExtractOptions, ExtractProgress, ExtractReport,
+};
 
 /// Blocking archive operations (always called from a blocking thread).
 pub trait Extractor: Send + Sync + 'static {
