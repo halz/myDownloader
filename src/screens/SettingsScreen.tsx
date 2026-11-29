@@ -44,11 +44,12 @@ export function SettingsScreen() {
     return Number.isFinite(n) && v !== '' ? Math.max(min, Math.min(max, n)) : fallback;
   };
 
-  /** Saves the draft; invalid input is never sent, a backend rejection is shown inline. */
-  const persist = async (): Promise<boolean> => {
+  /** Saves the draft. Resolves to null on success, otherwise the text to show (invalid input is never sent). */
+  const persist = async (): Promise<string | null> => {
     if (!validation.ok) {
-      setSaveError(t('settings.invalid'));
-      return false;
+      const m = t('settings.invalid');
+      setSaveError(m);
+      return m;
     }
     setBusy(true);
     setSaveError(null);
@@ -57,15 +58,16 @@ export function SettingsScreen() {
     setBusy(false);
     if (err) {
       setRejection({ error: err, rules: JSON.stringify(draft.folderRules) });
-      setSaveError(t('settings.rejected', { error: err }));
-      return false;
+      const m = t('settings.rejected', { error: err });
+      setSaveError(m);
+      return m;
     }
-    return true;
+    return null;
   };
   const save = async () => {
-    if (await persist()) toast('success', t('settings.saved'));
+    if ((await persist()) === null) toast('success', t('settings.saved'));
   };
-  const ensureSaved = async () => (dirty ? persist() : true);
+  const ensureSaved = async (): Promise<string | null> => (dirty ? persist() : null);
 
   const setLanguage = async (language: Language) => {
     setDraft({ ...draft, language });

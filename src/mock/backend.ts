@@ -118,6 +118,24 @@ let settings: Settings = {
     renameTemplateNoVolume: '[{publisher}] {title}',
   },
 };
+/** The host the OpenAI-compatible key was saved for (the saved base URL when it was stored). */
+let aiKeyHost = '';
+const hostOf = (u: string) => {
+  try {
+    return new URL(u.trim()).host.toLowerCase();
+  } catch {
+    return '';
+  }
+};
+/** Like the backend: the key is only sent to the host it was saved for; loopback is always allowed. */
+function keyHostProblem(): string | null {
+  const h = hostOf(settings.ai.openaiBaseUrl);
+  if (!aiKeys.openaiCompatible || h === '' || /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(h) || h === aiKeyHost) return null;
+  return L(
+    `API キーは別の接続先 (${aiKeyHost}) 用に保存されています。${h} では使えません。このキーをもう一度保存してください。`,
+    `The API key was saved for another address (${aiKeyHost}) and is not sent to ${h}. Save the key again.`,
+  );
+}
 let aiKeys: AiKeyStatus = { anthropic: params.get('aikey') === '1', openaiCompatible: false };
 let packages: DownloadPackage[] = [];
 let nextPkg = 100;
@@ -807,7 +825,11 @@ function stepAi(): boolean {
       } else if (rt.ticks <= 0) {
         aiRt.delete(it.id);
         const transient = /blur|ぼやけ/i.test(it.name) && !aiFailedOnce.has(it.id);
-        if (!hasKey()) {
+        const kp = settings.ai.provider === 'openai_compatible' ? keyHostProblem() : null;
+        if (kp) {
+          it.aiState = 'failed';
+          it.aiError = kp;
+        } else if (!hasKey()) {
           it.aiState = 'failed';
           it.aiError = L('API キーが設定されていません', 'No API key is set');
         } else if (/unreadable/i.test(it.name)) {
@@ -1047,7 +1069,10 @@ const impl: Impl = {
   get_ai_key_status: () => ({ ...aiKeys }),
   set_ai_key: ({ provider, key }) => {
     if (provider === 'anthropic') aiKeys = { ...aiKeys, anthropic: key.trim() !== '' };
-    else aiKeys = { ...aiKeys, openaiCompatible: key.trim() !== '' };
+    else {
+      aiKeys = { ...aiKeys, openaiCompatible: key.trim() !== '' };
+      aiKeyHost = key.trim() !== '' ? hostOf(settings.ai.openaiBaseUrl) : '';
+    }
     return { ...aiKeys };
   },
   test_ai: async () => {
@@ -1060,6 +1085,8 @@ const impl: Impl = {
     }
     if (!a.openaiBaseUrl.trim()) throw L('ベース URL が空です', 'The base URL is empty');
     if (/bad|unreachable/i.test(a.openaiBaseUrl)) throw L(`${a.openaiBaseUrl} に接続できません (connection refused)`, `Cannot connect to ${a.openaiBaseUrl} (connection refused)`);
+    const kp = keyHostProblem();
+    if (kp) throw kp;
     if (/api\.openai\.com/.test(a.openaiBaseUrl) && !aiKeys.openaiCompatible) throw L('OpenAI: 401 Incorrect API key provided', 'OpenAI: 401 Incorrect API key provided');
     if (!a.openaiModel.trim()) throw L('モデル名が空です', 'The model name is empty');
     return null;

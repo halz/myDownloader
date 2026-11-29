@@ -9,6 +9,7 @@ import { previewTemplate } from '../lib/template';
 import { SAMPLE } from '../lib/sample';
 import { useUi } from '../lib/ui';
 import { useApp } from '../lib/store';
+import { keyBelongsToOtherAddress, savesSettingsBeforeKey } from '../lib/aiKey';
 import type { AiKeyStatus, AiProvider, AiSettings } from '../lib/types';
 
 const ERR_KEY: Record<AiErrorCode, Key> = {
@@ -32,8 +33,8 @@ export function AiGroup({
   onChange: (a: AiSettings) => void;
   recent: string[];
   errors: AiErrors;
-  /** Saves the draft first (the connection test uses the saved settings); resolves to false when it could not. */
-  ensureSaved: () => Promise<boolean>;
+  /** Saves the draft first (the connection test and key binding use the saved settings); resolves to null, or the reason it could not. */
+  ensureSaved: () => Promise<string | null>;
 }) {
   const t = useT();
   const toast = useUi((s) => s.toast);
@@ -56,6 +57,9 @@ export function AiGroup({
   const [keyInput, setKeyInput] = useState('');
   const [keyBusy, setKeyBusy] = useState(false);
   const [keyError, setKeyError] = useState<string | null>(null);
+  /** The address the stored OpenAI-compatible key was last known to be saved for. */
+  const savedBaseUrl = useApp((s) => s.settings?.ai.openaiBaseUrl ?? '');
+  const [keyUrl, setKeyUrl] = useState(savedBaseUrl);
   const [test, setTest] = useState<TestState>({ kind: 'idle' });
 
   useEffect(() => {
@@ -75,7 +79,16 @@ export function AiGroup({
     setKeyBusy(true);
     setKeyError(null);
     try {
+      if (key && savesSettingsBeforeKey(provider)) {
+        // the backend binds the key to the address saved right now: save the draft first
+        const why = await ensureSaved();
+        if (why) {
+          setKeyError(why);
+          return;
+        }
+      }
       setKeyStatus(await invoke('set_ai_key', { provider, key }));
+      if (provider === 'openai_compatible') setKeyUrl(ai.openaiBaseUrl);
       setKeyInput('');
       toast('success', t(key ? 'ai.key.savedToast' : 'ai.key.removedToast'));
     } catch (e) {
@@ -87,8 +100,9 @@ export function AiGroup({
 
   const runTest = async () => {
     setTest({ kind: 'saving' });
-    if (!(await ensureSaved())) {
-      setTest({ kind: 'fail', error: t('ai.test.notSaved') });
+    const why = await ensureSaved();
+    if (why) {
+      setTest({ kind: 'fail', error: `${t('ai.test.notSaved')} ${why}` });
       return;
     }
     setTest({ kind: 'running' });
@@ -100,6 +114,7 @@ export function AiGroup({
     }
   };
 
+  const otherAddress = !isAnthropic && keyBelongsToOtherAddress(hasKey === true, keyUrl, ai.openaiBaseUrl);
   const preset = presetFor(ai.openaiBaseUrl);
   const withVol = previewTemplate(ai.renameTemplate, SAMPLE);
   const noVol = previewTemplate(ai.renameTemplateNoVolume, { ...SAMPLE, volume: '' });
@@ -232,6 +247,12 @@ export function AiGroup({
             {t('ai.key.save')}
           </button>
         </div>
+        {!isAnthropic && <div className="mt-1 text-[12px] text-muted">{t('ai.key.savesFirst')}</div>}
+        {otherAddress && (
+          <div role="note" data-testid="ai-key-address-note" className="mt-1 rounded-md bg-warn-bg px-3 py-1.5 text-[12px] text-warn">
+            {t('ai.key.otherAddress')}
+          </div>
+        )}
         {keyError && <FieldError>{keyError}</FieldError>}
       </Row>
 
