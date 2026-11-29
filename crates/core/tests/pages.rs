@@ -446,3 +446,34 @@ async fn skip_existing_also_looks_at_the_download_list_and_staging() {
         .unwrap();
     assert!(res.links[1].exists_locally);
 }
+
+/// The clipboard path must not make the app fetch addresses it was only
+/// handed in text: with `read_pages` off nothing is read from the web.
+#[tokio::test]
+async fn read_pages_off_fetches_nothing() {
+    let env = setup(Opts::default()).await;
+    let pages = start_pages().await;
+    add_files(&env, &[("5901", "Sample Saga 第01巻.zip")]);
+    pages.set(
+        "l",
+        PageSpec::html(&format!("<html>{}</html>", rg("5901", "x.zip"))),
+    );
+    pages.set("other", PageSpec::html("<html>nothing</html>"));
+    let text = format!(
+        "{} {} https://rapidgator.net/file/5901",
+        pages.url("l"),
+        pages.url("other")
+    );
+    let res = env.core.check_links(&text, None, false).await.unwrap();
+    assert_eq!(pages.hits("l"), 0);
+    assert_eq!(pages.hits("other"), 0);
+    assert!(res.pages.is_empty());
+    assert_eq!(res.links.len(), 1);
+    assert_eq!(res.links[0].file_id, "5901");
+    // the same text, asked for by the user
+    let res = env.core.check_links(&text, None, true).await.unwrap();
+    assert_eq!(pages.hits("l"), 1);
+    assert_eq!(pages.hits("other"), 1);
+    assert_eq!(res.pages.len(), 2);
+    assert_eq!(res.links.len(), 1, "the same link, once");
+}

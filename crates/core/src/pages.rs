@@ -15,6 +15,10 @@ pub const MAX_BODY: usize = 4 * 1024 * 1024;
 pub const MAX_REDIRECTS: usize = 5;
 /// Page URLs read per `check_links` call.
 pub const MAX_PAGES_PER_CALL: usize = 8;
+/// Page URLs picked out of one text (the rest is ignored).
+const MAX_PAGE_URLS: usize = 50;
+/// Longest page title kept.
+pub const MAX_TITLE_CHARS: usize = 300;
 
 const RG_HOSTS: [&str; 3] = ["rapidgator.net", "rg.to", "rapidgator.asia"];
 
@@ -96,7 +100,11 @@ pub fn page_urls(text: &str) -> Vec<String> {
         Regex::new(r#"(?i)https?://[^\s<>"'\[\]()\u{3000}-\u{303F}\u{FF08}\u{FF09}]+"#).unwrap()
     });
     let mut out: Vec<String> = vec![];
+    let mut seen: std::collections::HashSet<String> = Default::default();
     for m in r.find_iter(text) {
+        if out.len() >= MAX_PAGE_URLS {
+            break;
+        }
         let u = m
             .as_str()
             .trim_end_matches(['.', ',', ';', ':', '!', '?', '、', '。']);
@@ -109,7 +117,7 @@ pub fn page_urls(text: &str) -> Vec<String> {
         if is_rapidgator_host(host) {
             continue;
         }
-        if !out.iter().any(|o| o == u) {
+        if seen.insert(u.to_string()) {
             out.push(u.to_string());
         }
     }
@@ -180,10 +188,17 @@ fn title_of(html: &str) -> String {
     static R: OnceLock<Regex> = OnceLock::new();
     let r = R.get_or_init(|| Regex::new(r"(?is)<title[^>]*>(.*?)</title>").unwrap());
     match r.captures(html) {
-        Some(c) => decode_entities(&c[1])
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" "),
+        Some(c) => {
+            // a title longer than any real one is cut before it is handled
+            let raw: String = c[1].chars().take(MAX_TITLE_CHARS * 4).collect();
+            decode_entities(&raw)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(MAX_TITLE_CHARS)
+                .collect()
+        }
         None => String::new(),
     }
 }
@@ -278,16 +293,22 @@ pub async fn fetch_page(
         }
         body.extend_from_slice(&chunk);
     }
-    let html = decode_html(&body, &content_type);
-    let title = title_of(&html);
-    let links = extract_links(&decode_entities(&html));
-    Ok(PageOutcome::Page(PageContent {
-        clean_title: clean_title(&title),
-        title,
-        links,
-        etag,
-        last_modified,
-    }))
+    // Up to 4 MiB of text to decode and scan: not on a runtime thread.
+    tokio::task::spawn_blocking(move || {
+        let html = decode_html(&body, &content_type);
+        let title = title_of(&html);
+        let links = extract_links(&decode_entities(&html));
+        PageContent {
+            clean_title: clean_title(&title),
+            title,
+            links,
+            etag,
+            last_modified,
+        }
+    })
+    .await
+    .map(PageOutcome::Page)
+    .map_err(|_| "The page could not be read (internal error)".to_string())
 }
 
 #[cfg(test)]

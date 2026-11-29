@@ -628,30 +628,38 @@ async fn watch_one(
 #[tokio::test]
 async fn colliding_names_are_never_taken_for_the_same_book() {
     let (env, pages) = env_with_pages().await;
+    // `{T}` is a work title of its own for every case: a finished download
+    // of an earlier case must not be what hides a later one.
     let table: &[(&str, &str)] = &[
-        ("Sample Saga（１）.zip", "Sample Saga（２）.zip"),
-        ("Sample Saga (01).zip", "Sample Saga (12).zip"),
-        ("Sample Saga [1].zip", "Sample Saga [2].zip"),
-        ("著者名『作品A』第3巻.zip", "著者名『作品B』第3巻.zip"),
-        ("Sample Saga (上).zip", "Sample Saga (下).zip"),
-        ("Sample Saga 「前編」.zip", "Sample Saga 「後編」.zip"),
-        ("Sample Saga 第3巻.zip", "Sample Saga 第3話.zip"),
-        ("Sample Saga 第3巻.zip", "Sample Saga 第3巻 (Gaiden).zip"),
-        ("Sample Saga 第3巻.zip", "Sample Saga 第3巻 [外伝].zip"),
-        ("Sample Saga 第3巻.part1.rar", "Sample Saga 第3巻.part2.rar"),
-        ("Saga 3.zip", "Scan Saga 3.zip"),
-        ("ほしぞら!.zip", "ほしぞら!!.zip"),
+        ("{T}（１）.zip", "{T}（２）.zip"),
+        ("{T} (01).zip", "{T} (12).zip"),
+        ("{T} [1].zip", "{T} [2].zip"),
+        ("著者名『{T}A』第3巻.zip", "著者名『{T}B』第3巻.zip"),
+        ("{T} (上).zip", "{T} (下).zip"),
+        ("{T} 「前編」.zip", "{T} 「後編」.zip"),
+        ("{T} 第3巻.zip", "{T} 第3話.zip"),
+        ("{T} 第3巻.zip", "{T} 第3巻 (Gaiden).zip"),
+        ("{T} 第3巻.zip", "{T} 第3巻 [外伝].zip"),
+        ("{T} 第3巻.part1.rar", "{T} 第3巻.part2.rar"),
+        ("{T} 3.zip", "Scan {T} 3.zip"),
+        ("{T}!.zip", "{T}!!.zip"),
+    ];
+    let words = [
+        "Alpha", "Bravo", "Cinder", "Dusk", "Ember", "Fjord", "Glade", "Haven", "Iris", "Juniper",
+        "Kestrel", "Lumen",
     ];
     for (n, (on_disk, offered)) in table.iter().enumerate() {
+        let t = format!("{} Saga", words[n]);
+        let (on_disk, offered) = (on_disk.replace("{T}", &t), offered.replace("{T}", &t));
         let dest = env.dest().join(format!("case{n}"));
         std::fs::create_dir_all(&dest).unwrap();
-        std::fs::write(dest.join(on_disk), b"x").unwrap();
+        std::fs::write(dest.join(&on_disk), b"x").unwrap();
         let w = watch_one(
             &env,
             &pages,
             &format!("c{n}"),
             &format!("62{n:02}"),
-            offered,
+            &offered,
             &dest,
         )
         .await;
@@ -848,10 +856,7 @@ async fn only_finished_downloads_count_as_existing() {
     env.wait_state("6602", ItemState::Completed).await;
     env.mock
         .state
-        .add_file("6603", "Sample Saga 第3巻 (copy).zip", payload(3000, 4));
-    env.mock
-        .state
-        .add_file("6604", "Sample Saga 第3巻 v3.rar", payload(3000, 4));
+        .add_file("6604", "Sample Saga 第3巻 [Raw].rar", payload(3000, 4));
     pages.set("w", PageSpec::html(&page("Sample Saga", &["6602", "6604"])));
     // (the file of 6602 is in the destination, which counts as well)
     let w = env.core.check_watch_now(w.id).await.unwrap();
@@ -945,13 +950,13 @@ async fn answered_batches_are_kept_when_a_later_batch_fails() {
     assert_eq!(second.len(), 10, "{second:?}");
     let first_two: std::collections::HashSet<&String> = urls[..2].iter().flatten().collect();
     assert!(second.iter().all(|u| !first_two.contains(*u)));
-    // the late ones joined the same package
-    assert_eq!(packages(&env).len(), 1, "one check, one package");
-    assert_eq!(packages(&env)[0].items.len(), 60);
+    // each check queues into one package: the batches of a check share it
+    let sizes: Vec<usize> = packages(&env).iter().map(|p| p.items.len()).collect();
+    assert_eq!(sizes, vec![50, 10]);
     // nothing was asked twice over the whole run
     let all: Vec<&String> = urls.iter().flatten().collect();
     let uniq: std::collections::HashSet<&&String> = all.iter().collect();
-    assert_eq!(uniq.len(), 60 + 0 * all.len());
+    assert_eq!((all.len(), uniq.len()), (60, 60));
 }
 
 #[tokio::test]

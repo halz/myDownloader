@@ -434,21 +434,14 @@ impl Engine {
             return Ok(key);
         }
         let host = providers::openai_host(&self.ai.endpoints, s);
-        if crate::util::is_loopback_host(&host) {
-            return Ok(key);
-        }
-        let bound = self.db.kv_get(KEY_HOST_KV).ok().flatten();
-        if bound.as_deref() == Some(host.as_str()) {
-            return Ok(key);
-        }
-        Err(match bound {
-            Some(b) => format!(
-                "The saved API key belongs to {b}, but the AI service address is now {host}. The key is not sent there. Please save the API key again in Settings."
-            ),
-            None => format!(
-                "The saved API key is not tied to the AI service address {host}. The key is not sent. Please save the API key again in Settings."
-            ),
-        })
+        let bound = self
+            .db
+            .kv_get(KEY_HOST_KV)
+            .ok()
+            .flatten()
+            .filter(|b| !b.is_empty());
+        key_allowed(&host, bound.as_deref())?;
+        Ok(key)
     }
 
     /// Remembers which service address a key was saved for.
@@ -992,6 +985,22 @@ impl Engine {
     }
 }
 
+/// May the OpenAI-compatible key be sent to `host`, given the host it was
+/// saved for? Always to this computer; otherwise only to the saved address.
+fn key_allowed(host: &str, bound: Option<&str>) -> Result<(), String> {
+    if crate::util::is_loopback_host(host) || bound == Some(host) {
+        return Ok(());
+    }
+    Err(match bound {
+        Some(b) => format!(
+            "The saved API key belongs to {b}, but the AI service address is now {host}. The key is not sent there. Please save the API key again in Settings."
+        ),
+        None => format!(
+            "The saved API key is not tied to the AI service address {host}. The key is not sent. Please save the API key again in Settings."
+        ),
+    })
+}
+
 /// Where the key's service address is remembered.
 const KEY_HOST_KV: &str = "ai_key_host_openai";
 
@@ -1037,6 +1046,41 @@ mod tests {
         );
         assert_eq!(rename_base(&s(), &book("..", "")), "_");
         assert!(!rename_base(&s(), &book("a\\b/c", "")).contains(['/', '\\']));
+    }
+
+    #[test]
+    fn a_key_goes_only_where_it_was_saved_for() {
+        assert!(key_allowed("api.example.com", Some("api.example.com")).is_ok());
+        assert!(key_allowed("localhost", None).is_ok());
+        assert!(key_allowed("127.0.0.1", Some("api.example.com")).is_ok());
+        let e = key_allowed("evil.example.net", Some("api.example.com")).unwrap_err();
+        assert!(e.contains("api.example.com") && e.contains("save the API key again"));
+        assert!(key_allowed("evil.example.net", None).is_err());
+        assert!(key_allowed("192.168.1.9", Some("192.168.1.8")).is_err());
+    }
+
+    #[test]
+    fn later_volumes_are_recognised() {
+        for n in [
+            "a.part2.rar",
+            "a.part02.rar",
+            "a.r00",
+            "a.R12",
+            "a.7z.002",
+            "a.zip.003",
+        ] {
+            assert!(is_later_volume(n), "{n}");
+        }
+        for n in [
+            "a.part1.rar",
+            "a.part001.rar",
+            "a.rar",
+            "a.zip",
+            "a.7z.001",
+            "a.cbz",
+        ] {
+            assert!(!is_later_volume(n), "{n}");
+        }
     }
 
     #[test]

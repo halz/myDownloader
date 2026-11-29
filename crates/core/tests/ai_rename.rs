@@ -1897,3 +1897,126 @@ async fn synchronous_commands_work_without_a_runtime_on_the_calling_thread() {
     r.wait_ai("9301", AiState::Done).await;
     assert_eq!(r.ai.count(), 1);
 }
+
+// ------------------------------------------------------------- secrets
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_saved_key_is_not_sent_to_another_service_address() {
+    let r = rig_with(AiProvider::OpenaiCompatible, None, None).await;
+    let set_base = |base: &str| {
+        let mut s = r.env.core.get_settings();
+        s.ai.provider = AiProvider::OpenaiCompatible;
+        s.ai.openai_base_url = base.to_string();
+        s.ai.openai_model = "m".into();
+        r.env.core.set_settings(s).unwrap();
+    };
+    // the key is saved for the address in the settings
+    set_base("http://10.255.255.1:9/v1");
+    r.env
+        .core
+        .set_ai_key(AiProvider::OpenaiCompatible, "key-for-the-first-service")
+        .unwrap();
+    // the address is changed to another host: the key must not follow
+    set_base("http://10.255.255.2:9/v1");
+    let t = Instant::now();
+    let e = r.env.core.test_ai().await.unwrap_err();
+    assert!(
+        t.elapsed() < Duration::from_secs(3),
+        "must not even try to connect"
+    );
+    assert!(
+        e.contains("10.255.255.1")
+            && e.contains("10.255.255.2")
+            && e.contains("save the API key again"),
+        "{e}"
+    );
+    assert!(!e.contains("key-for-the-first-service"));
+    // an item fails the same readable way and nothing was sent
+    r.add("9501", "Sample Saga 第7巻.zip").await;
+    let it = r.wait_ai("9501", AiState::Failed).await;
+    assert!(it.ai_error.unwrap().contains("save the API key again"));
+    assert_eq!(r.ai.count(), 0);
+    // saving the key again binds it to the new address; and removing it
+    // forgets the address
+    r.env
+        .core
+        .set_ai_key(AiProvider::OpenaiCompatible, "key-for-the-second")
+        .unwrap();
+    set_base("http://10.255.255.1:9/v1");
+    let e = r.env.core.test_ai().await.unwrap_err();
+    assert!(e.contains("10.255.255.2"), "{e}");
+    // this computer always works, whatever the key was saved for
+    set_base(&r.ai.openai_base());
+    r.env.core.test_ai().await.unwrap();
+    let reqs = r.ai.requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        reqs[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer key-for-the-second")
+    );
+}
+
+#[tokio::test]
+async fn plain_http_is_refused_for_public_hosts_when_the_settings_are_saved() {
+    let r = rig().await;
+    let try_base = |base: &str| {
+        let mut s = r.env.core.get_settings();
+        s.ai.openai_base_url = base.to_string();
+        r.env.core.set_settings(s)
+    };
+    let e = try_base("http://api.example.com/v1").unwrap_err();
+    assert!(e.contains("https://") && e.contains("unencrypted"), "{e}");
+    assert!(try_base("http://8.8.8.8/v1").is_err());
+    for ok in [
+        "https://api.example.com/v1",
+        "http://localhost:11434/v1",
+        "http://192.168.1.20:11434/v1",
+        "http://my-nas:8080/v1",
+    ] {
+        try_base(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+    }
+    // nothing of the refused change was kept
+    assert_eq!(
+        r.env.core.get_settings().ai.openai_base_url,
+        "http://my-nas:8080/v1"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_key_never_appears_in_stored_or_shown_error_text() {
+    let r = rig().await;
+    // a service that echoes the key back in its complaint
+    r.ai.push(Scripted::anthropic_error(
+        401,
+        "authentication_error",
+        &format!("invalid x-api-key: {KEY} (also Bearer abcdefgh12345)"),
+        None,
+    ));
+    r.add("9601", "a.zip").await;
+    let it = r.wait_ai("9601", AiState::Failed).await;
+    let e = it.ai_error.unwrap();
+    assert!(e.contains("401"), "{e}");
+    assert!(
+        !e.contains("TESTKEY") && !e.contains("abcdefgh12345"),
+        "{e}"
+    );
+    // and in what test_ai returns
+    r.ai.push(Scripted::anthropic_error(
+        401,
+        "authentication_error",
+        &format!("bad key {KEY}"),
+        None,
+    ));
+    let e = r.env.core.test_ai().await.unwrap_err();
+    assert!(!e.contains("TESTKEY"), "{e}");
+    // nor in the database
+    let db = rusqlite::Connection::open(r.env.data_dir().join("mydownloader.sqlite3")).unwrap();
+    let found: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM items WHERE ai_error LIKE '%TESTKEY%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(found, 0);
+}

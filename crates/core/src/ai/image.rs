@@ -118,6 +118,26 @@ mod tests {
     }
 
     #[test]
+    fn oversized_images_are_refused_before_they_are_decoded() {
+        // 20001 x 1 pixels: tiny to build, over the side limit
+        let img = image::GrayImage::from_pixel(MAX_SIDE + 1, 1, image::Luma([7]));
+        let mut out = Vec::new();
+        DynamicImage::ImageLuma8(img)
+            .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        assert!(
+            out.len() < MAX_ORIGINAL,
+            "sendable as it is, but must not be"
+        );
+        let e = prepare_cover(&out).unwrap_err();
+        assert!(e.contains("too large"), "{e}");
+        // the limits are what the doc says: bounded memory per image
+        assert!(MAX_ALLOC <= 256 * 1024 * 1024);
+        assert!(MAX_PIXELS * 4 <= 256 * 1024 * 1024);
+        assert!(MAX_SIDE <= 20_000);
+    }
+
+    #[test]
     fn undecodable_covers() {
         let mut broken = png(50, 50);
         broken.truncate(broken.len() / 2);

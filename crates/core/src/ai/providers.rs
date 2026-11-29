@@ -107,11 +107,12 @@ pub fn supports_effort(model: &str) -> bool {
 /// other model the instruction in the prompt and a tolerant reader of the
 /// reply do the work.
 pub fn supports_structured_output(model: &str) -> bool {
+    // an id, or the id followed by a release date (`-20251001`)
     let exact_or_dated = |id: &str| {
         model == id
-            || model
-                .strip_prefix(id)
-                .is_some_and(|r| r.starts_with('-') && r[1..].chars().all(|c| c.is_ascii_digit()))
+            || model.strip_prefix(id).is_some_and(|r| {
+                r.len() == 9 && r.starts_with('-') && r[1..].chars().all(|c| c.is_ascii_digit())
+            })
     };
     let family = |p: &str| {
         model == p
@@ -714,6 +715,96 @@ mod tests {
         ] {
             assert!(!uses_fallbacks(m), "{m}");
         }
+    }
+
+    #[test]
+    fn structured_output_only_for_the_documented_models() {
+        for m in [
+            "claude-fable-5",
+            "claude-fable-5-2",
+            "claude-mythos-5-1",
+            "claude-opus-5-5",
+            "claude-opus-5",
+            "claude-opus-4-8",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5",
+            "claude-haiku-5-5",
+            "claude-haiku-4-5",
+            "claude-haiku-4-5-20251001",
+            "claude-opus-4-5",
+            "claude-opus-4-1",
+            "claude-opus-4-1-20250805",
+        ] {
+            assert!(supports_structured_output(m), "{m}");
+        }
+        for m in [
+            "claude-sonnet-4-5",
+            "claude-sonnet-4-6",
+            "claude-opus-4-6",
+            "claude-opus-4-7",
+            "claude-opus-4",
+            "claude-sonnet-4",
+            "claude-3-5-haiku-latest",
+            "claude-haiku-5",
+            "claude-fable-6",
+            "claude-opus-5-6",
+            "gpt-4o",
+            "",
+        ] {
+            assert!(!supports_structured_output(m), "{m}");
+        }
+        let b = anthropic_body("claude-sonnet-4-6", Some(("image/jpeg", "QUJD")));
+        assert!(b["output_config"].get("format").is_none());
+        assert!(b["messages"][0]["content"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("JSON"));
+    }
+
+    #[test]
+    fn keys_are_removed_from_what_is_stored() {
+        let keys = vec!["sk-ant-SECRET-123456".to_string()];
+        let m = redact(
+            "invalid x-api-key sk-ant-SECRET-123456 (Bearer abcdef123456 and sk-other-9999999)",
+            &keys,
+        );
+        assert!(
+            !m.contains("SECRET") && !m.contains("abcdef123456") && !m.contains("9999999"),
+            "{m}"
+        );
+        assert!(m.contains("invalid x-api-key"));
+        assert_eq!(redact("plain text", &keys), "plain text");
+        assert!(redact(&"x".repeat(5000), &keys).chars().count() <= 601);
+        // a short key is not a license to blank the message
+        assert_eq!(redact("ab cd", &["ab".to_string()]), "ab cd");
+    }
+
+    #[test]
+    fn plain_http_only_for_this_computer_and_the_local_network() {
+        for u in [
+            "https://api.openai.com/v1",
+            "http://localhost:11434/v1",
+            "http://127.0.0.1:1234/v1",
+            "http://192.168.1.20:8080/v1",
+            "http://10.0.0.5/v1",
+            "http://[::1]:8000/v1",
+            "http://ollama-box:11434/v1",
+            "http://box.local/v1",
+        ] {
+            assert!(check_transport(u).is_ok(), "{u}");
+        }
+        for u in [
+            "http://api.openai.com/v1",
+            "http://8.8.8.8/v1",
+            "http://example.com:11434/v1",
+            "http://172.32.0.1/v1",
+            "ftp://localhost/v1",
+        ] {
+            assert!(check_transport(u).is_err(), "{u}");
+        }
+        assert!(check_transport("http://example.com/v1")
+            .unwrap_err()
+            .contains("https://"));
     }
 
     #[test]
