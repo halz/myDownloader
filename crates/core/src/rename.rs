@@ -87,15 +87,30 @@ fn same_file(a: &Path, b: &Path) -> bool {
             return x.dev() == y.dev() && x.ino() == y.ino();
         }
     }
-    #[cfg(not(unix))]
-    {
-        if let (Ok(x), Ok(y)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-            if x == y {
-                return true;
-            }
-        }
+    // identity could not be read
+    if cfg!(unix) {
+        lower(a) == lower(b)
+    } else {
+        same_by_resolution(
+            std::fs::canonicalize(a).ok().as_deref(),
+            std::fs::canonicalize(b).ok().as_deref(),
+            a,
+            b,
+        )
     }
-    lower(a) == lower(b)
+}
+
+/// The decision of [`same_file`] where file identity cannot be read, from
+/// what resolving the two paths gave (`None`: it failed). When both resolve,
+/// the answer is whether the resolved paths are equal, nothing else: on a
+/// directory with per-directory case sensitivity `Book.zip` and `book.zip` can
+/// be two files. Only when resolving fails is the spelling compared ignoring
+/// case.
+fn same_by_resolution(ra: Option<&Path>, rb: Option<&Path>, a: &Path, b: &Path) -> bool {
+    match (ra, rb) {
+        (Some(x), Some(y)) => x == y,
+        _ => lower(a) == lower(b),
+    }
 }
 
 impl Engine {
@@ -486,5 +501,62 @@ impl Engine {
             }
         }
         self.changed();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_by_resolution_never_trusts_the_spelling_when_both_resolve() {
+        let p = |s: &str| PathBuf::from(s);
+        // both resolve, equal: the same file
+        assert!(same_by_resolution(
+            Some(&p("/d/Book.zip")),
+            Some(&p("/d/Book.zip")),
+            &p("/d/book.zip"),
+            &p("/d/Book.zip")
+        ));
+        // both resolve and differ only in case: two files (per-directory case
+        // sensitivity)
+        assert!(!same_by_resolution(
+            Some(&p("/d/Book.zip")),
+            Some(&p("/d/book.zip")),
+            &p("/d/Book.zip"),
+            &p("/d/book.zip")
+        ));
+        // one or both fail to resolve: the spelling decides, ignoring case
+        assert!(same_by_resolution(
+            None,
+            Some(&p("/d/book.zip")),
+            &p("/d/Book.zip"),
+            &p("/d/book.zip")
+        ));
+        assert!(same_by_resolution(
+            None,
+            None,
+            &p("/d/Book.zip"),
+            &p("/d/BOOK.zip")
+        ));
+        assert!(!same_by_resolution(
+            None,
+            None,
+            &p("/d/a.zip"),
+            &p("/d/b.zip")
+        ));
+        assert!(!same_by_resolution(
+            Some(&p("/d/a.zip")),
+            None,
+            &p("/d/a.zip"),
+            &p("/d/b.zip")
+        ));
+        // both resolve to different files with different spelling
+        assert!(!same_by_resolution(
+            Some(&p("/d/a.zip")),
+            Some(&p("/d/b.zip")),
+            &p("/d/a.zip"),
+            &p("/d/b.zip")
+        ));
     }
 }

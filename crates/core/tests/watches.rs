@@ -1279,6 +1279,14 @@ async fn a_held_link_without_a_stand_in_is_judged_by_name_as_before() {
     // still held while its name is there ...
     let w = env.core.check_watch_now(w.id).await.unwrap();
     assert_eq!((w.added_links, w.skipped_links), (1, 1), "{w:?}");
+    // (the re-judgement has recorded a stand-in meanwhile: an old row again)
+    let n = c
+        .execute(
+            "UPDATE watch_links SET stand_in=NULL WHERE status='skipped'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(n, 1);
     // ... released once it is not (the kept copy was renamed)
     let kept = env.item_by_file("7451").id;
     env.core
@@ -1295,4 +1303,99 @@ async fn a_held_link_without_a_stand_in_is_judged_by_name_as_before() {
         .unwrap();
     let w = env.core.check_watch_now(w.id).await.unwrap();
     assert_eq!((w.added_links, w.skipped_links), (2, 0), "{w:?}");
+}
+
+fn rename_opts(find: &str, replace: &str) -> RenameOptions {
+    RenameOptions {
+        find: find.into(),
+        replace: replace.into(),
+        regex: false,
+        case_sensitive: true,
+    }
+}
+
+/// Three services' copies of one volume: the first is kept; when it is
+/// removed the second is kept and the third is held behind *it*, so renaming
+/// the second does not release the third.
+#[tokio::test]
+async fn the_stand_in_follows_a_new_keeper() {
+    let (env, pages) = env_with_pages().await;
+    add_file(&env, "7601", "[ServiceA] Sample Saga 第02巻.zip");
+    add_file(&env, "7602", "[ServiceB] Sample Saga 第02巻.zip");
+    add_file(&env, "7603", "[ServiceC] Sample Saga 第02巻.zip");
+    pages.set(
+        "w",
+        PageSpec::html(&page("Sample Saga", &["7601", "7602", "7603"])),
+    );
+    let w = env
+        .core
+        .add_watch(&pages.url("w"), &env.dest_str(), 15, true)
+        .await
+        .unwrap();
+    assert_eq!((w.added_links, w.skipped_links), (1, 2), "{w:?}");
+    env.wait_state("7601", ItemState::Completed).await;
+    // the first copy goes: the second is queued, the third stays held
+    let a = env.item_by_file("7601").id;
+    env.core.remove_items(&[a], true).await.unwrap();
+    let w = env.core.check_watch_now(w.id).await.unwrap();
+    assert_eq!((w.added_links, w.skipped_links), (2, 1), "{w:?}");
+    env.wait_state("7602", ItemState::Completed).await;
+    assert_eq!(env.items().len(), 1);
+    // the second is renamed: the third stays held, across checks
+    let b = env.item_by_file("7602").id;
+    let rows = env
+        .core
+        .rename_items(&[b], &rename_opts("Sample Saga", "Something Else"))
+        .await
+        .unwrap();
+    assert_eq!(rows[0].status, RenameStatus::Ok, "{rows:?}");
+    for _ in 0..2 {
+        let w = env.core.check_watch_now(w.id).await.unwrap();
+        assert_eq!((w.added_links, w.skipped_links), (2, 1), "{w:?}");
+        assert_eq!(env.items().len(), 1, "the third copy was queued");
+    }
+    // the second is removed: the third is queued
+    env.core.remove_items(&[b], true).await.unwrap();
+    let w = env.core.check_watch_now(w.id).await.unwrap();
+    assert_eq!(w.skipped_links, 0, "{w:?}");
+    assert_eq!(env.items().len(), 1);
+    assert_eq!(env.items()[0].file_id, "7603");
+}
+
+/// A link held because the volume is there (a finished download, not one
+/// this watch queued) is held behind that item: renaming it does not release
+/// the link.
+#[tokio::test]
+async fn a_link_held_because_a_finished_item_has_the_volume_stays_held_after_a_rename() {
+    let (env, pages) = env_with_pages().await;
+    add_file(&env, "7701", "[ServiceA] Sample Saga 第02巻.zip");
+    add_file(&env, "7702", "[ServiceB] Sample Saga 第02巻.zip");
+    env.add(
+        vec![env.link("7701", "[ServiceA] Sample Saga 第02巻.zip", Some(3000))],
+        true,
+    )
+    .await;
+    env.wait_state("7701", ItemState::Completed).await;
+    pages.set("w", PageSpec::html(&page("Sample Saga", &["7702"])));
+    let w = env
+        .core
+        .add_watch(&pages.url("w"), &env.dest_str(), 15, true)
+        .await
+        .unwrap();
+    assert_eq!((w.added_links, w.skipped_links), (0, 1), "{w:?}");
+    let a = env.item_by_file("7701").id;
+    let rows = env
+        .core
+        .rename_items(&[a], &rename_opts("Sample Saga", "Something Else"))
+        .await
+        .unwrap();
+    assert_eq!(rows[0].status, RenameStatus::Ok, "{rows:?}");
+    for _ in 0..2 {
+        let w = env.core.check_watch_now(w.id).await.unwrap();
+        assert_eq!((w.added_links, w.skipped_links), (0, 1), "{w:?}");
+        assert_eq!(env.items().len(), 1);
+    }
+    env.core.remove_items(&[a], true).await.unwrap();
+    let w = env.core.check_watch_now(w.id).await.unwrap();
+    assert_eq!((w.added_links, w.skipped_links), (1, 0), "{w:?}");
 }

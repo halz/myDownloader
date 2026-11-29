@@ -155,36 +155,83 @@ const GENERIC_WORDS: &[&str] = &[
     "data",
 ];
 
-/// Words in a bracket in front that name a format, category, language or
-/// colour edition (with the form they count as): two names that differ in
-/// these are two books, not two services' names for one.
+/// Words that make a bracket in front a *category* bracket (a format, kind,
+/// language or colour edition): two names whose category brackets differ are
+/// two books, not two services' names for one. A bracket counts only when it
+/// consists of nothing but these words (optionally followed by 版 / version /
+/// edition), so a service called `MangaScan` is still a service. The second
+/// element is the category the word stands for; "" marks a word that only
+/// qualifies another (`一般`, `公式`).
 const CATEGORY_WORDS: &[(&str, &str)] = &[
     ("小説", "小説"),
+    ("ノベル", "小説"),
+    ("novel", "小説"),
+    ("ライトノベル", "ライトノベル"),
+    ("ラノベ", "ライトノベル"),
+    ("ノベライズ", "ノベライズ"),
+    ("コミカライズ", "コミカライズ"),
+    ("原作", "原作"),
+    ("アニメ", "アニメ"),
     ("漫画", "漫画"),
     ("マンガ", "漫画"),
     ("まんが", "漫画"),
-    ("コミック", "コミック"),
-    ("ライトノベル", "ライトノベル"),
-    ("ラノベ", "ライトノベル"),
+    ("コミック", "漫画"),
+    ("コミックス", "漫画"),
+    ("manga", "漫画"),
+    ("comic", "漫画"),
+    ("comics", "漫画"),
+    ("分冊", "分冊"),
+    ("単行本", "単行本"),
+    ("雑誌", "雑誌"),
+    ("絵本", "絵本"),
+    ("児童書", "児童書"),
+    ("ファンブック", "ファンブック"),
+    ("翻訳", "翻訳"),
+    ("原書", "原書"),
+    ("文庫", "文庫"),
+    ("新書", "新書"),
+    ("電子", "電子"),
     ("成年", "成年"),
+    ("adult", "成年"),
     ("カラー", "カラー"),
+    ("フルカラー", "カラー"),
+    ("color", "カラー"),
+    ("colour", "カラー"),
     ("モノクロ", "モノクロ"),
     ("白黒", "モノクロ"),
-    ("英語", "英語"),
-    ("日本語", "日本語"),
-    ("中国語", "中国語"),
-    ("韓国語", "韓国語"),
+    ("mono", "モノクロ"),
+    ("monochrome", "モノクロ"),
+    ("英語", "english"),
     ("english", "english"),
+    ("en", "english"),
+    ("eng", "english"),
+    ("日本語", "japanese"),
     ("japanese", "japanese"),
+    ("jp", "japanese"),
+    ("jpn", "japanese"),
+    ("中国語", "chinese"),
+    ("中文", "chinese"),
     ("chinese", "chinese"),
+    ("cn", "chinese"),
+    ("韓国語", "korean"),
     ("korean", "korean"),
+    ("kr", "korean"),
     ("french", "french"),
     ("german", "german"),
     ("spanish", "spanish"),
-    ("novel", "小説"),
-    ("manga", "漫画"),
-    ("comic", "コミック"),
+    ("一般", ""),
+    ("general", ""),
+    ("公式", ""),
+    ("official", ""),
 ];
+
+/// Endings of a category bracket that say nothing more.
+const CATEGORY_ENDINGS: &[&str] = &["版", "version", "edition", "ver"];
+
+/// Medium labels services add to anything: on one side only they do not
+/// keep two names apart (`(コミック) [A]` and `[B]`). Every other category
+/// does (a language, a colour, a novelisation ...).
+const WEAK_CATEGORIES: &[&str] = &["漫画"];
 
 /// Titles that name a collection rather than one work: a different author in
 /// front is a different book.
@@ -209,23 +256,71 @@ const COLLECTION_TOKENS: &[&str] = &[
     "selection",
     "selected",
     "treasury",
+    "stories",
+    "poems",
+    "essays",
+    "tales",
 ];
 
-/// The category words of a folded bracket text, in one canonical form.
-fn categories(prefix: &str) -> String {
-    let mut found: Vec<&str> = CATEGORY_WORDS
-        .iter()
-        .filter(|(w, _)| prefix.contains(w))
-        .map(|(_, c)| *c)
-        .collect();
-    found.sort_unstable();
-    found.dedup();
-    found.join(",")
+/// Splits `s` into category words; `None` unless all of it is.
+fn decompose(s: &str) -> Option<Vec<&'static str>> {
+    if s.is_empty() {
+        return Some(vec![]);
+    }
+    for (w, c) in CATEGORY_WORDS {
+        if let Some(rest) = s.strip_prefix(w) {
+            if let Some(mut tail) = decompose(rest) {
+                if !c.is_empty() {
+                    tail.push(c);
+                }
+                return Some(tail);
+            }
+        }
+    }
+    None
+}
+
+/// The categories a (folded) bracket text names, when the whole bracket is
+/// category words.
+fn bracket_categories(folded: &str) -> Vec<&'static str> {
+    let mut candidates = vec![folded];
+    for e in CATEGORY_ENDINGS {
+        if let Some(h) = folded.strip_suffix(e) {
+            candidates.push(h);
+        }
+    }
+    for c in candidates {
+        if let Some(v) = decompose(c) {
+            return v;
+        }
+    }
+    vec![]
+}
+
+fn join_categories(mut v: Vec<&str>) -> String {
+    v.sort_unstable();
+    v.dedup();
+    v.join(",")
+}
+
+/// No category beyond medium labels.
+fn only_weak(cats: &str) -> bool {
+    cats.split(',')
+        .filter(|c| !c.is_empty())
+        .all(|c| WEAK_CATEGORIES.contains(&c))
+}
+
+/// Do two sets of categories (joined) allow two names to be one book? Equal
+/// ones do; a missing one on a side does when the other side names only
+/// medium labels; two different ones never do.
+fn categories_compatible(a: &str, b: &str) -> bool {
+    a == b || (a.is_empty() && only_weak(b)) || (b.is_empty() && only_weak(a))
 }
 
 fn is_collection_title(k: &TitleKey) -> bool {
     let f = fold(&k.title);
-    COLLECTION_WORDS.iter().any(|w| f.contains(w))
+    f.ends_with('集')
+        || COLLECTION_WORDS.iter().any(|w| f.contains(w))
         || tokens_of(&k.title)
             .iter()
             .any(|t| COLLECTION_TOKENS.contains(&t.as_str()))
@@ -558,6 +653,8 @@ struct Parsed {
     prefix: String,
     /// The `(n)` at the end of a name that has a real volume (may be empty).
     counter: String,
+    /// The categories named by the brackets in front, joined (may be empty).
+    cats: String,
 }
 
 /// Normalises and bounds the input: NFKC, at most [`MAX_NAME_CHARS`] chars.
@@ -589,6 +686,9 @@ fn parse(name: &str) -> Parsed {
                     leading,
                 } => {
                     let inner_t = inner.trim();
+                    if *leading && !is_title_bracket(*open) && !inner_t.is_empty() {
+                        out.cats.extend(bracket_categories(&fold(inner_t)));
+                    }
                     if inner_t.is_empty() {
                         out.base.push(' ');
                     } else if is_title_bracket(*open) {
@@ -641,6 +741,7 @@ fn parse(name: &str) -> Parsed {
         base,
         vol_groups,
         prefix,
+        cats,
     } = built;
     let base = strip_trailing_tags(&base);
     let (mut volume, rest) = take_volume(&base);
@@ -682,6 +783,7 @@ fn parse(name: &str) -> Parsed {
         part,
         prefix: fold(&prefix.join(" ")),
         counter,
+        cats: join_categories(cats),
     }
 }
 
@@ -691,6 +793,8 @@ struct Built {
     vol_groups: Vec<VolGroup>,
     /// Author / circle / category brackets in front of the title.
     prefix: Vec<String>,
+    /// The categories named by the brackets in front.
+    cats: Vec<&'static str>,
 }
 
 struct VolGroup {
@@ -817,7 +921,7 @@ pub fn title_key(name: &str) -> Option<TitleKey> {
         title: p.title,
         volume: p.volume,
         part: p.part,
-        variant: make_variant(&p.prefix, &p.counter),
+        variant: make_variant(&p.prefix, &p.counter, &p.cats),
     })
 }
 
@@ -872,18 +976,33 @@ pub fn is_weak(k: &TitleKey) -> bool {
     short || generic * 2 > toks.len()
 }
 
-/// `prefix` and `counter` as stored in `TitleKey.variant` (`|` cannot occur
-/// in a folded prefix; a value without it is a prefix alone).
-fn make_variant(prefix: &str, counter: &str) -> String {
-    if counter.is_empty() {
-        prefix.to_string()
+/// `prefix`, `counter` and the categories as stored in `TitleKey.variant`
+/// (`|` cannot occur in a folded prefix; a value without it is a prefix
+/// alone, one with a single `|` has no categories).
+fn make_variant(prefix: &str, counter: &str, cats: &str) -> String {
+    if cats.is_empty() {
+        if counter.is_empty() {
+            prefix.to_string()
+        } else {
+            format!("{prefix}|{counter}")
+        }
     } else {
-        format!("{prefix}|{counter}")
+        format!("{prefix}|{counter}|{cats}")
     }
 }
 
+fn split_variant3(v: &str) -> (&str, &str, &str) {
+    let mut it = v.splitn(3, '|');
+    (
+        it.next().unwrap_or(""),
+        it.next().unwrap_or(""),
+        it.next().unwrap_or(""),
+    )
+}
+
 fn split_variant(v: &str) -> (&str, &str) {
-    v.split_once('|').unwrap_or((v, ""))
+    let (p, c, _) = split_variant3(v);
+    (p, c)
 }
 
 /// One short word (`短編集`, `画集`): it says little about which book it is.
@@ -956,7 +1075,11 @@ pub fn insert_key(set: &mut std::collections::HashSet<KeyId>, k: &TitleKey, size
     let mut pslots = slots(p);
     if !p.is_empty() {
         // "some bracket of this kind" for the loose rule
-        pslots.push(format!("~{}", categories(p)));
+        let cats = split_variant3(&k.variant).2;
+        pslots.push(format!("~{cats}"));
+        if !cats.is_empty() && only_weak(cats) {
+            pslots.push("~weak".to_string());
+        }
     }
     for ps in pslots {
         for cs in slots(c) {
@@ -994,21 +1117,75 @@ pub fn is_clear_volume(k: &TitleKey) -> bool {
 
 /// What makes two links the same volume of the same work whatever bracket
 /// (`[Service]`) is in front: the folded title, the volume, the split part
-/// and the `(n)` counter. `None` unless the name has a clear volume and a
-/// title that is neither generic nor weak.
-pub fn duplicate_signature(k: &TitleKey) -> Option<String> {
+/// and the `(n)` counter, and which categories the brackets in front name
+/// (see [`DupSig::matches`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DupSig {
+    base: String,
+    cats: String,
+}
+
+impl DupSig {
+    /// The same book: the same base, and categories that allow it (equal, or
+    /// missing on one side when the other names only a medium label).
+    pub fn matches(&self, other: &DupSig) -> bool {
+        self.base == other.base && categories_compatible(&self.cats, &other.cats)
+    }
+}
+
+/// A set of signatures with a payload, looked up by [`DupSig::matches`]: the
+/// first entry that matches is the one found.
+#[derive(Debug, Clone)]
+pub struct DupIndex<T> {
+    map: std::collections::HashMap<String, Vec<(DupSig, T)>>,
+}
+
+impl<T> Default for DupIndex<T> {
+    fn default() -> Self {
+        DupIndex {
+            map: Default::default(),
+        }
+    }
+}
+
+impl<T> DupIndex<T> {
+    pub fn get(&self, sig: &DupSig) -> Option<&T> {
+        self.map
+            .get(&sig.base)?
+            .iter()
+            .find(|(s, _)| s.matches(sig))
+            .map(|(_, v)| v)
+    }
+
+    /// Adds an entry unless one that matches is there already (the first
+    /// stays).
+    pub fn insert(&mut self, sig: DupSig, val: T) {
+        if self.get(&sig).is_none() {
+            self.map
+                .entry(sig.base.clone())
+                .or_default()
+                .push((sig, val));
+        }
+    }
+}
+
+/// `None` unless the name has a clear volume and a title that is neither
+/// generic, weak, a short word nor a collection.
+pub fn duplicate_signature(k: &TitleKey) -> Option<DupSig> {
     if !is_clear_volume(k) {
         return None;
     }
-    let (p, c) = split_variant(&k.variant);
-    Some(format!(
-        "{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}",
-        fold(&k.title),
-        canon_volume(&k.volume),
-        canon_part(&k.part),
-        c,
-        categories(p)
-    ))
+    let (_, c, cats) = split_variant3(&k.variant);
+    Some(DupSig {
+        base: format!(
+            "{}\u{1}{}\u{1}{}\u{1}{}",
+            fold(&k.title),
+            canon_volume(&k.volume),
+            canon_part(&k.part),
+            c
+        ),
+        cats: cats.to_string(),
+    })
 }
 
 /// [`contains_key`]; with `loose` a different bracket in front on both sides
@@ -1032,9 +1209,16 @@ pub fn contains_key_with(
         } else {
             let mut out = vec![(v.to_string(), false), (String::new(), needs)];
             if loose && is_clear_volume(k) {
-                // a file with some other bracket in front, of the same kind
-                // (a category, language or colour is part of what it is)
-                out.push((format!("~{}", categories(v)), false));
+                // a file with some other bracket in front whose categories
+                // allow it (a language, colour or kind of book is part of
+                // what it is; a bare medium label is not)
+                let lc = split_variant3(&k.variant).2;
+                out.push((format!("~{lc}"), false));
+                if lc.is_empty() {
+                    out.push(("~weak".to_string(), false));
+                } else if only_weak(lc) {
+                    out.push(("~".to_string(), false));
+                }
             }
             out
         }
@@ -1595,10 +1779,11 @@ mod tests {
                 "夜明けの測量士 [カラー版] 3.zip",
             ),
         ] {
-            assert!(
-                sig(a).is_none() || sig(a) != sig(b),
-                "{a:?} and {b:?} must not be duplicates"
-            );
+            let dup = match (sig(a), sig(b)) {
+                (Some(x), Some(y)) => x.matches(&y),
+                _ => false,
+            };
+            assert!(!dup, "{a:?} and {b:?} must not be duplicates");
         }
         // the owner's real case: two scan services, a clear title
         assert!(sig("[スキャンA] 夜明けの測量士 第01巻.zip").is_some());
@@ -1648,6 +1833,132 @@ mod tests {
             &title_key("[スキャンB] 夜明けの測量士 3.zip").unwrap(),
             Some(9),
             true
+        ));
+    }
+
+    /// A bracket is a category only when it consists of category words; a
+    /// service whose name merely contains one is still a service. A category
+    /// on one side only keeps two names apart when it names a different kind
+    /// of book (a language, colour, derivative, edition), not for a bare
+    /// medium label (コミック, 漫画, comic ...).
+    #[test]
+    fn category_brackets_are_whole_brackets_and_the_one_sided_rule() {
+        let sig = |n: &str| title_key(n).and_then(|k| duplicate_signature(&k));
+        let dup = |a: &str, b: &str| match (sig(a), sig(b)) {
+            (Some(x), Some(y)) => x.matches(&y),
+            _ => false,
+        };
+        let t = "夜明けの測量士 3.zip";
+        let e = "Dawn Surveyor 3.zip";
+        // services whose names contain a category word: genuine duplicates
+        for (a, b) in [
+            (format!("[MangaScan] {e}"), format!("[BookScan] {e}")),
+            (format!("[ComicRaw] {e}"), format!("[MangaRaw] {e}")),
+            (format!("[漫画スキャン] {t}"), format!("[スキャンB] {t}")),
+            (
+                format!("[カラースキャン工房] {t}"),
+                format!("[スキャンB] {t}"),
+            ),
+            (format!("[NovelScans] {e}"), format!("[ScanB] {e}")),
+            (
+                format!("(コミック) [ServiceA] {e}"),
+                format!("[ServiceB] {e}"),
+            ),
+            (
+                format!("(一般コミック) [ServiceA] {e}"),
+                format!("[ServiceB] {e}"),
+            ),
+            (format!("[漫画] [ServiceA] {e}"), format!("[ServiceB] {e}")),
+            (format!("[スキャンA] {t}"), format!("[スキャンB] {t}")),
+            (format!("[ServiceA] {e}"), e.to_string()),
+            (format!("[田中] {e}"), format!("[鈴木] {e}")),
+        ] {
+            assert!(dup(&a, &b), "{a:?} and {b:?} must merge");
+        }
+        // different kinds of book: apart, on both sides or on one
+        for (a, b) in [
+            ("[ノベル]", "[コミカライズ]"),
+            ("[原作]", "[コミカライズ]"),
+            ("[ノベライズ]", "[スキャンA]"),
+            ("[分冊版]", "[単行本]"),
+            ("[color]", "[mono]"),
+            ("[フルカラー]", "[スキャンA]"),
+            ("[EN]", "[JP]"),
+            ("[ENG]", "[中文]"),
+            ("[中文版]", "[日本語版]"),
+            ("[CN]", "[KR]"),
+            ("[JPN]", "[English version]"),
+            ("[翻訳版]", "[原書]"),
+            ("[アニメ版]", "[原作]"),
+            ("[絵本]", "[児童書]"),
+            ("[公式ファンブック]", "[スキャンA]"),
+            ("[ファンブック]", "[スキャンA]"),
+            ("[雑誌]", "[単行本]"),
+            ("[文庫]", "[新書]"),
+            ("[電子版]", "[雑誌]"),
+            ("[小説]", "[漫画]"),
+            ("[小説]", "[スキャンA]"),
+            ("[ライトノベル]", "[コミック]"),
+            ("[カラー版]", "[モノクロ版]"),
+            ("[英語版]", "[日本語版]"),
+            ("(English)", "(Japanese)"),
+            ("(一般小説) [作者]", "(一般コミック) [作者]"),
+            ("[Colour Edition]", "[Monochrome edition]"),
+        ] {
+            let (a, b) = (format!("{a} {e}"), format!("{b} {e}"));
+            assert!(!dup(&a, &b), "{a:?} and {b:?} must stay apart");
+        }
+        // collections: a different author in front is a different book
+        for (a, b) in [
+            ("[作者A] 詩集 2.zip", "[作者B] 詩集 2.zip"),
+            ("[作者A] エッセイ集 2.zip", "[作者B] エッセイ集 2.zip"),
+            ("[作者A] イラスト集 2.zip", "[作者B] イラスト集 2.zip"),
+            ("[作者A] 句集 2.zip", "[作者B] 句集 2.zip"),
+            ("[作者A] 歌集 2.zip", "[作者B] 歌集 2.zip"),
+            ("[作者A] 論集 2.zip", "[作者B] 論集 2.zip"),
+            ("[作者A] 対談集 2.zip", "[作者B] 対談集 2.zip"),
+            ("[作者A] 自選集 2.zip", "[作者B] 自選集 2.zip"),
+            (
+                "[Author A] Short Stories 2.zip",
+                "[Author B] Short Stories 2.zip",
+            ),
+            ("[Author A] Stories 2.zip", "[Author B] Stories 2.zip"),
+            ("[Author A] Poems 2.zip", "[Author B] Poems 2.zip"),
+            ("[Author A] Essays 2.zip", "[Author B] Essays 2.zip"),
+            ("[Author A] Tales 2.zip", "[Author B] Tales 2.zip"),
+            (
+                "[Author A] Complete Works 2.zip",
+                "[Author B] Complete Works 2.zip",
+            ),
+        ] {
+            assert!(!dup(a, b), "{a:?} and {b:?} must stay apart");
+        }
+        // the existing-file lookup follows the same rules
+        let has = |disk: &str, link: &str| {
+            let mut set = std::collections::HashSet::new();
+            insert_key(&mut set, &title_key(disk).unwrap(), Some(1));
+            contains_key_with(&set, &title_key(link).unwrap(), Some(9), true)
+        };
+        assert!(has(&format!("[MangaScan] {e}"), &format!("[BookScan] {e}")));
+        assert!(has(
+            &format!("[漫画] [ServiceA] {e}"),
+            &format!("[ServiceB] {e}")
+        ));
+        assert!(has(
+            &format!("[ServiceA] {e}"),
+            &format!("[漫画] [ServiceB] {e}")
+        ));
+        assert!(!has(
+            &format!("[EN] [ServiceA] {e}"),
+            &format!("[JP] [ServiceA] {e}")
+        ));
+        assert!(!has(
+            &format!("[フルカラー] [ServiceA] {e}"),
+            &format!("[ServiceB] {e}")
+        ));
+        assert!(!has(
+            &format!("[ServiceA] {e}"),
+            &format!("[ノベライズ] [ServiceB] {e}")
         ));
     }
 

@@ -2643,3 +2643,45 @@ async fn a_held_duplicate_survives_the_ai_step_renaming_the_kept_copy() {
     let w = r.env.core.check_watch_now(w.id).await.unwrap();
     assert_eq!(w.skipped_links, 0, "{w:?}");
 }
+
+/// Three copies: the first removed, the second renamed by the AI step; the
+/// third stays held, and is queued only when the second is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_stand_in_follows_a_new_keeper_through_the_ai_step() {
+    let r = rig().await;
+    let pages = start_pages().await;
+    for (id, name) in [
+        ("9990", "[ServiceA] Dawn Atlas 第02巻.zip"),
+        ("9991", "[ServiceB] Dawn Atlas 第02巻.zip"),
+        ("9992", "[ServiceC] Dawn Atlas 第02巻.zip"),
+    ] {
+        r.env.mock.state.add_file(id, name, payload(3000, 8));
+    }
+    let html = "<html><head><title>Scans</title></head><body>\
+        <a href=\"https://rapidgator.net/file/9990/a.zip.html\">a</a>\
+        <a href=\"https://rapidgator.net/file/9991/b.zip.html\">b</a>\
+        <a href=\"https://rapidgator.net/file/9992/c.zip.html\">c</a></body></html>";
+    pages.set("w", PageSpec::html(html));
+    let w = r
+        .env
+        .core
+        .add_watch(&pages.url("w"), &r.env.dest_str(), 15, true)
+        .await
+        .unwrap();
+    assert_eq!((w.added_links, w.skipped_links), (1, 2), "{w:?}");
+    let first = r.wait_ai("9990", AiState::Done).await;
+    r.env.core.remove_items(&[first.id], true).await.unwrap();
+    // the second is queued now and goes through the AI step
+    let w = r.env.core.check_watch_now(w.id).await.unwrap();
+    assert_eq!((w.added_links, w.skipped_links), (2, 1), "{w:?}");
+    let second = r.wait_ai("9991", AiState::Done).await;
+    assert_eq!(second.name, "Sample Saga 第03巻.zip");
+    for _ in 0..2 {
+        let w = r.env.core.check_watch_now(w.id).await.unwrap();
+        assert_eq!((w.added_links, w.skipped_links), (2, 1), "{w:?}");
+        assert_eq!(r.env.items().len(), 1, "{:?}", files_under(&r.env.dest()));
+    }
+    r.env.core.remove_items(&[second.id], true).await.unwrap();
+    let w = r.env.core.check_watch_now(w.id).await.unwrap();
+    assert_eq!(w.skipped_links, 0, "{w:?}");
+}

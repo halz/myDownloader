@@ -8,7 +8,7 @@ use crate::links::ParsedLink;
 use crate::pages::{fetch_page, PageContent, PageOutcome, Validators};
 use crate::types::*;
 use crate::util::now_secs;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -487,17 +487,22 @@ impl Core {
                 .pending
                 .get_or_insert_with(|| self.pending_signatures())
                 .clone();
+            let completed = progress
+                .completed
+                .get_or_insert_with(|| self.completed_signatures())
+                .clone();
             for l in &online {
                 let sig = self.link_signature(l, &settings);
-                // the copy that stands in for this link, when it is a duplicate
-                let stand = sig.as_ref().and_then(|s| {
-                    progress
-                        .kept
-                        .get(s)
-                        .map(|f| Stand::File(f.clone()))
-                        .or_else(|| pending.get(s).map(|i| Stand::Item(*i)))
+                // the copy on its way that stands in for this link (a
+                // duplicate), and, for what is held, any copy that does
+                let way = sig
+                    .as_ref()
+                    .and_then(|s| stand_on_its_way(&progress.kept, &pending, s));
+                let stand = way.clone().or_else(|| {
+                    sig.as_ref()
+                        .and_then(|s| completed.get(s).map(|i| Stand::Item(*i)))
                 });
-                let dup = l.duplicate_of.is_some() || stand.is_some();
+                let dup = l.duplicate_of.is_some() || way.is_some();
                 if (settings.skip_existing && l.exists_locally) || dup {
                     progress.skipped += 1;
                     held.push((
@@ -598,31 +603,37 @@ impl Core {
             .pending
             .get_or_insert_with(|| self.pending_signatures())
             .clone();
+        let completed = progress
+            .completed
+            .get_or_insert_with(|| self.completed_signatures())
+            .clone();
         let mut released: Vec<&CheckedLink> = vec![];
-        let mut reheld: Vec<SkippedRow> = vec![];
+        // links that stay held, with the copy that stands in for each
+        let mut reheld: Vec<(SkippedRow, Option<Stand>)> = vec![];
+        let held_row = |l: &CheckedLink| SkippedRow {
+            file_id: l.file_id.clone(),
+            url: l.url.clone(),
+            name: l.name.clone(),
+            size: l.size,
+            stand_in: None,
+        };
         for l in &links {
+            let sig = self.link_signature(l, settings);
+            let way = sig
+                .as_ref()
+                .and_then(|s| stand_on_its_way(&progress.kept, &pending, s));
+            let stand = way.clone().or_else(|| {
+                sig.as_ref()
+                    .and_then(|s| completed.get(s).map(|i| Stand::Item(*i)))
+            });
             if settings.skip_existing && l.exists_locally {
+                // (held because the volume is there: behind the finished
+                // item that has it, when there is one)
+                reheld.push((held_row(l), stand));
                 continue;
             }
-            let sig = self.link_signature(l, settings);
-            let stand = sig.as_ref().and_then(|s| {
-                progress
-                    .kept
-                    .get(s)
-                    .map(|f| Stand::File(f.clone()))
-                    .or_else(|| pending.get(s).map(|i| Stand::Item(*i)))
-            });
-            if l.duplicate_of.is_some() || stand.is_some() {
-                // (remember which copy stands in for it now)
-                if let Some(id) = self.resolve_stand(stand) {
-                    reheld.push(SkippedRow {
-                        file_id: l.file_id.clone(),
-                        url: l.url.clone(),
-                        name: l.name.clone(),
-                        size: l.size,
-                        stand_in: Some(id),
-                    });
-                }
+            if l.duplicate_of.is_some() || way.is_some() {
+                reheld.push((held_row(l), stand));
                 continue;
             }
             if let Some(s) = sig {
@@ -630,25 +641,37 @@ impl Core {
             }
             released.push(l);
         }
+        if !released.is_empty() {
+            let to_queue: Vec<NewLink> = released.iter().map(|l| new_link(l, &w.url)).collect();
+            self.queue_links(w, page, progress, to_queue).await?;
+            let rec: Vec<(String, &str)> = released
+                .iter()
+                .map(|l| (format!("f:{}", l.file_id), "queued"))
+                .collect();
+            db.upsert_watch_links(w.id, &rec, now)?;
+        }
+        // (after queueing: a link held behind a copy queued just now points
+        // at that copy's item)
+        let reheld: Vec<SkippedRow> = reheld
+            .into_iter()
+            .filter_map(|(mut r, st)| {
+                r.stand_in = self.resolve_stand(st);
+                r.stand_in.map(|_| r)
+            })
+            .collect();
         if !reheld.is_empty() {
             db.watch_set_skipped(w.id, &reheld, now)?;
         }
-        if released.is_empty() {
-            return Ok(());
-        }
-        let to_queue: Vec<NewLink> = released.iter().map(|l| new_link(l, &w.url)).collect();
-        self.queue_links(w, page, progress, to_queue).await?;
-        let rec: Vec<(String, &str)> = released
-            .iter()
-            .map(|l| (format!("f:{}", l.file_id), "queued"))
-            .collect();
-        db.upsert_watch_links(w.id, &rec, now)?;
         Ok(())
     }
 
     /// The duplicate signature of a link (`None` with the setting off, or for
     /// a name that is not a clear volume of a clear title).
-    fn link_signature(&self, l: &CheckedLink, settings: &Settings) -> Option<String> {
+    fn link_signature(
+        &self,
+        l: &CheckedLink,
+        settings: &Settings,
+    ) -> Option<crate::titlekey::DupSig> {
         if !settings.skip_duplicate_volumes {
             return None;
         }
@@ -660,8 +683,8 @@ impl Core {
     /// Signatures of the volumes in the download list that are still on their
     /// way (queued or running), with the item; a paused or failed one stands
     /// in for nothing.
-    fn pending_signatures(&self) -> HashMap<String, i64> {
-        let mut out = HashMap::new();
+    fn pending_signatures(&self) -> crate::titlekey::DupIndex<i64> {
+        let mut out = crate::titlekey::DupIndex::default();
         for i in self.inner.db.all_items().unwrap_or_default() {
             // (a finished one whose file is there counts as existing)
             if !matches!(
@@ -676,7 +699,29 @@ impl Core {
             if let Some(sig) = crate::titlekey::title_key(&i.name)
                 .and_then(|k| crate::titlekey::duplicate_signature(&k))
             {
-                out.entry(sig).or_insert(i.id);
+                out.insert(sig, i.id);
+            }
+        }
+        out
+    }
+
+    /// Signatures of the finished downloads whose file is still there, with
+    /// the item.
+    fn completed_signatures(&self) -> crate::titlekey::DupIndex<i64> {
+        let mut out = crate::titlekey::DupIndex::default();
+        for i in self.inner.db.all_items().unwrap_or_default() {
+            if i.state != ItemState::Completed
+                || !i
+                    .final_path
+                    .as_deref()
+                    .is_some_and(|p| std::path::Path::new(p).exists())
+            {
+                continue;
+            }
+            if let Some(sig) = crate::titlekey::title_key(&i.name)
+                .and_then(|k| crate::titlekey::duplicate_signature(&k))
+            {
+                out.insert(sig, i.id);
             }
         }
         out
@@ -768,13 +813,28 @@ struct Progress {
     skipped: u32,
     /// Duplicate signatures of the links queued in this check (with the
     /// link's file id): the first of a group is kept, the others are held.
-    kept: HashMap<String, String>,
+    kept: crate::titlekey::DupIndex<String>,
     /// Duplicate signatures of what is in the download list already.
-    pending: Option<HashMap<String, i64>>,
+    pending: Option<crate::titlekey::DupIndex<i64>>,
+    /// The same for finished downloads whose file is there.
+    completed: Option<crate::titlekey::DupIndex<i64>>,
+}
+
+/// The copy of a volume that is on its way: queued in this check, or in the
+/// list (queued or running).
+fn stand_on_its_way(
+    kept: &crate::titlekey::DupIndex<String>,
+    pending: &crate::titlekey::DupIndex<i64>,
+    sig: &crate::titlekey::DupSig,
+) -> Option<Stand> {
+    kept.get(sig)
+        .map(|f| Stand::File(f.clone()))
+        .or_else(|| pending.get(sig).map(|i| Stand::Item(*i)))
 }
 
 /// What stands in for a duplicate link: an item of the list, or the link of
 /// this check that was just queued (its item exists after queueing).
+#[derive(Clone)]
 enum Stand {
     Item(i64),
     File(String),

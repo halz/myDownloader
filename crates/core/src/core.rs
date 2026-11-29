@@ -9,7 +9,9 @@ use crate::extract::{Extractor, RealExtractor};
 use crate::links::{extract_links, ParsedLink};
 use crate::pages::{fetch_page, page_urls, PageClient, PageOutcome};
 use crate::session::{CredentialStore, Session};
-use crate::titlekey::{contains_key_with, duplicate_signature, insert_key, title_key, KeyId};
+use crate::titlekey::{
+    contains_key_with, duplicate_signature, insert_key, title_key, DupIndex, DupSig, KeyId,
+};
 use crate::types::*;
 use crate::util::now_secs;
 use std::collections::{HashSet, VecDeque};
@@ -1311,24 +1313,29 @@ pub(crate) fn mark_duplicates(links: &mut [CheckedLink], on: bool) {
     if !on {
         return;
     }
-    let sigs: Vec<Option<String>> = links
+    let sigs: Vec<Option<DupSig>> = links
         .iter()
         .map(|l| l.title_key.as_ref().and_then(duplicate_signature))
         .collect();
-    let mut keeper: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for (i, l) in links.iter().enumerate() {
-        if let Some(sig) = &sigs[i] {
-            if l.status == LinkStatus::Online {
-                keeper.entry(sig.as_str()).or_insert(i);
+    // the first online link of a book is kept; later online links of it, and
+    // offline ones, point at it
+    let mut keeper: DupIndex<usize> = DupIndex::default();
+    let mut dup_of: Vec<Option<usize>> = vec![None; links.len()];
+    for pass_online in [true, false] {
+        for i in 0..links.len() {
+            let Some(sig) = &sigs[i] else { continue };
+            if (links[i].status == LinkStatus::Online) != pass_online {
+                continue;
+            }
+            match keeper.get(sig) {
+                Some(&k) => dup_of[i] = Some(k),
+                None if pass_online => keeper.insert(sig.clone(), i),
+                None => {}
             }
         }
     }
     for i in 0..links.len() {
-        let Some(sig) = &sigs[i] else { continue };
-        let Some(&k) = keeper.get(sig.as_str()) else {
-            continue;
-        };
-        if k != i {
+        if let Some(k) = dup_of[i] {
             let (url, exists) = (links[k].url.clone(), links[k].exists_locally);
             links[i].duplicate_of = Some(url);
             if exists {

@@ -112,12 +112,22 @@ pub fn sanitize_component(input: &str) -> String {
     // stays.
     if s.len() > 200 {
         let (base, ext) = split_suffix(&s);
-        let ext = if ext.len() <= 24 { ext } else { String::new() };
-        let mut cut = 200usize.saturating_sub(ext.len()).min(base.len());
-        while !base.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        let head = base[..cut].trim_end_matches(['.', ' ']);
+        // The base gives way first; the suffix is cut only when it alone
+        // does not leave room for a character of the name.
+        let cut_to = |t: &str, max: usize| -> String {
+            let mut c = max.min(t.len());
+            while !t.is_char_boundary(c) {
+                c -= 1;
+            }
+            t[..c].to_string()
+        };
+        let ext = if ext.len() > 190 {
+            cut_to(&ext, 190)
+        } else {
+            ext
+        };
+        let head = cut_to(&base, 200 - ext.len());
+        let head = head.trim_end_matches(['.', ' ']);
         s = if head.is_empty() {
             format!("_{ext}")
         } else {
@@ -348,5 +358,43 @@ mod host_tests {
         ] {
             assert!(!is_private_host(h), "{h}");
         }
+    }
+
+    #[test]
+    fn long_names_keep_their_suffix_and_never_go_empty() {
+        let ok = |name: &str| {
+            let out = sanitize_component(name);
+            assert!(!out.is_empty(), "{name:?}");
+            assert!(out.len() <= 200, "{} bytes for {:?}", out.len(), name.len());
+            // (a char boundary: the result is valid text by construction;
+            // this also checks it is not cut in the middle of a sequence)
+            assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+            out
+        };
+        // whole suffixes stay
+        assert!(ok(&format!("{}.part2.rar", "長".repeat(70))).ends_with(".part2.rar"));
+        assert!(ok(&format!("{}.7z.001", "a".repeat(300))).ends_with(".7z.001"));
+        assert!(ok(&format!("{}.tar.gz", "😀".repeat(60))).ends_with(".tar.gz"));
+        assert!(ok(&format!("{}.r00", "é".repeat(150))).ends_with(".r00"));
+        // a long extension is not dropped: the base gives way first
+        let ext = format!(".{}", "x".repeat(40));
+        let out = ok(&format!("{}{ext}", "a".repeat(300)));
+        assert!(out.ends_with(&ext), "{out:?}");
+        assert!(out.starts_with('a'));
+        let ext = format!(".{}", "拡".repeat(20)); // 61 bytes
+        let out = ok(&format!("{}{ext}", "長".repeat(80)));
+        assert!(out.ends_with(&ext), "{out:?}");
+        assert!(out.contains('長'));
+        // a suffix that alone does not fit is cut last, with something of
+        // the name in front of it
+        let ext = format!(".{}", "y".repeat(250));
+        let out = ok(&format!("{}{ext}", "b".repeat(10)));
+        assert!(out.contains('y'));
+        let out = ok(&format!("name.{}", "拡".repeat(100)));
+        assert!(out.contains('拡'));
+        // nothing but dots and spaces never gives an empty name
+        assert_eq!(ok(&format!("{}.zip", ".".repeat(300))), "_.zip");
+        let out = ok(&" ".repeat(300));
+        assert!(!out.is_empty());
     }
 }
