@@ -2,6 +2,8 @@ name: Release
 
 # Run by hand: Actions -> Release -> Run workflow.
 #
+# `os` chooses which installers to build (default: Windows only).
+#
 # - `release_tag` empty: build only. No tag and no release are created; the
 #   installers are available as artifacts of the run.
 # - `release_tag` set (for example `v0.1.0`, which must equal `v` + the version
@@ -19,6 +21,16 @@ on:
         required: false
         type: string
         default: ''
+      os:
+        description: 'Which installers to build. Later runs with the same release_tag add to the same draft.'
+        required: false
+        type: choice
+        default: windows
+        options:
+          - windows
+          - macos
+          - linux
+          - all
 
 permissions:
   contents: read
@@ -108,16 +120,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            args: ''
-            targets: ''
-          - os: windows-latest
-            args: ''
-            targets: ''
-          - os: macos-latest
-            args: '--target universal-apple-darwin'
-            targets: 'aarch64-apple-darwin,x86_64-apple-darwin'
+        # `matrix` cannot be used in a job-level `if`, so the list itself is
+        # chosen from the `os` input.
+        include: ${{ fromJSON(
+          inputs.os == 'windows' && '[{"os":"windows-latest","args":"","targets":""}]' ||
+          inputs.os == 'macos' && '[{"os":"macos-latest","args":"--target universal-apple-darwin","targets":"aarch64-apple-darwin,x86_64-apple-darwin"}]' ||
+          inputs.os == 'linux' && '[{"os":"ubuntu-latest","args":"","targets":""}]' ||
+          '[{"os":"ubuntu-latest","args":"","targets":""},{"os":"windows-latest","args":"","targets":""},{"os":"macos-latest","args":"--target universal-apple-darwin","targets":"aarch64-apple-darwin,x86_64-apple-darwin"}]'
+          ) }}
     steps:
       - uses: actions/checkout@v7
 

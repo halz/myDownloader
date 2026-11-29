@@ -76,6 +76,31 @@ pub enum ExtractError {
     Io(#[from] std::io::Error),
 }
 
+/// The first page image of an archive, used as the book's cover.
+#[derive(Debug, Clone)]
+pub struct CoverImage {
+    /// Path of the entry inside the archive.
+    pub entry_name: String,
+    /// The image file's bytes exactly as stored (JPEG, PNG, WebP, ...).
+    pub bytes: Vec<u8>,
+}
+
+/// Reads the cover of an archive of page images without extracting it.
+///
+/// The cover is the first image entry (`.jpg` `.jpeg` `.png` `.webp` `.gif`
+/// `.bmp` `.avif`, case-insensitive) when entry paths are ordered naturally
+/// (`2.jpg` before `10.jpg`, directories compared component by component).
+/// Entries larger than `max_bytes` are skipped. Returns `Ok(None)` when the
+/// archive holds no image. Nothing is written to disk. Passwords are tried as
+/// in [`extract_set`]; [`ExtractError::WrongPassword`] when none fits.
+pub fn read_cover(
+    _set: &ArchiveSet,
+    _passwords: &[String],
+    _max_bytes: u64,
+) -> Result<Option<CoverImage>, ExtractError> {
+    Err(ExtractError::Unsupported("not implemented".into()))
+}
+
 /// Groups the given files into archive sets by file name.
 ///
 /// Recognised: `.zip`, `.7z`, `.rar`, and split forms `.partN.rar` (any zero

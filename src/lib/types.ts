@@ -61,7 +61,18 @@ export interface DownloadItem {
    * (verification off, or the API gave no hash).
    */
   verified: boolean;
+  /** Cover-based renaming of this file, see [`AiSettings`]. */
+  aiState: AiState;
+  /** Why the AI step failed or was skipped; the file then stays in the staging folder. */
+  aiError: string | null;
 }
+
+/**
+ * 'none': not subject to AI renaming. 'pending': downloaded into the staging
+ * folder, waiting. 'processing': cover is being read. 'done': renamed and
+ * moved to its final folder. 'failed': left in the staging folder.
+ */
+export type AiState = 'none' | 'pending' | 'processing' | 'done' | 'failed';
 
 export interface DownloadPackage {
   id: number;
@@ -90,6 +101,45 @@ export interface CheckedLink {
   /** Set when the file came from a folder link; '' otherwise. */
   relativeDir: string;
   error: string | null;
+  /** The web page this link was found on, null for links pasted directly. */
+  sourceUrl: string | null;
+  /** Work title and volume parsed from the file name, see [`TitleKey`]. */
+  titleKey: TitleKey | null;
+  /**
+   * True when the destination folder (or a sub-folder) already holds a file
+   * or folder with the same title key. The UI leaves such links unchecked.
+   */
+  existsLocally: boolean;
+}
+
+/**
+ * What a file "is", independent of how it is named: `title` is the work title
+ * with volume numbers, format tags (Raw, zip, ...) and bracketed remarks
+ * removed; `volume` is '' when there is none, a number like '3', or a range
+ * like '1-10'. Two names with equal keys are treated as the same thing.
+ */
+export interface TitleKey {
+  title: string;
+  volume: string;
+}
+
+/** A web page that was read for links. */
+export interface PageInfo {
+  url: string;
+  /** The page's title as written. */
+  title: string;
+  /** The title with volume numbers and format tags removed. */
+  cleanTitle: string;
+  /** Rapidgator links found on the page. */
+  linkCount: number;
+  /** Why the page could not be read, null on success. */
+  error: string | null;
+}
+
+export interface LinkCheckResult {
+  links: CheckedLink[];
+  /** One entry per page URL that was in the text. */
+  pages: PageInfo[];
 }
 
 /** A link the user accepted in the add dialog. */
@@ -99,6 +149,113 @@ export interface NewLink {
   name: string | null;
   size: number | null;
   relativeDir: string;
+  sourceUrl: string | null;
+}
+
+// ------------------------------------------------------------ page watches
+
+/** A link-list page that is re-read on a schedule for new Rapidgator links. */
+export interface WatchPage {
+  id: number;
+  url: string;
+  /** Page title from the last successful read. */
+  title: string;
+  /** Minimum 15. */
+  intervalMinutes: number;
+  /** Base destination for what this watch finds (folder rules still apply). */
+  destDir: string;
+  enabled: boolean;
+  /** Unix seconds, null before the first check. */
+  lastCheckedAt: number | null;
+  /** When links were last added by this watch. */
+  lastAddedAt: number | null;
+  /** Error text of the last check, null when it succeeded. */
+  lastError: string | null;
+  /** Links seen on the page so far. */
+  knownLinks: number;
+  /** Links this watch has queued for download so far. */
+  addedLinks: number;
+}
+
+// ------------------------------------------------------------ folder rules
+
+export type RuleField =
+  | 'fileName'
+  | 'workTitle'
+  | 'packageName'
+  | 'extension'
+  | 'sourceUrl'
+  /** Only known after the AI step; a rule using it never matches before. */
+  | 'author'
+  | 'publisher';
+
+export type RuleOp = 'contains' | 'equals' | 'startsWith' | 'endsWith' | 'regex';
+
+export interface RuleCondition {
+  field: RuleField;
+  op: RuleOp;
+  /** Compared case-insensitively after Unicode NFKC normalisation. */
+  value: string;
+}
+
+/**
+ * Rules are tried top to bottom; the first enabled rule whose conditions all
+ * match decides the folder. `destDir` is an absolute path and may contain the
+ * placeholders {title} {volume} {author} {publisher}; a placeholder with no
+ * known value becomes '_'. With no matching rule the package's own
+ * destination is used.
+ */
+export interface FolderRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  conditions: RuleCondition[];
+  destDir: string;
+}
+
+// --------------------------------------------------------------- AI rename
+
+export type AiProvider = 'anthropic' | 'openai_compatible';
+
+export interface AiSettings {
+  /**
+   * When on, image archives are downloaded into `stagingDir`, the cover is
+   * read by the AI, and the file is renamed and moved to its final folder.
+   * Archive auto-extraction is skipped for such files.
+   */
+  enabled: boolean;
+  provider: AiProvider;
+  /** Claude model id, e.g. 'claude-opus-5-5'. */
+  anthropicModel: string;
+  /** OpenAI-compatible endpoint, e.g. 'https://api.openai.com/v1' or 'http://localhost:11434/v1'. */
+  openaiBaseUrl: string;
+  openaiModel: string;
+  /** The "AI unprocessed" folder. Absolute path. */
+  stagingDir: string;
+  /**
+   * New file name without extension. Placeholders: {title} {volume}
+   * {volume2} (zero-padded to 2 digits) {author} {publisher}.
+   */
+  renameTemplate: string;
+  /** Used instead of `renameTemplate` when the cover shows no volume number. */
+  renameTemplateNoVolume: string;
+}
+
+/** Which API keys are stored in the OS keychain. Keys themselves never reach the UI. */
+export interface AiKeyStatus {
+  anthropic: boolean;
+  openaiCompatible: boolean;
+}
+
+/** What the AI read from a cover. */
+export interface BookInfo {
+  title: string;
+  /** '' when the cover shows none. */
+  volume: string;
+  author: string;
+  publisher: string;
+  /** 0..1, the model's own estimate. */
+  confidence: number;
 }
 
 // --------------------------------------------------------------- my files
@@ -162,6 +319,14 @@ export interface Settings {
   /** Write a credential-redacted API log to the app log directory. */
   apiLog: boolean;
   language: Language;
+  /** Leave links unchecked / do not queue them when `existsLocally` is true. */
+  skipExisting: boolean;
+  /** Name a package after the page its links came from (the clean title). */
+  packageNameFromPageTitle: boolean;
+  /** Put each work into its own sub-folder named after the work title. */
+  groupByWorkTitle: boolean;
+  folderRules: FolderRule[];
+  ai: AiSettings;
 }
 
 // --------------------------------------------------------------- commands
@@ -182,8 +347,13 @@ export interface Commands {
   /** Clears the session and the stored credentials. */
   logout: { args: Record<string, never>; result: null };
 
-  /** Extracts Rapidgator links from free text and checks them. */
-  check_links: { args: { text: string }; result: CheckedLink[] };
+  /**
+   * Extracts Rapidgator links from free text and checks them. Other http(s)
+   * URLs in the text are treated as link-list pages: each is fetched once with
+   * a plain GET and the Rapidgator links in its HTML are added to the result.
+   * `destDir` is where the files would go; it is used for `existsLocally`.
+   */
+  check_links: { args: { text: string; destDir: string | null }; result: LinkCheckResult };
   /** Returns the new package id. */
   add_package: {
     args: {
@@ -249,6 +419,48 @@ export interface Commands {
     result: number;
   };
 
+  /**
+   * Local check only (no network): for each key, whether `destDir` or one of
+   * its sub-folders already holds a file or folder with that title key. The
+   * UI calls it again when the user changes the destination.
+   */
+  find_existing: { args: { destDir: string; keys: TitleKey[] }; result: boolean[] };
+
+  list_watches: { args: Record<string, never>; result: WatchPage[] };
+  /**
+   * Starts watching a page. With `downloadExisting` the links already on the
+   * page are queued now (subject to `skipExisting`); otherwise they are only
+   * remembered and just later additions are downloaded.
+   */
+  add_watch: {
+    args: { url: string; destDir: string; intervalMinutes: number; downloadExisting: boolean };
+    result: WatchPage;
+  };
+  update_watch: {
+    args: { id: number; destDir: string; intervalMinutes: number; enabled: boolean };
+    result: WatchPage;
+  };
+  /** Stops watching; downloads already queued are kept. */
+  remove_watch: { args: { id: number }; result: null };
+  /** Reads the page now instead of waiting for the interval. */
+  check_watch_now: { args: { id: number }; result: WatchPage };
+
+  get_ai_key_status: { args: Record<string, never>; result: AiKeyStatus };
+  /** Stores an API key in the OS keychain; an empty key removes it. */
+  set_ai_key: { args: { provider: AiProvider; key: string }; result: AiKeyStatus };
+  /**
+   * Sends one small request with the current AI settings to prove the
+   * endpoint, key and model work. Rejects with the provider's error text.
+   */
+  test_ai: { args: Record<string, never>; result: null };
+  /** Runs the AI step again for files left in the staging folder. */
+  ai_retry_items: { args: { ids: number[] }; result: null };
+  /**
+   * Finishes a file by hand with the given book details (skipping the AI):
+   * renames it and moves it to its final folder like a successful AI step.
+   */
+  ai_resolve_item: { args: { id: number; info: BookInfo }; result: null };
+
   get_settings: { args: Record<string, never>; result: Settings };
   /** Saves and applies immediately (speed limit, concurrency, clipboard...). */
   set_settings: { args: { settings: Settings }; result: Settings };
@@ -310,5 +522,9 @@ export interface Events {
   'clipboard:links': { text: string };
   'account:changed': AccountState;
   'api:status': ApiStatus;
+  /** A watch was added, changed, removed or checked: call `list_watches` again. */
+  'watches:changed': null;
+  /** A watch queued new downloads. */
+  'watches:added': { watchId: number; title: string; count: number };
   'auth:required': AuthRequiredEvent;
 }
