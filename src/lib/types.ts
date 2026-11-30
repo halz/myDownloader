@@ -544,18 +544,19 @@ export interface Commands {
   /** This device's remote settings and identity. */
   get_remote_config: { args: Record<string, never>; result: RemoteConfig };
   /**
-   * Saves and applies the remote settings (connects to or leaves the relay,
-   * starts or stops the loopback endpoint for the browser extension).
-   * Rejects an invalid relay URL (https only; http only for loopback) or an
-   * out-of-range port. `deviceId` is ignored.
+   * Saves and applies the remote settings (starts or stops listening on
+   * this PC's tailnet addresses, starts or stops the loopback endpoint for
+   * the browser extension). Rejects an out-of-range or equal pair of ports.
+   * `deviceId` is ignored.
    */
   set_remote_config: { args: { config: RemoteConfig }; result: RemoteConfig };
-  /** Relay connection state; also sent as `remote:status`. */
+  /** Whether this PC is reachable on the tailnet; also sent as `remote:status`. */
   get_remote_status: { args: Record<string, never>; result: RemoteStatus };
 
   /**
    * Host side (desktop only): makes a one-time pairing offer for a new
-   * controller. Rejects when remote control is off or no relay URL is set.
+   * controller. Rejects when remote control is off or this PC is not
+   * listening on a tailnet address (Tailscale not running).
    * A new offer replaces the previous one. The offer expires after 10
    * minutes or after one successful pairing.
    */
@@ -567,8 +568,7 @@ export interface Commands {
   update_device: { args: { id: string; name: string; role: DeviceRole }; result: PairedDevice };
   /**
    * Host side: the controller can no longer operate this PC. Its open
-   * session is closed at once, its queued messages are dropped and the relay
-   * room token is rotated so it cannot use the relay room either.
+   * session is closed at once and its token no longer opens a connection.
    */
   revoke_device: { args: { id: string }; result: null };
 
@@ -601,9 +601,9 @@ export interface Commands {
    * from the page title or the first link. Rejects when `text` holds no
    * link or page URL.
    *
-   * Through `remote_invoke`, when the PC is offline the request is queued at
-   * the relay (encrypted) for up to 7 days and the result is
-   * `{ queued: 0, skipped: 0, deferred: true }`.
+   * Through `remote_invoke`, when the PC cannot be reached the request is
+   * kept on the calling device for up to 7 days and sent when the PC is
+   * reachable again; the result is then `{ queued: 0, skipped: 0, deferred: true }`.
    */
   add_links_text: {
     args: {
@@ -685,10 +685,16 @@ export type DeviceRole = 'full' | 'addOnly';
 export type DeviceKind = 'desktop' | 'android';
 
 export interface RemoteConfig {
-  /** Off by default. When off nothing connects to the relay. */
+  /**
+   * Off by default. When off this PC does not listen for controllers and
+   * does not connect to the PCs it controls.
+   */
   enabled: boolean;
-  /** e.g. https://mydownloader-relay.example.workers.dev; '' until set. */
-  relayUrl: string;
+  /**
+   * Desktop only: the port this PC listens on for controllers, on its
+   * tailnet addresses only. 1024..65535, default 47822.
+   */
+  listenPort: number;
   /** How this device is shown to the others. */
   deviceName: string;
   /** Read-only: this device's id (derived from its public key). */
@@ -699,14 +705,23 @@ export interface RemoteConfig {
   extensionPort: number;
 }
 
-export type RelayState = 'off' | 'connecting' | 'connected' | 'error';
+/**
+ * 'off': remote control is off. 'listening': reachable on `addresses`.
+ * 'no_tailnet': on, but this PC has no tailnet address (Tailscale is not
+ * installed, not running or not logged in); checked again every 30 s.
+ * 'error': the port could not be opened (`error` says why).
+ * On Android (controller only) the state is 'off' or 'listening' with no
+ * addresses, meaning "on".
+ */
+export type ListenState = 'off' | 'listening' | 'no_tailnet' | 'error';
 
 export interface RemoteStatus {
-  relay: RelayState;
-  /** Why the relay is not reachable (state 'error'). */
+  state: ListenState;
+  /** Why ('error'), shown as is. */
   error: string | null;
-  /** When the next reconnect is tried, unix seconds. */
-  retryAt: number | null;
+  /** The tailnet addresses this PC listens on, e.g. ["100.101.102.103"]. */
+  addresses: string[];
+  port: number;
 }
 
 /**
@@ -740,10 +755,10 @@ export interface RemoteHost {
   name: string;
   /** What this device may do there. */
   role: DeviceRole;
-  /** The PC is connected to the relay right now. */
+  /** The PC answered on the tailnet within the last minute. */
   online: boolean;
   lastSeenAt: number | null;
-  /** add_links_text requests waiting at the relay for this PC. */
+  /** add_links_text requests waiting on this device until the PC is reachable. */
   pendingLinks: number;
 }
 
@@ -758,7 +773,7 @@ export interface AddLinksResult {
   queued: number;
   /** Links held back as existing, duplicate or offline. */
   skipped: number;
-  /** The PC was offline: the request waits at the relay. */
+  /** The PC could not be reached: the request waits on the sending device. */
   deferred: boolean;
 }
 
