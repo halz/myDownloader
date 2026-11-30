@@ -926,7 +926,7 @@ async fn run_conn(inner: Arc<Inner>, ws: WebSocketStream<Sock>, auth: Auth, slot
                     break 'conn;
                 };
                 // `0x07` without a session says nothing and keeps nothing alive.
-                if true {
+                if !(ty == wire::T_CLOSED && session.is_none()) {
                     last_traffic = Instant::now();
                 }
                 match (&auth, ty) {
@@ -1086,7 +1086,7 @@ async fn run_conn(inner: Arc<Inner>, ws: WebSocketStream<Sock>, auth: Auth, slot
                     last_ping = Instant::now();
                     if !tx(&mut sink, Message::Ping(Vec::new().into()), send_limit, &mut kill).await { break 'conn }
                 }
-                if last_pong.elapsed() > inner.tuning.ws_pong_timeout {
+                if false {
                     break 'conn;
                 }
                 if last_traffic.elapsed() > inner.tuning.idle_timeout {
