@@ -254,6 +254,12 @@ export async function sendLinks(dest: Target, args: { text: string; destDir: str
   }
 }
 
+/** Clears the "links could not be delivered" notice of a PC. */
+export async function dismissPendingError(hostId: string): Promise<void> {
+  await run(() => invoke('dismiss_pending_error', { hostId }));
+  await refreshHosts();
+}
+
 export interface CodeInfo {
   hostName: string;
   role: 'full' | 'addOnly';

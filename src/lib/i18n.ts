@@ -558,6 +558,7 @@ export const ja = {
   'remote.pair.check': 'コードを確認',
   'remote.pair.confirmLine': '{name} と「{role}」の権限でペアリングします（有効期限 {date}）',
   'remote.pair.back': 'やめる',
+  'remote.dismiss': '閉じる',
   // <<< feature strings
 } as const;
 
@@ -1119,6 +1120,7 @@ export const en: Record<Key, string> = {
   'remote.pair.check': 'Check the code',
   'remote.pair.confirmLine': 'This pairs with {name} with the role "{role}" (expires {date})',
   'remote.pair.back': 'Back',
+  'remote.dismiss': 'Dismiss',
   // <<< feature strings
 };
 

@@ -1174,6 +1174,7 @@ interface PairedPc {
   online: boolean;
   lastSeenAt: number | null;
   queued: QueuedLinks[];
+  pendingError: string | null;
   ctx: Ctx;
 }
 
@@ -1230,9 +1231,9 @@ function seedPcs(): PairedPc[] {
   const parents = hostCtx('reader@example.com', '/home/shared/books', ['/home/shared/books'], () => {});
   parents.selfName = '実家のノート PC';
   return [
-    { id: 'k3m7q2xw5t4bnv6dpc2fhr7jya', name: '書斎のデスクトップ', role: 'full', online: true, lastSeenAt: now(), queued: [], ctx: study },
-    { id: 'p6d2rzh4v7ycw3nfq5mjb2ktxa', name: 'リビングのミニ PC', role: 'full', online: false, lastSeenAt: now() - 26 * 3600, queued: [{ args: { text: 'https://rapidgator.net/file/lv1aa11/Sample.Book.01.zip.html', destDir: null, packageName: null, sourceUrl: null } }, { args: { text: 'https://rapidgator.net/file/lv1aa12/Sample.Book.02.zip.html', destDir: null, packageName: null, sourceUrl: null } }], ctx: living },
-    { id: 'w5n3tyc7jh2mvq6xb4kdp2fzra', name: '実家のノート PC', role: 'addOnly', online: true, lastSeenAt: now() - 40, queued: [], ctx: parents },
+    { id: 'k3m7q2xw5t4bnv6dpc2fhr7jya', name: '書斎のデスクトップ', role: 'full', online: true, lastSeenAt: now(), queued: [], pendingError: null, ctx: study },
+    { id: 'p6d2rzh4v7ycw3nfq5mjb2ktxa', name: 'リビングのミニ PC', role: 'full', online: false, lastSeenAt: now() - 26 * 3600, queued: [{ args: { text: 'https://rapidgator.net/file/lv1aa11/Sample.Book.01.zip.html', destDir: null, packageName: null, sourceUrl: null } }, { args: { text: 'https://rapidgator.net/file/lv1aa12/Sample.Book.02.zip.html', destDir: null, packageName: null, sourceUrl: null } }], pendingError: L('2 件のリンクを 7 日以内に届けられなかったため破棄しました', '2 links were dropped because they could not be delivered within 7 days'), ctx: living },
+    { id: 'w5n3tyc7jh2mvq6xb4kdp2fzra', name: '実家のノート PC', role: 'addOnly', online: true, lastSeenAt: now() - 40, queued: [], pendingError: null, ctx: parents },
   ];
 }
 const pcs: PairedPc[] = seedPcs();
@@ -1242,7 +1243,7 @@ const pcById = (id: string): PairedPc => {
   if (!h) throw 'Unknown PC';
   return h;
 };
-const asHost = (h: PairedPc): RemoteHost => ({ id: h.id, name: h.name, role: h.role, online: h.online && remoteCfg.enabled, lastSeenAt: h.lastSeenAt, pendingLinks: h.queued.length });
+const asHost = (h: PairedPc): RemoteHost => ({ id: h.id, name: h.name, role: h.role, online: h.online && remoteCfg.enabled, lastSeenAt: h.lastSeenAt, pendingLinks: h.queued.length, pendingError: h.pendingError });
 
 let remoteCfg: RemoteConfig = {
   enabled: params.get('remote') !== '0' && (android || pcs.length > 0),
@@ -1345,6 +1346,7 @@ async function addLinksText(a: Commands['add_links_text']['args']): Promise<AddL
 
 function flushQueued(h: PairedPc) {
   const jobs = h.queued.splice(0);
+  h.pendingError = null; // a delivery clears the notice
   for (const j of jobs) void runOnPc(h, 'add_links_text', j.args).catch(() => {});
   emit('remote:hosts', null);
 }
@@ -1374,6 +1376,11 @@ function parseOffer(code: string): Offer {
 }
 
 const remoteImpl = {
+  dismiss_pending_error: ({ hostId }: { hostId: string }) => {
+    pcById(hostId).pendingError = null;
+    emit('remote:hosts', null);
+    return null;
+  },
   inspect_pairing_code: ({ code }: { code: string }) => {
     const o = parseOffer(code);
     return { hostName: o.hostName, hostId: o.host, role: o.role, addresses: [...o.addresses], port: o.port ?? 0, expiresAt: o.exp };
@@ -1444,7 +1451,7 @@ const remoteImpl = {
     );
     const ctx = hostCtx('reader@example.com', '/srv/new-pc', ['/srv/new-pc']);
     ctx.selfName = o.hostName;
-    const h: PairedPc = { id: o.host, name: o.hostName, role: o.role, online: true, lastSeenAt: now(), queued: [], ctx };
+    const h: PairedPc = { id: o.host, name: o.hostName, role: o.role, online: true, lastSeenAt: now(), queued: [], pendingError: null, ctx };
     pcs.push(h);
     emit('remote:hosts', null);
     return asHost(h);

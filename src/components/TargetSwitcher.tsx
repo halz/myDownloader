@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Icon } from './common';
-import { switchTarget } from '../lib/actions';
+import { dismissPendingError, switchTarget } from '../lib/actions';
 import { useT } from '../lib/i18n';
 import { useRemote } from '../lib/remote';
 import { useUi } from '../lib/ui';
@@ -29,6 +29,21 @@ export function HostBadges({ host }: { host: RemoteHost }) {
         </span>
       )}
     </>
+  );
+}
+
+/** Why kept links could not be delivered (or were dropped), with a button to dismiss it. */
+export function PendingError({ host, compact = false }: { host: RemoteHost; compact?: boolean }) {
+  const t = useT();
+  if (!host.pendingError) return null;
+  return (
+    <div role="alert" data-testid="pending-error" className={`flex items-start gap-2 rounded-md bg-warn-bg text-warn ${compact ? 'mx-2 mb-1 px-2 py-1 text-[12px]' : 'px-3 py-2'}`}>
+      <Icon name="alert" size={compact ? 12 : 14} className="mt-0.5" />
+      <span className="selectable min-w-0 flex-1 break-words">{host.pendingError}</span>
+      <button type="button" className="btn btn-sm shrink-0" onClick={() => void dismissPendingError(host.id)}>
+        {t('remote.dismiss')}
+      </button>
+    </div>
   );
 }
 
@@ -101,12 +116,16 @@ export function TargetSwitcher({ mobile = false }: { mobile?: boolean }) {
             </button>
           )}
           {hosts.map((h) => (
-            <button key={h.id} role="menuitemradio" aria-checked={target === h.id} className={itemCls(target === h.id)} onClick={() => choose(h.id)} data-testid={`host-${h.id}`}>
-              <Icon name="cloud" size={14} />
-              <span className="min-w-0 flex-1 truncate">{h.name}</span>
-              <HostBadges host={h} />
-              <Dot online={h.online} />
-            </button>
+            <div key={h.id}>
+              <button role="menuitemradio" aria-checked={target === h.id} className={itemCls(target === h.id)} onClick={() => choose(h.id)} data-testid={`host-${h.id}`}>
+                <Icon name="cloud" size={14} />
+                {h.pendingError && <Icon name="alert" size={13} className="text-warn" />}
+                <span className="min-w-0 flex-1 truncate">{h.name}</span>
+                <HostBadges host={h} />
+                <Dot online={h.online} />
+              </button>
+              <PendingError host={h} compact />
+            </div>
           ))}
           {hosts.length === 0 && !canLocal && <div className="px-3 py-2 text-muted">{t('remote.noHosts')}</div>}
           <div className="my-1 border-t border-line" />

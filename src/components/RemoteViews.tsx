@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { Icon } from './common';
-import { HostBadges } from './TargetSwitcher';
+import { HostBadges, PendingError } from './TargetSwitcher';
 import { SendButton, SimpleAddFields, useSimpleAdd } from './SimpleAdd';
 import { PairActions, usePairFlow } from './PairFlow';
 import { errorMessage, inTauri, invoke } from '../lib/ipc';
@@ -16,6 +16,7 @@ export function RemoteBanner() {
   const host = useTargetHost();
   if (!host) return null;
   return (
+    <>
     <div
       data-testid="remote-banner"
       role="status"
@@ -26,6 +27,12 @@ export function RemoteBanner() {
       <HostBadges host={host} />
       <span className="ml-auto hidden text-[12px] text-muted min-[700px]:inline">{host.role === 'addOnly' ? t('remote.bannerAddOnly') : t('remote.bannerHint')}</span>
     </div>
+    {host.pendingError && (
+      <div className="shrink-0 border-b border-line bg-surface px-3 py-1.5">
+        <PendingError host={host} />
+      </div>
+    )}
+    </>
   );
 }
 

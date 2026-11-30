@@ -1,5 +1,6 @@
 import { useEffect, useId, useState } from 'react';
 import { Icon, Spinner } from './common';
+import { PendingError } from './TargetSwitcher';
 import { invokeOn, type Target } from '../lib/ipc';
 import { sendLinks } from '../lib/actions';
 import { useT } from '../lib/i18n';
@@ -53,6 +54,7 @@ export function SimpleAddFields({ s, autoFocus = true }: { s: SimpleAddState; au
   const recent = s.info ? [s.info.defaultDestDir, ...s.info.recentDestDirs.filter((d) => d !== s.info!.defaultDestDir)] : [];
   return (
     <div className="space-y-3">
+      {s.host?.pendingError && <PendingError host={s.host} />}
       {s.host && !s.online && (
         <div role="note" data-testid="offline-note" className="flex items-start gap-2 rounded-md bg-warn-bg px-3 py-2 text-warn">
           <Icon name="alert" size={14} className="mt-0.5" />

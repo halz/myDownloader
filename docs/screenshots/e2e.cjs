@@ -837,6 +837,14 @@ const ok = (c, m) => { if (!c) throw new Error('FAIL: ' + m); console.log('ok  '
   await r1.getByRole('menu').getByTestId(`host-${HOST_LIVING}`).click();
   await r1.getByTestId('offline-panel').waitFor();
   ok((await r1.getByTestId('remote-banner').textContent()).includes('オフライン'), 'offline PC is shown clearly in the banner');
+  ok((await r1.getByTestId('pending-error').first().textContent()).includes('破棄しました'), 'the PC\'s pending error is shown on its panel');
+  await r1.getByTestId('target-switcher').click();
+  ok((await r1.getByRole('menu').getByTestId('pending-error').count()) === 1, 'and next to that PC in the switcher');
+  await r1.getByRole('menu').getByTestId('pending-error').getByRole('button', { name: '閉じる' }).click();
+  await r1.waitForFunction(() => window.__mock.callLog.some((c) => c.cmd === 'dismiss_pending_error'));
+  await r1.waitForFunction(() => !document.querySelector('[data-testid=pending-error]'));
+  ok(true, 'dismissing clears the error everywhere (dismiss_pending_error called)');
+  await r1.keyboard.press('Escape');
   ok((await r1.getByTestId('offline-panel').textContent()).includes('2 件のリンクが待機中'), 'offline panel shows the queued count');
   await r1.getByTestId('simple-text').fill(LINK);
   await r1.getByTestId('simple-send').click();
@@ -1028,6 +1036,17 @@ const ok = (c, m) => { if (!c) throw new Error('FAIL: ' + m); console.log('ok  '
   ok(await r1.getByTestId('add-device').isDisabled(), 'adding a device is disabled while remote control is off');
   ok((await r1.locator('#remote-devices').textContent()).includes('遠隔操作がオフです'), 'and says why');
   await r1.close();
+
+  // pending error in settings
+  const r5 = await newPage('?loggedin=1&speed=1&watchtimer=0');
+  await r5.getByRole('button', { name: '設定', exact: true }).click();
+  const hg = r5.locator('#remote-hosts');
+  await hg.getByTestId('pending-error').waitFor();
+  ok((await hg.getByTestId('pending-error').textContent()).includes('7 日以内'), 'settings: the PC list shows the pending error');
+  await hg.getByTestId('pending-error').getByRole('button', { name: '閉じる' }).click();
+  await hg.getByTestId('pending-error').waitFor({ state: 'detached' });
+  ok(true, 'settings: dismissing removes it');
+  await r5.close();
 
   // offers expire: short-lived mock offers
   const r2 = await newPage('?loggedin=1&speed=1&watchtimer=0&pairttl=3');

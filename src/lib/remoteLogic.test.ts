@@ -13,7 +13,7 @@ import {
 } from './remoteLogic';
 import type { RemoteHost } from './types';
 
-const host = (id: string, role: RemoteHost['role'] = 'full'): RemoteHost => ({ id, name: id, role, online: true, lastSeenAt: null, pendingLinks: 0 });
+const host = (id: string, role: RemoteHost['role'] = 'full'): RemoteHost => ({ id, name: id, role, online: true, lastSeenAt: null, pendingLinks: 0, pendingError: null });
 
 describe('port validation', () => {
   it('accepts 1024..65535 and rejects the rest', () => {

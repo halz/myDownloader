@@ -4,7 +4,7 @@ import { PairingDialog } from './PairingDialog';
 import { PairActions, usePairFlow } from './PairFlow';
 import { ScanCodeButton } from './RemoteViews';
 import { Group, Row, WideRow } from './SettingsParts';
-import { HostBadges } from './TargetSwitcher';
+import { HostBadges, PendingError } from './TargetSwitcher';
 import { refreshHosts, switchTarget } from '../lib/actions';
 import { formatDate } from '../lib/format';
 import { useT } from '../lib/i18n';
@@ -403,6 +403,11 @@ function HostsGroup({ cfg }: { cfg: RemoteConfig }) {
                 <Icon name="trash" size={12} />
                 {t('remote.forget')}
               </button>
+              {h.pendingError && (
+                <div className="w-full">
+                  <PendingError host={h} />
+                </div>
+              )}
             </li>
           ))}
         </ul>
