@@ -238,6 +238,18 @@ impl RemoteDb {
         Ok(())
     }
 
+    /// Keeps the newest `keep` remembered ids of one controller.
+    pub fn trim_requests(&self, controller: &str, keep: usize) -> R<()> {
+        let c = self.db.conn();
+        c.execute(
+            "DELETE FROM remote_requests WHERE controller_id=?1 AND rowid NOT IN
+             (SELECT rowid FROM remote_requests WHERE controller_id=?1 ORDER BY at DESC, rowid DESC LIMIT ?2)",
+            params![controller, keep as i64],
+        )
+        .map_err(e)?;
+        Ok(())
+    }
+
     pub fn prune_requests(&self, before: i64) -> R<()> {
         let c = self.db.conn();
         c.execute("DELETE FROM remote_requests WHERE at<?1", [before])

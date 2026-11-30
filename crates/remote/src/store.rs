@@ -44,6 +44,8 @@ pub trait HostStore: Send + Sync {
         at: i64,
     ) -> StoreResult<()>;
     fn prune_requests(&self, before: i64) -> StoreResult<()>;
+    /// Keeps the newest `keep` remembered ids of one controller.
+    fn trim_requests(&self, controller: &str, keep: usize) -> StoreResult<()>;
 }
 
 /// A PC this device controls.

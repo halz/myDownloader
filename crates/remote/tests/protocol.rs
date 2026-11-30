@@ -26,16 +26,6 @@ fn with_field(code: &str, field: &str, v: Value) -> String {
     format!("mydl1:{}", b64(&serde_json::to_vec(&j).unwrap()))
 }
 
-async fn wait_until(what: &str, f: impl Fn() -> bool) {
-    for _ in 0..200 {
-        if f() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("timed out waiting for: {what}");
-}
-
 fn add_args(text: &str) -> Value {
     json!({"text": text, "destDir": null, "packageName": null, "sourceUrl": null})
 }
@@ -561,24 +551,42 @@ async fn unknown_and_misplaced_message_types_end_the_socket_silently() {
 }
 
 #[tokio::test]
-async fn too_many_sockets_for_one_token_are_refused() {
+async fn the_newest_socket_of_a_token_wins_and_the_oldest_is_closed() {
     let h = start_host().await;
     let c = new_controller().await;
     pair(&h, &c, Role::Full).await;
     let token = c.identity.access_token(&h.id()).unwrap();
-    let mut keep = vec![];
+    let mut socks = vec![];
     for _ in 0..4 {
-        keep.push(
+        socks.push(
             raw_connect(h.port, Some(&token), None)
                 .await
                 .expect("within the cap"),
         );
     }
-    assert_eq!(
-        raw_connect(h.port, Some(&token), None).await.err(),
-        Some(403)
+    // A fifth is accepted; the first one goes.
+    socks.push(
+        raw_connect(h.port, Some(&token), None)
+            .await
+            .expect("the newest wins"),
     );
-    drop(keep);
+    assert!(
+        is_closed(&mut socks[0]).await,
+        "the oldest socket was closed"
+    );
+    wait_until("four sockets", || h.host.socket_count() == 4).await;
+    assert!(
+        !is_closed_quickly(&mut socks[4]).await,
+        "the newest is open"
+    );
+}
+
+async fn is_closed_quickly(ws: &mut Ws) -> bool {
+    use futures_util::StreamExt;
+    matches!(
+        tokio::time::timeout(Duration::from_millis(300), ws.next()).await,
+        Ok(None) | Ok(Some(Err(_))) | Ok(Some(Ok(Message::Close(_))))
+    )
 }
 
 #[tokio::test]

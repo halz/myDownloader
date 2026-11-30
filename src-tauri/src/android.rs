@@ -37,6 +37,7 @@ pub const COMMANDS: &[&str] = &[
     "pair_with_host",
     "forget_host",
     "remote_attach",
+    "dismiss_pending_error",
     "remote_invoke",
 ];
 
@@ -234,6 +235,16 @@ impl App {
                     .attach(a.host_id.as_deref())
                     .await?)
             }
+            "dismiss_pending_error" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct A {
+                    host_id: String,
+                }
+                let a: A = de(cmd, args)?;
+                self.parts()?.controller.dismiss_pending_error(&a.host_id);
+                ok(())
+            }
             "remote_invoke" => {
                 #[derive(Deserialize)]
                 #[serde(rename_all = "camelCase")]
@@ -400,6 +411,16 @@ mod tests {
             a.dispatch("list_hosts", Value::Null).await.unwrap(),
             json!([])
         );
+    }
+
+    #[tokio::test]
+    async fn dismissing_a_pending_error_of_any_host_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = app(dir.path());
+        let r = a
+            .dispatch("dismiss_pending_error", json!({"hostId": "nobody"}))
+            .await;
+        assert_eq!(r.unwrap(), Value::Null);
     }
 
     #[tokio::test]

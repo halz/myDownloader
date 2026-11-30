@@ -80,6 +80,7 @@ pub const COMMANDS: &[&str] = &[
     "forget_host",
     "inspect_pairing_code",
     "remote_attach",
+    "dismiss_pending_error",
     "remote_invoke",
     "add_links_text",
     "get_host_info",
@@ -204,13 +205,13 @@ impl Ctx {
         let ctx = self.clone();
         let cmd = cmd.to_string();
         // Own task: a panic comes back as an error.
-        match tokio::spawn(async move { ctx.run(&cmd, args).await }).await {
+        match tokio::spawn(async move { ctx.run(caller, &cmd, args).await }).await {
             Ok(r) => r,
             Err(_) => Err("Internal error (the command crashed)".into()),
         }
     }
 
-    async fn run(&self, cmd: &str, args: Value) -> R<Value> {
+    async fn run(&self, caller: Caller, cmd: &str, args: Value) -> R<Value> {
         let core = &self.core;
         match cmd {
             "get_account" => ok(core.get_account()),
@@ -239,8 +240,15 @@ impl Ctx {
                     read_pages: bool,
                 }
                 let a: A = de(cmd, args)?;
+                // Pages named in the text are read for the owner here; for a
+                // remote controller or the extension only at public addresses.
                 ok(core
-                    .check_links(&a.text, a.dest_dir.as_deref(), a.read_pages)
+                    .check_links_for(
+                        &a.text,
+                        a.dest_dir.as_deref(),
+                        a.read_pages,
+                        caller != Caller::Local,
+                    )
                     .await?)
             }
             "find_existing" => {
@@ -550,6 +558,15 @@ impl Ctx {
                 let a: A = de(cmd, args)?;
                 ok(self.remote.attach(a.host_id.as_deref()).await?)
             }
+            "dismiss_pending_error" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct A {
+                    host_id: String,
+                }
+                let a: A = de(cmd, args)?;
+                ok(self.remote.dismiss_pending_error(&a.host_id)?)
+            }
             "remote_invoke" => {
                 #[derive(Deserialize)]
                 #[serde(rename_all = "camelCase")]
@@ -573,11 +590,12 @@ impl Ctx {
                 }
                 let a: A = de(cmd, args)?;
                 ok(core
-                    .add_links_text(
+                    .add_links_text_for(
                         &a.text,
                         a.dest_dir.as_deref(),
                         a.package_name.as_deref(),
                         a.source_url.as_deref(),
+                        caller != Caller::Local,
                     )
                     .await?)
             }
@@ -660,7 +678,8 @@ impl Ctx {
     /// `add_links_text` on `local` or on a host.
     pub async fn add_links_to(&self, target: &str, args: Value) -> R<Value> {
         if target == "local" {
-            self.dispatch(Caller::Local, "add_links_text", args).await
+            self.dispatch(Caller::Extension, "add_links_text", args)
+                .await
         } else {
             self.remote
                 .remote_invoke(target, "add_links_text", args)

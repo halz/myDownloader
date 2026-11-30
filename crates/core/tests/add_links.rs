@@ -196,3 +196,98 @@ async fn a_link_list_page_names_the_package_and_supplies_the_links() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+#[tokio::test]
+async fn a_link_that_is_in_the_list_already_is_not_added_a_second_time() {
+    let env = env_plain().await;
+    env.mock
+        .state
+        .chunk_delay_ms
+        .store(30, std::sync::atomic::Ordering::SeqCst);
+    add_file(&env, "8401", "Salt Road 第01巻.zip");
+    env.mock
+        .state
+        .add_file("8402", "Salt Road 第02巻.zip", payload(600_000, 4));
+    add_file(&env, "8403", "Salt Road 第03巻.zip");
+    let text = |ids: &[&str]| {
+        ids.iter()
+            .map(|id| url(id, "x.zip"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    // A double tap: the second send of the same link, while it is running.
+    let r = env
+        .core
+        .add_links_text(&text(&["8402"]), None, None, None)
+        .await
+        .unwrap();
+    assert_eq!((r.queued, r.skipped), (1, 0));
+    env.wait_state("8402", ItemState::Downloading).await;
+    let r = env
+        .core
+        .add_links_text(&text(&["8402"]), None, None, None)
+        .await
+        .unwrap();
+    assert_eq!((r.queued, r.skipped), (0, 1), "running: skipped");
+    // Paused counts, too.
+    let id = packages(&env)[0].items[0].id;
+    env.core.pause_items(&[id]).await.unwrap();
+    env.wait_state("8402", ItemState::Paused).await;
+    let r = env
+        .core
+        .add_links_text(&text(&["8402"]), None, None, None)
+        .await
+        .unwrap();
+    assert_eq!((r.queued, r.skipped), (0, 1), "paused: skipped");
+    // Finished with its file there: skipped; the file gone: added again.
+    env.mock
+        .state
+        .chunk_delay_ms
+        .store(0, std::sync::atomic::Ordering::SeqCst);
+    let r = env
+        .core
+        .add_links_text(&text(&["8401"]), None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(r.queued, 1);
+    env.wait_state("8401", ItemState::Completed).await;
+    let r = env
+        .core
+        .add_links_text(&text(&["8401"]), None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        (r.queued, r.skipped),
+        (0, 1),
+        "finished, file present: skipped"
+    );
+    // (existing-file rules also hold it; with them off only the list does)
+    let mut s = env.core.get_settings();
+    s.skip_existing = false;
+    s.skip_duplicate_volumes = false;
+    env.core.set_settings(s).unwrap();
+    let r = env
+        .core
+        .add_links_text(&text(&["8401"]), None, None, None)
+        .await
+        .unwrap();
+    assert_eq!((r.queued, r.skipped), (0, 1), "the list alone holds it");
+    std::fs::remove_file(env.dest().join("Salt Road 第01巻.zip")).unwrap();
+    let r = env
+        .core
+        .add_links_text(&text(&["8401"]), None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        (r.queued, r.skipped),
+        (1, 0),
+        "finished but the file is gone: added again"
+    );
+    // A new link next to a listed one: only the new one.
+    let r = env
+        .core
+        .add_links_text(&text(&["8402", "8403"]), None, None, None)
+        .await
+        .unwrap();
+    assert_eq!((r.queued, r.skipped), (1, 1));
+}

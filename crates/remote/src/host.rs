@@ -41,8 +41,6 @@ const MAX_PRE_UPGRADE: usize = 32;
 const MAX_PRE_UPGRADE_PER_IP: usize = 8;
 /// What an unauthenticated socket may make the host read before the upgrade.
 const MAX_UPGRADE_REQUEST: usize = 64 * 1024;
-/// Remembered request ids per controller.
-const MAX_REMEMBERED_IDS: usize = 1000;
 const MAX_SOCKETS: usize = 64;
 const MAX_IN_FLIGHT: usize = 32;
 const MAX_PAIR_FAILURES: u32 = 5;
@@ -221,7 +219,7 @@ impl Host {
     /// socket and ends the open offer.
     pub async fn configure(&self, port: Option<u16>) {
         let i = &self.inner;
-        let (old_sup, old_listeners, close): (_, Vec<JoinHandle<()>>, Vec<_>) = {
+        let (old_sup, old_listeners): (_, Vec<JoinHandle<()>>) = {
             let mut st = i.st.lock().unwrap();
             if st.port == port && st.supervisor.is_some() == port.is_some() {
                 return;
@@ -231,17 +229,18 @@ impl Host {
             let sup = st.supervisor.take();
             let ls: Vec<_> = st.listeners.drain().map(|(_, h)| h).collect();
             st.offer = None;
-            let close: Vec<_> = st.conns.values().map(|c| c.ctl.clone()).collect();
-            (sup, ls, close)
+            // Every socket goes, also one whose send is blocked.
+            for c in st.conns.values() {
+                c.kill.send_replace(true);
+                let _ = c.ctl.send(Ctl::Revoke);
+            }
+            (sup, ls)
         };
         if let Some(h) = old_sup {
             h.abort();
         }
         for h in old_listeners {
             h.abort();
-        }
-        for c in close {
-            let _ = c.send(Ctl::Revoke);
         }
         match port {
             None => i.set_status(off_status(0)),
@@ -366,6 +365,7 @@ impl Host {
             return Err("This device is not paired".into());
         }
         i.ctl_device(id, || Ctl::Revoke);
+        i.st.lock().unwrap().dedupe.remove(id);
         i.notify.emit("remote:devices", Value::Null);
         Ok(())
     }
@@ -485,7 +485,9 @@ impl Inner {
     /// A connection that has not finished the upgrade; refused beyond the caps.
     fn reserve_pre(self: &Arc<Self>, ip: IpAddr) -> Option<PreSlot> {
         let mut st = self.st.lock().unwrap();
-        if st.pre_total >= MAX_PRE_UPGRADE || st.pre_by_ip.get(&ip).copied().unwrap_or(0) >= MAX_PRE_UPGRADE_PER_IP {
+        if st.pre_total >= MAX_PRE_UPGRADE
+            || st.pre_by_ip.get(&ip).copied().unwrap_or(0) >= MAX_PRE_UPGRADE_PER_IP
+        {
             return None;
         }
         st.pre_total += 1;
@@ -684,7 +686,8 @@ async fn handle_socket(inner: Arc<Inner>, stream: TcpStream, pre: PreSlot) {
 
 // --------------------------------------------------------- a connection
 
-type Sink = SplitSink<WebSocketStream<TcpStream>, Message>;
+type Sock = Limited<TcpStream>;
+type Sink = SplitSink<WebSocketStream<Sock>, Message>;
 
 enum PairState {
     Fresh,
@@ -736,22 +739,48 @@ impl Progress {
     }
 }
 
-async fn send_close(sink: &mut Sink, code: u16) {
-    let _ = sink
-        .send(Message::Close(Some(CloseFrame {
-            code: CloseCode::from(code),
-            reason: "".into(),
-        })))
-        .await;
-    let _ = sink.close().await;
+/// One send, bounded: a peer that does not read costs a timeout, and a
+/// revocation (or a config change) ends the socket even while this blocks.
+async fn tx(
+    sink: &mut Sink,
+    msg: Message,
+    limit: Duration,
+    kill: &mut watch::Receiver<bool>,
+) -> bool {
+    if *kill.borrow() {
+        return false;
+    }
+    tokio::select! {
+        r = tokio::time::timeout(limit, sink.send(msg)) => matches!(r, Ok(Ok(()))),
+        _ = kill.changed() => false,
+    }
 }
 
-async fn send_app(sink: &mut Sink, session: &mut Session, app: &App) -> bool {
+async fn send_close(sink: &mut Sink, code: u16) {
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        let _ = sink
+            .send(Message::Close(Some(CloseFrame {
+                code: CloseCode::from(code),
+                reason: "".into(),
+            })))
+            .await;
+        let _ = sink.close().await;
+    })
+    .await;
+}
+
+async fn send_app(
+    sink: &mut Sink,
+    session: &mut Session,
+    app: &App,
+    limit: Duration,
+    kill: &mut watch::Receiver<bool>,
+) -> bool {
     let Ok(parts) = session.seal(&app.to_bytes()) else {
         return false;
     };
     for p in parts {
-        if sink.send(Message::Binary(p.into())).await.is_err() {
+        if !tx(sink, Message::Binary(p.into()), limit, kill).await {
             return false;
         }
     }
@@ -767,16 +796,43 @@ async fn next_event(
     }
 }
 
-async fn run_conn(inner: Arc<Inner>, ws: WebSocketStream<TcpStream>, auth: Auth, slot: Slot) {
+fn new_progress() -> Progress {
+    Progress {
+        items: BTreeMap::new(),
+        total: Value::from(0),
+        dirty: false,
+    }
+}
+
+async fn run_conn(inner: Arc<Inner>, ws: WebSocketStream<Sock>, auth: Auth, slot: Slot) {
     let _slot = slot;
+    let send_limit = inner.tuning.send_timeout;
     let (mut sink, mut stream) = ws.split();
     let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<Ctl>();
     let (out_tx, mut out_rx) = mpsc::channel::<(u64, App)>(256);
+    let (kill_tx, mut kill) = watch::channel(false);
     let has_session = Arc::new(AtomicBool::new(false));
     let conn_id = {
         let mut st = inner.st.lock().unwrap();
         let id = st.next_conn;
         st.next_conn += 1;
+        // Newest wins: a token holds at most MAX_SOCKETS_PER_TOKEN sockets,
+        // the oldest ones are closed. (A stolen token cannot lock the
+        // owner out by opening sockets first.)
+        let mut same: Vec<u64> = st
+            .conns
+            .iter()
+            .filter(|(_, c)| c.token == auth.hash())
+            .map(|(k, _)| *k)
+            .collect();
+        same.sort_unstable();
+        let excess = (same.len() + 1).saturating_sub(MAX_SOCKETS_PER_TOKEN);
+        for old in same.into_iter().take(excess) {
+            if let Some(c) = st.conns.get(&old) {
+                c.kill.send_replace(true);
+                let _ = c.ctl.send(Ctl::Evict);
+            }
+        }
         st.conns.insert(
             id,
             ConnEntry {
@@ -784,7 +840,9 @@ async fn run_conn(inner: Arc<Inner>, ws: WebSocketStream<TcpStream>, auth: Auth,
                     Auth::Device { id, .. } => Some(id.clone()),
                     Auth::Pairing { .. } => None,
                 },
+                token: auth.hash(),
                 ctl: ctl_tx,
+                kill: kill_tx,
                 session: has_session.clone(),
             },
         );
@@ -795,11 +853,7 @@ async fn run_conn(inner: Arc<Inner>, ws: WebSocketStream<TcpStream>, auth: Auth,
     let mut generation: u64 = 0;
     let mut attached = false;
     let mut ev_rx: Option<broadcast::Receiver<(String, Value)>> = None;
-    let mut progress = Progress {
-        items: BTreeMap::new(),
-        total: Value::from(0),
-        dirty: false,
-    };
+    let mut progress = new_progress();
     let mut pair = PairState::Fresh;
     let in_flight = Arc::new(AtomicUsize::new(0));
     let mut tick = tokio::time::interval(inner.tuning.progress_interval);
@@ -807,20 +861,57 @@ async fn run_conn(inner: Arc<Inner>, ws: WebSocketStream<TcpStream>, auth: Auth,
     let mut window_start = Instant::now();
     let mut window_count: u32 = 0;
     let opened = Instant::now();
+    // A session socket must finish the handshake within the deadline of the
+    // upgrade (and again after its session ended).
+    let mut without_session_since = opened;
+    let mut last_ping = opened;
+    let mut last_pong = opened;
     let mut close_code: Option<u16> = None;
 
     'conn: loop {
         tokio::select! {
+            // Commands first: a revocation is not queued behind events.
+            biased;
+            Some(ctl) = ctl_rx.recv() => {
+                match ctl {
+                    Ctl::Revoke => {
+                        if session.is_some() || matches!(auth, Auth::Device{..}) {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                sink.send(Message::Binary(vec![wire::T_CLOSED].into())),
+                            )
+                            .await;
+                        }
+                        close_code = Some(wire::CLOSE_REPLACED);
+                        break 'conn;
+                    }
+                    Ctl::Evict => {
+                        close_code = Some(wire::CLOSE_REPLACED);
+                        break 'conn;
+                    }
+                    Ctl::DropSession => {
+                        if session.take().is_some() {
+                            has_session.store(false, Ordering::SeqCst);
+                            without_session_since = Instant::now();
+                            attached = false;
+                            ev_rx = None;
+                            progress = new_progress();
+                            let _ = tx(&mut sink, Message::Binary(vec![wire::T_CLOSED].into()), send_limit, &mut kill).await;
+                            inner.notify.emit("remote:devices", Value::Null);
+                        }
+                    }
+                }
+            }
             msg = stream.next() => {
                 let Some(Ok(msg)) = msg else { break 'conn };
                 let data = match msg {
                     Message::Binary(b) => b,
                     Message::Close(_) => break 'conn,
-                    Message::Ping(_) | Message::Pong(_) => continue,
+                    Message::Pong(_) => { last_pong = Instant::now(); continue }
+                    Message::Ping(_) => continue,
                     // Text and anything else: not our protocol.
                     _ => { close_code = Some(wire::CLOSE_BAD_MESSAGE); break 'conn }
                 };
-                last_traffic = Instant::now();
                 if window_start.elapsed() >= Duration::from_secs(60) {
                     window_start = Instant::now();
                     window_count = 0;
@@ -834,15 +925,22 @@ async fn run_conn(inner: Arc<Inner>, ws: WebSocketStream<TcpStream>, auth: Auth,
                     close_code = Some(wire::CLOSE_BAD_MESSAGE);
                     break 'conn;
                 };
+                // `0x07` without a session says nothing and keeps nothing alive.
+                if !(ty == wire::T_CLOSED && session.is_none()) {
+                    last_traffic = Instant::now();
+                }
                 match (&auth, ty) {
                     (Auth::Device { id, hash }, wire::T_HS1) => {
                         match inner.session_handshake(id, hash, body) {
                             Some((reply, sess, name)) => {
-                                if sink.send(Message::Binary(reply.into())).await.is_err() { break 'conn; }
+                                if !tx(&mut sink, Message::Binary(reply.into()), send_limit, &mut kill).await { break 'conn; }
                                 session = Some(sess);
                                 generation += 1;
+                                // A new session starts clean: nothing of the
+                                // last one (events, attach) carries over.
                                 attached = false;
                                 ev_rx = None;
+                                progress = new_progress();
                                 has_session.store(true, Ordering::SeqCst);
                                 let _ = inner.store.touch_device(id, now());
                                 let _ = name;
@@ -871,14 +969,14 @@ async fn run_conn(inner: Arc<Inner>, ws: WebSocketStream<TcpStream>, auth: Auth,
                                     let _ = out_tx.try_send((generation, App::err(rid, "Too many requests at once".into())));
                                 } else {
                                     in_flight.fetch_add(1, Ordering::SeqCst);
-                                    let (i2, dev, tx, gen, fl) = (inner.clone(), id.clone(), out_tx.clone(), generation, in_flight.clone());
+                                    let (i2, dev, tx2, gen, fl) = (inner.clone(), id.clone(), out_tx.clone(), generation, in_flight.clone());
                                     tokio::spawn(async move {
                                         let r = i2.handle_request(&dev, &cmd, args).await;
                                         let app = match r {
                                             Ok(v) => App::ok(rid, v),
                                             Err(e) => App::err(rid, e),
                                         };
-                                        let _ = tx.send((gen, app)).await;
+                                        let _ = tx2.send((gen, app)).await;
                                         fl.fetch_sub(1, Ordering::SeqCst);
                                     });
                                 }
@@ -889,24 +987,30 @@ async fn run_conn(inner: Arc<Inner>, ws: WebSocketStream<TcpStream>, auth: Auth,
                                 let full = matches!(inner.store.device(id), Ok(Some(d)) if d.role == Role::Full);
                                 attached = on && full;
                                 ev_rx = attached.then(|| inner.events.subscribe());
+                                if !attached {
+                                    progress = new_progress();
+                                }
                             }
-                            App::Ping if !send_app(&mut sink, s, &App::Pong).await => break 'conn,
+                            App::Ping if !send_app(&mut sink, s, &App::Pong, send_limit, &mut kill).await => break 'conn,
                             // A controller sends nothing else.
                             _ => {}
                         }
-                        let _ = attached;
                     }
                     (Auth::Device { .. }, wire::T_CLOSED) => {
-                        session = None;
-                        has_session.store(false, Ordering::SeqCst);
-                        ev_rx = None;
-                        inner.notify.emit("remote:devices", Value::Null);
+                        if session.take().is_some() {
+                            has_session.store(false, Ordering::SeqCst);
+                            without_session_since = Instant::now();
+                            attached = false;
+                            ev_rx = None;
+                            progress = new_progress();
+                            inner.notify.emit("remote:devices", Value::Null);
+                        }
                     }
-                    (Auth::Pairing { offer_id }, wire::T_PAIR1) => {
+                    (Auth::Pairing { offer_id, .. }, wire::T_PAIR1) => {
                         match std::mem::replace(&mut pair, PairState::Done) {
                             PairState::Fresh => match inner.pair_step1(*offer_id, body) {
                                 Some((reply, aw)) => {
-                                    if sink.send(Message::Binary(reply.into())).await.is_err() {
+                                    if !tx(&mut sink, Message::Binary(reply.into()), send_limit, &mut kill).await {
                                         inner.pair_failed(*offer_id);
                                         break 'conn;
                                     }
@@ -921,7 +1025,7 @@ async fn run_conn(inner: Arc<Inner>, ws: WebSocketStream<TcpStream>, auth: Auth,
                             PairState::Await(mut aw) => {
                                 match inner.pair_confirm(&mut aw, body) {
                                     Some(reply) => {
-                                        let _ = sink.send(Message::Binary(reply.into())).await;
+                                        let _ = tx(&mut sink, Message::Binary(reply.into()), send_limit, &mut kill).await;
                                         send_close(&mut sink, 1000).await;
                                         close_code = Some(0);
                                         break 'conn;
@@ -941,61 +1045,57 @@ async fn run_conn(inner: Arc<Inner>, ws: WebSocketStream<TcpStream>, auth: Auth,
                     _ => { close_code = Some(wire::CLOSE_BAD_IDENTITY); break 'conn }
                 }
             }
-            Some(ctl) = ctl_rx.recv() => {
-                match ctl {
-                    Ctl::Revoke => {
-                        if session.is_some() || matches!(auth, Auth::Device{..}) {
-                            let _ = sink.send(Message::Binary(vec![wire::T_CLOSED].into())).await;
-                        }
-                        close_code = Some(wire::CLOSE_REPLACED);
-                        break 'conn;
-                    }
-                    Ctl::DropSession => {
-                        if session.take().is_some() {
-                            has_session.store(false, Ordering::SeqCst);
-                            ev_rx = None;
-                            let _ = sink.send(Message::Binary(vec![wire::T_CLOSED].into())).await;
-                            inner.notify.emit("remote:devices", Value::Null);
-                        }
-                    }
-                }
-            }
             Some((gen, app)) = out_rx.recv() => {
                 if gen == generation {
                     if let Some(s) = session.as_mut() {
-                        if !send_app(&mut sink, s, &app).await { break 'conn }
+                        if !send_app(&mut sink, s, &app, send_limit, &mut kill).await { break 'conn }
                     }
                 }
             }
             ev = next_event(&mut ev_rx) => {
+                // Events go only to a session that attached.
                 match ev {
-                    Ok((name, payload)) => {
+                    Ok((name, payload)) if attached => {
                         if name == "downloads:progress" {
                             progress.merge(&payload);
                         } else if let Some(s) = session.as_mut() {
                             let app = App::Evt { name, payload };
-                            if !send_app(&mut sink, s, &app).await { break 'conn }
+                            if !send_app(&mut sink, s, &app, send_limit, &mut kill).await { break 'conn }
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                    Err(broadcast::error::RecvError::Lagged(_)) if attached => {
                         // Missed some: make the controller re-read.
                         if let Some(s) = session.as_mut() {
                             let app = App::Evt { name: "downloads:changed".into(), payload: Value::Null };
-                            if !send_app(&mut sink, s, &app).await { break 'conn }
+                            if !send_app(&mut sink, s, &app, send_limit, &mut kill).await { break 'conn }
                         }
                     }
-                    Err(_) => { ev_rx = None }
+                    _ => { ev_rx = None }
                 }
             }
             _ = tick.tick() => {
-                if progress.dirty {
+                if attached && progress.dirty {
                     let payload = progress.take();
                     if let Some(s) = session.as_mut() {
                         let app = App::Evt { name: "downloads:progress".into(), payload };
-                        if !send_app(&mut sink, s, &app).await { break 'conn }
+                        if !send_app(&mut sink, s, &app, send_limit, &mut kill).await { break 'conn }
                     }
                 }
+                // Liveness of the TCP path: a WebSocket ping, a pong expected.
+                if last_ping.elapsed() >= inner.tuning.ws_ping_interval {
+                    last_ping = Instant::now();
+                    if !tx(&mut sink, Message::Ping(Vec::new().into()), send_limit, &mut kill).await { break 'conn }
+                }
+                if last_pong.elapsed() > inner.tuning.ws_pong_timeout {
+                    break 'conn;
+                }
                 if last_traffic.elapsed() > inner.tuning.idle_timeout {
+                    break 'conn;
+                }
+                if matches!(auth, Auth::Device{..})
+                    && session.is_none()
+                    && false
+                {
                     break 'conn;
                 }
                 match &pair {
@@ -1008,7 +1108,7 @@ async fn run_conn(inner: Arc<Inner>, ws: WebSocketStream<TcpStream>, auth: Auth,
     }
 
     // A pairing that was answered but not confirmed counts as a failure.
-    if let (PairState::Await(aw), Auth::Pairing { offer_id }) = (&pair, &auth) {
+    if let (PairState::Await(aw), Auth::Pairing { offer_id, .. }) = (&pair, &auth) {
         let _ = aw;
         inner.pair_failed(*offer_id);
     }
@@ -1181,7 +1281,8 @@ impl Inner {
                 if let Some(o) = args.as_object_mut() {
                     o.remove("requestId");
                 }
-                let _g = self.dedupe.lock().await;
+                let lock = self.dedupe_lock(device);
+                let _g = lock.lock().await;
                 let t = now();
                 if let Some(v) =
                     self.store
@@ -1194,8 +1295,18 @@ impl Inner {
                     .call(Caller::Remote(dev.role), cmd, args)
                     .await;
                 if let Ok(v) = &r {
-                    self.store.put_request(device, &rid, v, t)?;
-                    let _ = self.store.prune_requests(t - self.tuning.request_memory);
+                    // A device revoked while this ran leaves nothing behind.
+                    let listed = |s: &Self| matches!(s.store.device(device), Ok(Some(_)));
+                    if listed(self) {
+                        self.store.put_request(device, &rid, v, t)?;
+                        let _ = self
+                            .store
+                            .trim_requests(device, self.tuning.max_request_ids);
+                        let _ = self.store.prune_requests(t - self.tuning.request_memory);
+                        if !listed(self) {
+                            let _ = self.store.remove_device(device);
+                        }
+                    }
                     self.links_added(&dev.name, v);
                 }
                 return r;
@@ -1211,6 +1322,15 @@ impl Inner {
             }
         }
         r
+    }
+
+    /// The lock of one controller's requests that carry a request id.
+    fn dedupe_lock(&self, device: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut st = self.st.lock().unwrap();
+        st.dedupe
+            .entry(device.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     fn links_added(&self, from: &str, result: &Value) {

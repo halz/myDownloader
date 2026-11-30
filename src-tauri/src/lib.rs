@@ -66,6 +66,12 @@ fn default_download_dir(app: &AppHandle) -> PathBuf {
 /// of the Rapidgator API. The whole override is compiled out of release builds.
 #[cfg(all(debug_assertions, not(target_os = "android")))]
 fn apply_debug_overrides(cfg: &mut CoreConfig) {
+    // Pages read for a remote controller or the extension may be on loopback
+    // (the local mock page server). Not in release builds.
+    if std::env::var("MYDOWNLOADER_PAGES_ALLOW_LOOPBACK").as_deref() == Ok("1") {
+        eprintln!("myDownloader (debug build): restricted page reads may use loopback");
+        cfg.pages_allow_loopback = true;
+    }
     if let Ok(base) = std::env::var("MYDOWNLOADER_API_BASE") {
         if !base.trim().is_empty() {
             eprintln!("myDownloader (debug build): API base overridden to {base}");

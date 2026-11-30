@@ -95,6 +95,9 @@ impl HostStore for SqlHostStore {
     fn prune_requests(&self, before: i64) -> StoreResult<()> {
         self.0.prune_requests(before)
     }
+    fn trim_requests(&self, controller: &str, keep: usize) -> StoreResult<()> {
+        self.0.trim_requests(controller, keep)
+    }
 }
 
 fn host_from(r: HostRow) -> StoreResult<HostRecord> {
@@ -149,23 +152,25 @@ impl ControllerStore for SqlControllerStore {
         }
         Ok(())
     }
+    /// Kept requests whose arguments do not read back are deleted, not kept
+    /// and not counted.
     fn pending(&self, host_id: &str) -> StoreResult<Vec<PendingRecord>> {
-        Ok(self
-            .0
-            .pending(host_id)?
-            .into_iter()
-            .filter_map(|p| {
-                Some(PendingRecord {
-                    args: serde_json::from_str(&p.args).ok()?,
+        let mut out = vec![];
+        for p in self.0.pending(host_id)? {
+            match serde_json::from_str::<Value>(&p.args) {
+                Ok(args) if args.is_object() => out.push(PendingRecord {
+                    args,
                     host_id: p.host_id,
                     request_id: p.request_id,
                     made_at: p.made_at,
-                })
-            })
-            .collect())
+                }),
+                _ => self.0.remove_pending(&p.host_id, &p.request_id)?,
+            }
+        }
+        Ok(out)
     }
     fn pending_count(&self, host_id: &str) -> StoreResult<u32> {
-        self.0.pending_count(host_id)
+        Ok(self.pending(host_id)?.len() as u32)
     }
     fn add_pending(&self, p: &PendingRecord) -> StoreResult<()> {
         self.0.add_pending(&PendingRow {

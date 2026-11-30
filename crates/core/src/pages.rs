@@ -6,7 +6,8 @@ use crate::links::{extract_links, ParsedLink};
 use crate::titlekey::clean_title;
 use futures_util::StreamExt;
 use regex::Regex;
-use std::sync::OnceLock;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 /// Largest page body that is read.
@@ -43,11 +44,144 @@ pub struct Validators {
     pub last_modified: Option<String>,
 }
 
-/// Two HTTP clients: system proxy settings for real hosts, none for loopback.
+/// The one error for a page that is refused because of where it is: it says
+/// nothing about whether anything listens there.
+pub const BLOCKED_PAGE: &str = "このページは読み込めません（内部のアドレス）";
+
+/// Marks a refusal inside reqwest's error chain.
+#[derive(Debug)]
+struct Blocked;
+
+impl std::fmt::Display for Blocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("internal address")
+    }
+}
+
+impl std::error::Error for Blocked {}
+
+fn is_blocked(e: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(x) = cur {
+        if x.is::<Blocked>() {
+            return true;
+        }
+        cur = x.source();
+    }
+    false
+}
+
+/// Is `ip` a public address? Loopback, private (RFC 1918), link-local, CGNAT
+/// (100.64/10, also the tailnet), unique-local and link-local IPv6,
+/// unspecified, multicast, broadcast, documentation and other reserved
+/// ranges are not. IPv4 inside IPv6 (mapped, NAT64, 6to4) is judged by the
+/// IPv4 address.
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => public_v4(v),
+        IpAddr::V6(v) => public_v6(v),
+    }
+}
+
+fn public_v4(v: Ipv4Addr) -> bool {
+    let o = v.octets();
+    !(v.is_unspecified()
+        || v.is_loopback()
+        || v.is_private()
+        || v.is_link_local()
+        || v.is_broadcast()
+        || v.is_multicast()
+        || v.is_documentation()
+        || o[0] == 0
+        || (o[0] == 100 && (o[1] & 0xC0) == 64) // 100.64.0.0/10
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24
+        || (o[0] == 198 && (o[1] & 0xFE) == 18) // 198.18.0.0/15
+        || o[0] >= 240) // reserved
+}
+
+fn public_v6(v: Ipv6Addr) -> bool {
+    let s = v.segments();
+    if let Some(m) = v.to_ipv4_mapped() {
+        return public_v4(m);
+    }
+    // 64:ff9b::/96 (NAT64) and 2002::/16 (6to4) carry an IPv4 address.
+    if s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
+        return public_v4(Ipv4Addr::new(
+            (s[6] >> 8) as u8,
+            s[6] as u8,
+            (s[7] >> 8) as u8,
+            s[7] as u8,
+        ));
+    }
+    if s[0] == 0x2002 {
+        return public_v4(Ipv4Addr::new(
+            (s[1] >> 8) as u8,
+            s[1] as u8,
+            (s[2] >> 8) as u8,
+            s[2] as u8,
+        ));
+    }
+    !(v.is_unspecified()
+        || v.is_loopback()
+        || v.is_multicast()
+        || (s[0] & 0xFE00) == 0xFC00 // fc00::/7 unique local
+        || (s[0] & 0xFFC0) == 0xFE80 // fe80::/10 link-local
+        || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation
+        || s[0] == 0
+        || (s[0] == 0x100 && s[1..4] == [0, 0, 0])) // discard prefix
+}
+
+/// Resolves names for the restricted client and keeps only public addresses:
+/// what a name really points to is checked when the connection is made, so
+/// a name that points inward (or flips between answers) is refused too.
+struct PublicOnly {
+    allow_loopback: bool,
+}
+
+impl reqwest::dns::Resolve for PublicOnly {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let allow = self.allow_loopback;
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let found = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            let ok: Vec<SocketAddr> = found.filter(|a| addr_allowed(a.ip(), allow)).collect();
+            if ok.is_empty() {
+                return Err(Box::new(Blocked) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            Ok(Box::new(ok.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+fn addr_allowed(ip: IpAddr, allow_loopback: bool) -> bool {
+    is_public_ip(ip) || (allow_loopback && ip.is_loopback())
+}
+
+/// A URL whose host is an address (or `localhost`) that is not public.
+fn literal_blocked(u: &url::Url, allow_loopback: bool) -> bool {
+    match u.host() {
+        Some(url::Host::Ipv4(a)) => !addr_allowed(IpAddr::V4(a), allow_loopback),
+        Some(url::Host::Ipv6(a)) => !addr_allowed(IpAddr::V6(a), allow_loopback),
+        Some(url::Host::Domain(d)) => {
+            let d = d.trim_end_matches('.').to_ascii_lowercase();
+            !allow_loopback && (d == "localhost" || d.ends_with(".localhost"))
+        }
+        None => true,
+    }
+}
+
+/// Three HTTP clients: system proxy settings for real hosts, none for
+/// loopback, and one for pages read on behalf of someone else (a remote
+/// controller, the browser extension): public addresses only, no proxy.
 #[derive(Clone)]
 pub struct PageClient {
     direct: reqwest::Client,
     proxied: reqwest::Client,
+    restricted: reqwest::Client,
+    /// Test switch: the restricted client may reach loopback.
+    allow_loopback: bool,
 }
 
 fn build(no_proxy: bool, timeout: Duration) -> reqwest::Client {
@@ -70,11 +204,38 @@ fn build(no_proxy: bool, timeout: Duration) -> reqwest::Client {
     b.build().unwrap_or_default()
 }
 
+fn build_restricted(timeout: Duration, allow_loopback: bool) -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent(concat!("myDownloader/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(timeout)
+        // A proxy would resolve the name where this PC cannot check it.
+        .no_proxy()
+        .dns_resolver(Arc::new(PublicOnly { allow_loopback }))
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= MAX_REDIRECTS {
+                attempt.error("too many redirects")
+            } else if !matches!(attempt.url().scheme(), "http" | "https") {
+                attempt.stop()
+            } else if literal_blocked(attempt.url(), allow_loopback) {
+                attempt.error(Blocked)
+            } else {
+                attempt.follow()
+            }
+        }))
+        .build()
+        .unwrap_or_default()
+}
+
 impl PageClient {
-    pub fn new(timeout: Duration) -> PageClient {
+    /// `allow_loopback`: for tests and debug builds only, see
+    /// `CoreConfig::pages_allow_loopback`.
+    pub fn new(timeout: Duration, allow_loopback: bool) -> PageClient {
         PageClient {
             direct: build(true, timeout),
             proxied: build(false, timeout),
+            restricted: build_restricted(timeout, allow_loopback),
+            allow_loopback,
         }
     }
 
@@ -225,17 +386,38 @@ fn net_error(e: &reqwest::Error) -> String {
     }
 }
 
-/// Reads one page. `Err` is a readable message for `PageInfo.error`.
+/// Reads one page for the owner of this PC.
 pub async fn fetch_page(
     client: &PageClient,
     page_url: &str,
     validators: Option<&Validators>,
 ) -> Result<PageOutcome, String> {
+    fetch_page_as(client, page_url, validators, false).await
+}
+
+/// Reads one page. `restricted`: on behalf of a remote controller or the
+/// browser extension, so only public addresses are read (every redirect and
+/// every address the name resolves to is checked). `Err` is a readable
+/// message for `PageInfo.error`.
+pub async fn fetch_page_as(
+    client: &PageClient,
+    page_url: &str,
+    validators: Option<&Validators>,
+    restricted: bool,
+) -> Result<PageOutcome, String> {
     let u = url::Url::parse(page_url).map_err(|_| "This is not a valid web address".to_string())?;
     if !matches!(u.scheme(), "http" | "https") || u.host_str().is_none() {
         return Err("Only http and https addresses can be read".into());
     }
-    let mut req = client.for_url(&u).get(u.clone());
+    if restricted && literal_blocked(&u, client.allow_loopback) {
+        return Err(BLOCKED_PAGE.into());
+    }
+    let http = if restricted {
+        &client.restricted
+    } else {
+        client.for_url(&u)
+    };
+    let mut req = http.get(u.clone());
     if let Some(v) = validators {
         if let Some(e) = &v.etag {
             req = req.header(reqwest::header::IF_NONE_MATCH, e);
@@ -244,7 +426,13 @@ pub async fn fetch_page(
             req = req.header(reqwest::header::IF_MODIFIED_SINCE, m);
         }
     }
-    let resp = req.send().await.map_err(|e| net_error(&e))?;
+    let resp = req.send().await.map_err(|e| {
+        if restricted && is_blocked(&e) {
+            BLOCKED_PAGE.to_string()
+        } else {
+            net_error(&e)
+        }
+    })?;
     let status = resp.status();
     if status == reqwest::StatusCode::NOT_MODIFIED && validators.is_some() {
         return Ok(PageOutcome::NotModified);
@@ -314,6 +502,81 @@ pub async fn fetch_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_public_addresses_pass() {
+        for ok in [
+            "8.8.8.8",
+            "93.184.216.34",
+            "1.1.1.1",
+            "2606:4700:4700::1111",
+            "::ffff:8.8.8.8",
+            "2001:4860:4860::8888",
+        ] {
+            assert!(is_public_ip(ok.parse().unwrap()), "{ok}");
+        }
+        for bad in [
+            "127.0.0.1",
+            "127.1.2.3",
+            "10.0.0.1",
+            "172.16.5.5",
+            "172.31.255.255",
+            "192.168.0.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "100.127.255.255",
+            "0.0.0.0",
+            "255.255.255.255",
+            "224.0.0.1",
+            "239.255.255.250",
+            "192.0.2.1",
+            "198.51.100.7",
+            "203.0.113.9",
+            "198.18.0.1",
+            "240.0.0.1",
+            "::",
+            "::1",
+            "fc00::1",
+            "fd7a:115c:a1e0::1",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.1.1.1",
+            "::ffff:169.254.169.254",
+            "64:ff9b::7f00:1",
+            "64:ff9b::a00:1",
+            "2002:7f00:1::1",
+            "2002:c0a8:101::1",
+            "2001:db8::1",
+        ] {
+            assert!(!is_public_ip(bad.parse().unwrap()), "{bad}");
+        }
+    }
+
+    #[test]
+    fn literal_hosts_are_judged_by_address() {
+        let u = |s: &str| url::Url::parse(s).unwrap();
+        for bad in [
+            "http://127.0.0.1/",
+            "http://localhost/",
+            "http://LOCALHOST./x",
+            "http://a.localhost/",
+            "http://[::1]/",
+            "http://10.1.1.1:8080/",
+            "http://2130706433/",
+            "http://0x7f.1/",
+            "http://127.1/",
+            "http://[::ffff:7f00:1]/",
+        ] {
+            assert!(literal_blocked(&u(bad), false), "{bad}");
+        }
+        assert!(!literal_blocked(&u("http://example.com/"), false));
+        assert!(!literal_blocked(&u("https://8.8.8.8/"), false));
+        assert!(
+            !literal_blocked(&u("http://127.0.0.1/"), true),
+            "the test switch"
+        );
+    }
 
     #[test]
     fn urls_in_text() {

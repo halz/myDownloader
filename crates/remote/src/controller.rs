@@ -13,7 +13,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
@@ -58,6 +58,15 @@ struct Inner {
     delivery: Mutex<Option<JoinHandle<()>>>,
     /// The host this device's screens operate (`remote_attach`).
     attached: Mutex<Option<String>>,
+    /// Why kept links of a host could not be delivered or were dropped.
+    pending_error: Mutex<HashMap<String, String>>,
+    /// Failed deliveries of kept requests: (host, request id) -> state.
+    retries: Mutex<HashMap<(String, String), Retry>>,
+}
+
+struct Retry {
+    failures: u32,
+    next_at: Instant,
 }
 
 struct Link {
@@ -75,6 +84,10 @@ struct Conn {
     next_id: AtomicU32,
     closed: watch::Sender<bool>,
     task: Mutex<Option<JoinHandle<()>>>,
+    /// When anything last arrived on this connection.
+    last_rx: Mutex<Instant>,
+    pong_seq: AtomicU64,
+    pong_notify: Notify,
 }
 
 enum Out {
@@ -104,9 +117,37 @@ impl Conn {
             Ok(Err(_)) => Err(ReqErr::Lost(LOST.into())),
             Err(_) => {
                 self.pending.lock().unwrap().remove(&id);
+                // A connection that does not answer is not used again.
+                self.close();
                 Err(ReqErr::Lost("The PC did not answer in time".into()))
             }
         }
+    }
+
+    /// Is the PC still there? A session ping answered within `limit`.
+    async fn ping(&self, limit: Duration) -> bool {
+        let before = self.pong_seq.load(Ordering::SeqCst);
+        let waiting = self.pong_notify.notified();
+        tokio::pin!(waiting);
+        waiting.as_mut().enable();
+        if self.out.send(Out::App(App::Ping)).await.is_err() {
+            return false;
+        }
+        let r = tokio::time::timeout(limit, async {
+            while self.pong_seq.load(Ordering::SeqCst) == before {
+                waiting.as_mut().await;
+                if !self.alive() {
+                    return false;
+                }
+                if self.pong_seq.load(Ordering::SeqCst) == before {
+                    waiting.set(self.pong_notify.notified());
+                    waiting.as_mut().enable();
+                }
+            }
+            true
+        })
+        .await;
+        r.unwrap_or(false)
     }
 
     fn close(&self) {
@@ -220,6 +261,8 @@ impl Controller {
                 wake: Notify::new(),
                 delivery: Mutex::new(None),
                 attached: Mutex::new(None),
+                pending_error: Mutex::new(HashMap::new()),
+                retries: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -273,6 +316,7 @@ impl Controller {
                 Ok(RemoteHost {
                     online,
                     pending_links: i.store.pending_count(&h.id)?,
+                    pending_error: i.pending_error.lock().unwrap().get(&h.id).cloned(),
                     id: h.id,
                     name: h.name,
                     role: h.role,
@@ -290,6 +334,7 @@ impl Controller {
         let i = &self.inner;
         i.store.remove_host(id)?;
         i.identity.remove_access_token(id)?;
+        i.pending_error.lock().unwrap().remove(id);
         {
             let mut a = i.attached.lock().unwrap();
             if a.as_deref() == Some(id) {
@@ -407,6 +452,11 @@ impl Controller {
         Ok(())
     }
 
+    /// Clears what `RemoteHost.pending_error` says for a host.
+    pub fn dismiss_pending_error(&self, host_id: &str) {
+        self.inner.set_pending_error(host_id, None);
+    }
+
     /// Wakes the delivery of kept links (also done when one is added).
     pub fn deliver_now(&self) {
         self.inner.wake.notify_one();
@@ -425,6 +475,20 @@ impl Inner {
                 .lock()
                 .unwrap()
                 .is_some_and(|t| t.elapsed() < self.tuning.online_window)
+    }
+
+    /// Sets or clears the error shown for a host's kept links; announces a change.
+    fn set_pending_error(&self, host_id: &str, err: Option<String>) {
+        let changed = {
+            let mut m = self.pending_error.lock().unwrap();
+            match err {
+                Some(e) => m.insert(host_id.to_string(), e.clone()).as_ref() != Some(&e),
+                None => m.remove(host_id).is_some(),
+            }
+        };
+        if changed {
+            self.notify.emit("remote:hosts", Value::Null);
+        }
     }
 
     fn is_attached(&self, host_id: &str) -> bool {
@@ -560,6 +624,7 @@ impl Inner {
             online: false,
             last_seen_at: rec.last_seen,
             pending_links: 0,
+            pending_error: None,
         })
     }
 
@@ -616,8 +681,14 @@ impl Inner {
         let link = self.link(&host.id);
         *link.last_invoke.lock().unwrap() = Instant::now();
         if let Some(c) = link.live() {
-            self.ensure_maintainer(&link, host);
-            return Ok(c);
+            let quiet = c.last_rx.lock().unwrap().elapsed() > self.tuning.stale_after;
+            // Nothing heard for a while: is the PC still there? If not, a
+            // new connection is made (once) instead of a request into the void.
+            if !quiet || c.ping(self.tuning.stale_ping_timeout).await {
+                self.ensure_maintainer(&link, host);
+                return Ok(c);
+            }
+            c.close();
         }
         let _g = link.connect_lock.lock().await;
         if let Some(c) = link.live() {
@@ -717,6 +788,9 @@ impl Inner {
             next_id: AtomicU32::new(1),
             closed: closed_tx,
             task: Mutex::new(None),
+            last_rx: Mutex::new(Instant::now()),
+            pong_seq: AtomicU64::new(0),
+            pong_notify: Notify::new(),
         });
         *link.last_ok.lock().unwrap() = Some(Instant::now());
         *link.conn.lock().unwrap() = Some(conn.clone());
@@ -804,12 +878,20 @@ impl Inner {
     }
 }
 
-async fn send_app(sink: &mut SplitSink<Ws, Message>, s: &mut Session, app: &App) -> bool {
+async fn send_app(
+    sink: &mut SplitSink<Ws, Message>,
+    s: &mut Session,
+    app: &App,
+    limit: Duration,
+) -> bool {
     let Ok(parts) = s.seal(&app.to_bytes()) else {
         return false;
     };
     for p in parts {
-        if sink.send(Message::Binary(p.into())).await.is_err() {
+        if !matches!(
+            tokio::time::timeout(limit, sink.send(Message::Binary(p.into()))).await,
+            Ok(Ok(()))
+        ) {
             return false;
         }
     }
@@ -825,8 +907,9 @@ async fn conn_task(
     mut out_rx: mpsc::Receiver<Out>,
 ) {
     let (mut sink, mut stream) = ws.split();
+    let limit = inner.tuning.send_timeout;
     if inner.is_attached(&link.host_id)
-        && !send_app(&mut sink, &mut session, &App::Attach { on: true }).await
+        && !send_app(&mut sink, &mut session, &App::Attach { on: true }, limit).await
     {
         conn.close();
         return;
@@ -835,13 +918,19 @@ async fn conn_task(
     ping.tick().await;
     let mut idle =
         tokio::time::interval(Duration::from_millis(500).min(inner.tuning.ping_interval));
+    // When a session ping was sent and not yet answered.
+    let mut ping_sent: Option<Instant> = None;
     loop {
         tokio::select! {
             msg = stream.next() => {
                 let Some(Ok(Message::Binary(b))) = msg else {
-                    if let Some(Ok(Message::Ping(_) | Message::Pong(_))) = msg { continue }
+                    if let Some(Ok(Message::Ping(_) | Message::Pong(_))) = msg {
+                        *conn.last_rx.lock().unwrap() = Instant::now();
+                        continue;
+                    }
                     break;
                 };
+                *conn.last_rx.lock().unwrap() = Instant::now();
                 *link.last_ok.lock().unwrap() = Some(Instant::now());
                 match b.split_first() {
                     Some((&wire::T_DATA, body)) => {
@@ -871,7 +960,12 @@ async fn conn_task(
                                 }
                             }
                             Some(App::Ping) => {
-                                if !send_app(&mut sink, &mut session, &App::Pong).await { break }
+                                if !send_app(&mut sink, &mut session, &App::Pong, limit).await { break }
+                            }
+                            Some(App::Pong) => {
+                                ping_sent = None;
+                                conn.pong_seq.fetch_add(1, Ordering::SeqCst);
+                                conn.pong_notify.notify_waiters();
                             }
                             Some(_) => {}
                             None => break,
@@ -885,15 +979,25 @@ async fn conn_task(
             out = out_rx.recv() => {
                 match out {
                     Some(Out::App(app)) => {
-                        if !send_app(&mut sink, &mut session, &app).await { break }
+                        if matches!(app, App::Ping) && ping_sent.is_none() {
+                            ping_sent = Some(Instant::now());
+                        }
+                        if !send_app(&mut sink, &mut session, &app, limit).await { break }
                     }
                     None => break,
                 }
             }
             _ = ping.tick() => {
-                if inner.is_attached(&link.host_id) && !send_app(&mut sink, &mut session, &App::Ping).await { break }
+                if inner.is_attached(&link.host_id) {
+                    if ping_sent.is_none() {
+                        ping_sent = Some(Instant::now());
+                    }
+                    if !send_app(&mut sink, &mut session, &App::Ping, limit).await { break }
+                }
             }
             _ = idle.tick() => {
+                // No pong in time: the connection is dead, whatever TCP says.
+                if ping_sent.is_some_and(|t| t.elapsed() > inner.tuning.pong_deadline) { break }
                 if !inner.is_attached(&link.host_id)
                     && link.last_invoke.lock().unwrap().elapsed() > inner.tuning.idle_timeout { break }
             }
@@ -931,32 +1035,112 @@ async fn deliver_pass(inner: &Arc<Inner>) {
             continue;
         }
         let mut changed = false;
+        // Expired: dropped, and the user is told.
+        let mut expired = 0usize;
         let mut live: Vec<PendingRecord> = vec![];
         for p in list {
             if now() - p.made_at > inner.tuning.pending_max_age {
                 let _ = inner.store.remove_pending(&host.id, &p.request_id);
+                inner
+                    .retries
+                    .lock()
+                    .unwrap()
+                    .remove(&(host.id.clone(), p.request_id.clone()));
+                let links = p
+                    .args
+                    .get("text")
+                    .and_then(|t| t.as_str())
+                    .map(|t| t.matches("://").count())
+                    .unwrap_or(0);
+                expired += links.max(1);
                 changed = true;
             } else {
                 live.push(p);
             }
         }
-        if !live.is_empty() {
-            if let Ok(conn) = inner.ensure_conn(&host).await {
-                for p in live {
-                    let mut args = p.args.clone();
-                    args["requestId"] = Value::String(p.request_id.clone());
-                    match conn
-                        .request(ADD_LINKS_CMD, args, inner.tuning.long_request_timeout)
-                        .await
-                    {
-                        Ok(_) | Err(ReqErr::Remote(_)) => {
-                            let _ = inner.store.remove_pending(&host.id, &p.request_id);
-                            changed = true;
+        if expired > 0 {
+            inner.set_pending_error(
+                &host.id,
+                Some(format!(
+                    "{expired} 件のリンクを 7 日以内に届けられなかったため破棄しました"
+                )),
+            );
+        }
+        // Those whose retry time has come.
+        let due: Vec<PendingRecord> = live
+            .into_iter()
+            .filter(|p| {
+                inner
+                    .retries
+                    .lock()
+                    .unwrap()
+                    .get(&(host.id.clone(), p.request_id.clone()))
+                    .is_none_or(|r| r.next_at <= Instant::now())
+            })
+            .collect();
+        if !due.is_empty() {
+            match inner.ensure_conn(&host).await {
+                Ok(conn) => {
+                    for p in due {
+                        let key = (host.id.clone(), p.request_id.clone());
+                        let mut args = p.args.clone();
+                        args["requestId"] = Value::String(p.request_id.clone());
+                        match conn
+                            .request(ADD_LINKS_CMD, args, inner.tuning.long_request_timeout)
+                            .await
+                        {
+                            Ok(_) => {
+                                let _ = inner.store.remove_pending(&host.id, &p.request_id);
+                                inner.retries.lock().unwrap().remove(&key);
+                                inner.set_pending_error(&host.id, None);
+                                changed = true;
+                            }
+                            // The PC answered with an error: kept, tried
+                            // again later (1 min, doubling, at most 1 h),
+                            // dropped after the fifth failure.
+                            Err(ReqErr::Remote(e)) => {
+                                let failures = {
+                                    let mut m = inner.retries.lock().unwrap();
+                                    let r = m.entry(key.clone()).or_insert(Retry {
+                                        failures: 0,
+                                        next_at: Instant::now(),
+                                    });
+                                    r.failures += 1;
+                                    let wait = inner
+                                        .tuning
+                                        .retry_base
+                                        .saturating_mul(1u32 << (r.failures - 1).min(20))
+                                        .min(inner.tuning.retry_max);
+                                    r.next_at = Instant::now() + wait;
+                                    r.failures
+                                };
+                                if failures >= inner.tuning.max_failed_deliveries {
+                                    let _ = inner.store.remove_pending(&host.id, &p.request_id);
+                                    inner.retries.lock().unwrap().remove(&key);
+                                    inner.set_pending_error(&host.id, Some(e));
+                                    changed = true;
+                                }
+                            }
+                            // No answer: sent again later with the same id.
+                            Err(ReqErr::Lost(_)) => break,
                         }
-                        // No answer: sent again later with the same id.
-                        Err(ReqErr::Lost(_)) => break,
                     }
                 }
+                // The PC no longer accepts this device: nothing kept for it
+                // can ever be delivered.
+                Err(e) if e == REMOVED => {
+                    for p in &due {
+                        let _ = inner.store.remove_pending(&host.id, &p.request_id);
+                        inner
+                            .retries
+                            .lock()
+                            .unwrap()
+                            .remove(&(host.id.clone(), p.request_id.clone()));
+                    }
+                    inner.set_pending_error(&host.id, Some(REMOVED.to_string()));
+                    changed = true;
+                }
+                Err(_) => {}
             }
         }
         if changed {

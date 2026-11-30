@@ -15,11 +15,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 
 const MAX_BODY: usize = 64 * 1024;
 const CODE_TTL_SECS: i64 = 600;
-const MAX_CODE_FAILURES: u32 = 5;
+/// Guesses at a code: one a second, and after this many wrong ones one every
+/// ten seconds. The code itself stays valid for its ten minutes.
+const FREE_WRONG_ATTEMPTS: u32 = 5;
+const ATTEMPT_GAP: Duration = Duration::from_secs(1);
+const SLOW_ATTEMPT_GAP: Duration = Duration::from_secs(10);
 const MAX_CLIENTS: usize = 16;
 const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
@@ -50,7 +55,9 @@ pub struct ExtensionClient {
 struct Code {
     value: String,
     exp: i64,
-    failures: u32,
+    /// Wrong attempts so far.
+    wrong: u32,
+    last_attempt: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -58,6 +65,8 @@ struct State_ {
     task: Option<JoinHandle<()>>,
     port: u16,
     code: Option<Code>,
+    /// The gaps between attempts (normal, after five wrong ones).
+    gaps: Option<(Duration, Duration)>,
 }
 
 pub struct Extension {
@@ -131,7 +140,8 @@ impl Extension {
         st.code = Some(Code {
             value: value.clone(),
             exp,
-            failures: 0,
+            wrong: 0,
+            last_attempt: None,
         });
         Ok((value, exp))
     }
@@ -159,10 +169,19 @@ impl Extension {
         }
     }
 
-    /// Takes the code if it is right; five wrong ones end it.
+    /// For tests only (nothing in the app calls it): shorter gaps between
+    /// attempts at a code.
+    pub fn set_attempt_gaps(&self, normal: Duration, slow: Duration) {
+        self.st.lock().unwrap().gaps = Some((normal, slow));
+    }
+
+    /// Takes the code if it is right. Attempts are rate-limited, not counted
+    /// out: a process that fires wrong codes cannot end the code (it only
+    /// slows itself down), and the code stays valid for its ten minutes.
     fn take_code(&self, given: &str) -> bool {
         let given = given.trim().to_ascii_uppercase();
         let mut st = self.st.lock().unwrap();
+        let (normal, slow) = st.gaps.unwrap_or((ATTEMPT_GAP, SLOW_ATTEMPT_GAP));
         let Some(c) = st.code.as_mut() else {
             return false;
         };
@@ -170,14 +189,22 @@ impl Extension {
             st.code = None;
             return false;
         }
+        let gap = if c.wrong >= FREE_WRONG_ATTEMPTS {
+            slow
+        } else {
+            normal
+        };
+        // Too soon: refused without looking at the guess, and without
+        // restarting the wait.
+        if c.last_attempt.is_some_and(|t| t.elapsed() < gap) {
+            return false;
+        }
+        c.last_attempt = Some(Instant::now());
         if ct_eq(given.as_bytes(), c.value.as_bytes()) {
             st.code = None;
             return true;
         }
-        c.failures += 1;
-        if c.failures >= MAX_CODE_FAILURES {
-            st.code = None;
-        }
+        c.wrong += 1;
         false
     }
 

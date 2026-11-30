@@ -24,7 +24,8 @@ impl SecretStore for MemSecrets {
 #[derive(Default)]
 pub struct MemHostStore {
     devices: Mutex<Vec<DeviceRecord>>,
-    requests: Mutex<HashMap<(String, String), (Value, i64)>>,
+    requests: Mutex<HashMap<(String, String), (Value, i64, u64)>>,
+    seq: std::sync::atomic::AtomicU64,
 }
 
 impl MemHostStore {
@@ -84,8 +85,8 @@ impl HostStore for MemHostStore {
             .lock()
             .unwrap()
             .get(&(controller.to_string(), request_id.to_string()))
-            .filter(|(_, at)| *at >= not_before)
-            .map(|(v, _)| v.clone()))
+            .filter(|(_, at, _)| *at >= not_before)
+            .map(|(v, _, _)| v.clone()))
     }
     fn put_request(
         &self,
@@ -96,7 +97,11 @@ impl HostStore for MemHostStore {
     ) -> StoreResult<()> {
         self.requests.lock().unwrap().insert(
             (controller.to_string(), request_id.to_string()),
-            (result.clone(), at),
+            (
+                result.clone(),
+                at,
+                self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+            ),
         );
         Ok(())
     }
@@ -104,7 +109,21 @@ impl HostStore for MemHostStore {
         self.requests
             .lock()
             .unwrap()
-            .retain(|_, (_, at)| *at >= before);
+            .retain(|_, (_, at, _)| *at >= before);
+        Ok(())
+    }
+    fn trim_requests(&self, controller: &str, keep: usize) -> StoreResult<()> {
+        let mut r = self.requests.lock().unwrap();
+        let mut mine: Vec<(u64, String)> = r
+            .iter()
+            .filter(|((c, _), _)| c == controller)
+            .map(|((_, id), (_, _, seq))| (*seq, id.clone()))
+            .collect();
+        mine.sort_unstable();
+        let drop_n = mine.len().saturating_sub(keep);
+        for (_, id) in mine.into_iter().take(drop_n) {
+            r.remove(&(controller.to_string(), id));
+        }
         Ok(())
     }
 }

@@ -27,6 +27,7 @@ pub const REMOTE_DENIED: &[&str] = &[
     "forget_host",
     "inspect_pairing_code",
     "remote_attach",
+    "dismiss_pending_error",
     "remote_invoke",
     "start_extension_pairing",
     "list_extensions",

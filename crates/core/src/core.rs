@@ -7,7 +7,7 @@ use crate::engine::Engine;
 pub use crate::engine::Tuning;
 use crate::extract::{Extractor, RealExtractor};
 use crate::links::{extract_links, ParsedLink};
-use crate::pages::{fetch_page, page_urls, PageClient, PageOutcome};
+use crate::pages::{fetch_page_as, page_urls, PageClient, PageOutcome};
 use crate::session::{CredentialStore, Session};
 use crate::titlekey::{
     contains_key_with, duplicate_signature, insert_key, title_key, DupIndex, DupSig, KeyId,
@@ -37,6 +37,10 @@ pub struct CoreConfig {
     pub ai_keys: Arc<dyn KeyStore>,
     /// Endpoint overrides for tests and debug builds.
     pub ai_endpoints: AiEndpoints,
+    /// Test and debug switch: pages read for a remote controller or the
+    /// browser extension may be on loopback (the local mock page server).
+    /// Only debug builds of the shell set it; it is false everywhere else.
+    pub pages_allow_loopback: bool,
 }
 
 impl CoreConfig {
@@ -56,6 +60,7 @@ impl CoreConfig {
             tuning: Tuning::default(),
             ai_keys: Arc::new(MemoryKeyStore::new()),
             ai_endpoints: AiEndpoints::default(),
+            pages_allow_loopback: false,
         }
     }
 }
@@ -347,7 +352,7 @@ impl Core {
             db,
             api_log,
             log_dir: cfg.log_dir,
-            pages: PageClient::new(std::time::Duration::from_secs(20)),
+            pages: PageClient::new(std::time::Duration::from_secs(20), cfg.pages_allow_loopback),
             watch_lock: tokio::sync::Mutex::new(()),
             _guard: guard,
         });
@@ -441,6 +446,19 @@ impl Core {
         dest_dir: Option<&str>,
         read_pages: bool,
     ) -> R<LinkCheckResult> {
+        self.check_links_for(text, dest_dir, read_pages, false)
+            .await
+    }
+
+    /// `restricted`: the pages are read for a remote controller or the
+    /// browser extension, so only public addresses are read.
+    pub async fn check_links_for(
+        &self,
+        text: &str,
+        dest_dir: Option<&str>,
+        read_pages: bool,
+        restricted: bool,
+    ) -> R<LinkCheckResult> {
         #[allow(clippy::large_enum_variant)]
         enum Slot {
             Pending(usize),
@@ -471,7 +489,7 @@ impl Core {
                 });
                 continue;
             }
-            match fetch_page(&self.inner.pages, &url, None).await {
+            match fetch_page_as(&self.inner.pages, &url, None, restricted).await {
                 Ok(PageOutcome::Page(p)) => {
                     pages.push(PageInfo {
                         url: url.clone(),

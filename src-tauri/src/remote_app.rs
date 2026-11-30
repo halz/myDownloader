@@ -303,6 +303,12 @@ impl RemoteApp {
         self.parts()?.controller.attach(host_id).await
     }
 
+    /// Clears the error shown for a host's kept links.
+    pub fn dismiss_pending_error(&self, host_id: &str) -> R<()> {
+        self.parts()?.controller.dismiss_pending_error(host_id);
+        Ok(())
+    }
+
     pub async fn remote_invoke(&self, host_id: &str, cmd: &str, args: Value) -> R<Value> {
         self.parts()?.controller.invoke(host_id, cmd, args).await
     }

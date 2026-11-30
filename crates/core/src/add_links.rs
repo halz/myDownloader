@@ -23,6 +23,20 @@ impl Core {
         package_name: Option<&str>,
         source_url: Option<&str>,
     ) -> R<AddLinksResult> {
+        self.add_links_text_for(text, dest_dir, package_name, source_url, false)
+            .await
+    }
+
+    /// `restricted`: for a remote controller or the browser extension. Pages
+    /// named in the text are then read only at public addresses.
+    pub async fn add_links_text_for(
+        &self,
+        text: &str,
+        dest_dir: Option<&str>,
+        package_name: Option<&str>,
+        source_url: Option<&str>,
+        restricted: bool,
+    ) -> R<AddLinksResult> {
         if text.len() > MAX_TEXT_BYTES {
             return Err("The text is too long".into());
         }
@@ -34,7 +48,9 @@ impl Core {
             Some(d) => norm_dest(d)?,
             None => norm_dest(&settings.default_dest_dir)?,
         };
-        let checked = self.check_links(text, Some(&dest), true).await?;
+        let checked = self
+            .check_links_for(text, Some(&dest), true, restricted)
+            .await?;
         if checked.links.is_empty() {
             let why = checked
                 .pages
@@ -46,11 +62,18 @@ impl Core {
         // `check_links` annotated already; the signatures below are the
         // watch's own bookkeeping for volumes on their way.
         let pending = self.pending_signatures();
+        // Files that are in the list already (a double tap, a second send):
+        // queued, running, paused, or finished with the file still there.
+        let listed = self.listed_files().await;
         let mut kept = crate::titlekey::DupIndex::<String>::default();
         let mut queue: Vec<NewLink> = vec![];
         let mut skipped = 0u32;
         for l in &checked.links {
             if l.status != LinkStatus::Online || l.file_id.is_empty() {
+                skipped += 1;
+                continue;
+            }
+            if listed.contains(&l.file_id) {
                 skipped += 1;
                 continue;
             }
@@ -118,5 +141,28 @@ impl Core {
             skipped,
             deferred: false,
         })
+    }
+
+    /// Rapidgator file ids that are items of the download list and count as
+    /// "there": not failed, and a finished one only while its file exists.
+    async fn listed_files(&self) -> std::collections::HashSet<String> {
+        let db = self.inner.db.clone();
+        tokio::task::spawn_blocking(move || {
+            db.all_items()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|i| match i.state {
+                    ItemState::Failed => false,
+                    ItemState::Completed => i
+                        .final_path
+                        .as_deref()
+                        .is_some_and(|p| std::path::Path::new(p).exists()),
+                    _ => true,
+                })
+                .map(|i| i.file_id)
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
     }
 }

@@ -866,9 +866,14 @@ async fn the_extension_endpoint_checks_host_origin_token_and_body() {
 }
 
 #[tokio::test]
-async fn a_pairing_code_works_once_and_five_wrong_ones_end_it() {
+async fn a_pairing_code_works_once_and_wrong_guesses_cannot_end_it() {
     let a = app(true).await;
     let (_, port) = a.turn_on(true).await;
+    // (shorter waits than the real 1 s / 10 s)
+    a.ctx
+        .remote
+        .ext
+        .set_attempt_gaps(Duration::from_millis(60), Duration::from_millis(500));
     let pair = |code: String| {
         let h = hdrs(port, CHROME, None);
         async move {
@@ -921,33 +926,22 @@ async fn a_pairing_code_works_once_and_five_wrong_ones_end_it() {
             .len(),
         1
     );
-    // Five wrong codes end the current code.
+    // Forged wrong guesses, as many as a local process likes, do not end the
+    // code: they only slow the guessing down; the right code still works.
     let code = a.cmd("start_extension_pairing", json!({})).await.unwrap()["code"]
         .as_str()
         .unwrap()
         .to_string();
-    for i in 0..5 {
+    for i in 0..12 {
         assert_eq!(pair(format!("WRONG{i:03}")).await.status, 403);
+        tokio::time::sleep(Duration::from_millis(70)).await;
     }
-    assert_eq!(pair(code.clone()).await.status, 403, "the code ended");
+    tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(
-        a.cmd("list_extensions", json!({}))
-            .await
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .len(),
-        1
+        pair(code).await.status,
+        200,
+        "the code outlived the wrong guesses"
     );
-    // Four wrong ones do not.
-    let code = a.cmd("start_extension_pairing", json!({})).await.unwrap()["code"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    for i in 0..4 {
-        assert_eq!(pair(format!("WRONG{i:03}")).await.status, 403);
-    }
-    assert_eq!(pair(code).await.status, 200);
     // The pairing records the origin and a name.
     let list = a.cmd("list_extensions", json!({})).await.unwrap();
     assert_eq!(list[0]["origin"], json!(CHROME));
@@ -1078,4 +1072,197 @@ fn if_addrs_v4() -> Vec<std::net::Ipv4Addr> {
             _ => None,
         })
         .collect()
+}
+
+#[tokio::test]
+async fn attempts_at_a_pairing_code_are_rate_limited() {
+    let a = app(true).await;
+    let (_, port) = a.turn_on(true).await;
+    let code = a.cmd("start_extension_pairing", json!({})).await.unwrap()["code"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let attempt = |c: String| {
+        let h = hdrs(port, CHROME, None);
+        async move {
+            http(
+                port,
+                "POST",
+                "/v1/pair",
+                &h,
+                Some(json!({"code": c, "name": "Chrome"}).to_string().as_bytes()),
+            )
+            .await
+            .status
+        }
+    };
+    // At most one attempt a second: a second one at once is refused, even
+    // with the right code, and does not restart the wait.
+    assert_eq!(attempt("WRONG000".into()).await, 403);
+    assert_eq!(attempt(code.clone()).await, 403, "too soon");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    // After five wrong attempts the wait is ten seconds.
+    for i in 0..4 {
+        assert_eq!(attempt(format!("WRONG{:03}", i + 1)).await, 403);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+    }
+    assert_eq!(attempt("WRONG009".into()).await, 403);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(
+        attempt(code.clone()).await,
+        403,
+        "the slow rate: ten seconds"
+    );
+    assert!(a
+        .cmd("list_extensions", json!({}))
+        .await
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+// ------------------------------------------------- pages read for others
+
+struct Internal {
+    port: u16,
+    hits: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+async fn internal_service() -> Internal {
+    use axum::response::IntoResponse;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let h2 = hits.clone();
+    let app = axum::Router::new().fallback(move || {
+        let h2 = h2.clone();
+        async move {
+            h2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            axum::response::Html("<title>router admin</title>").into_response()
+        }
+    });
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    Internal { port, hits }
+}
+
+const BLOCKED: &str = "このページは読み込めません（内部のアドレス）";
+
+#[tokio::test]
+async fn pages_are_read_at_public_addresses_only_for_remote_callers_and_the_extension() {
+    let a = app(true).await;
+    let s = internal_service().await;
+    let page = format!("http://127.0.0.1:{}/admin", s.port);
+    let args = json!({"text": page, "destDir": null, "packageName": null, "sourceUrl": null});
+    // A remote caller, either role: one error, the service is not touched.
+    for role in [Role::Full, Role::AddOnly] {
+        let e = a
+            .ctx
+            .dispatch(Caller::Remote(role), "add_links_text", args.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(e, BLOCKED);
+    }
+    let e = a
+        .ctx
+        .dispatch(
+            Caller::Remote(Role::Full),
+            "check_links",
+            json!({"text": page, "destDir": null, "readPages": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(e["pages"][0]["error"], json!(BLOCKED));
+    assert_eq!(s.hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    // The extension, through its endpoint.
+    let (_, port) = a.turn_on(true).await;
+    let token = paired_extension(&a, port).await;
+    let body = json!({"target": "local", "text": page, "sourceUrl": null}).to_string();
+    let r = http(
+        port,
+        "POST",
+        "/v1/links",
+        &hdrs(port, CHROME, Some(&token)),
+        Some(body.as_bytes()),
+    )
+    .await;
+    assert_eq!(r.status, 400);
+    assert!(r.body.contains(BLOCKED), "{}", r.body);
+    assert_eq!(
+        s.hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the extension cannot probe this PC"
+    );
+    // The owner at this PC: unchanged, the page is read (and has no links).
+    let e = a.cmd("add_links_text", args).await.unwrap_err();
+    assert_ne!(e, BLOCKED);
+    assert!(s.hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+}
+
+#[tokio::test]
+async fn a_second_send_of_the_same_links_adds_nothing_through_the_remote_path() {
+    let host = app(true).await;
+    let ctl = app(false).await;
+    host.env
+        .mock
+        .state
+        .add_file("9701", "Salt Road 第01巻.zip", payload(3000, 1));
+    host.turn_on(false).await;
+    ctl.turn_on(false).await;
+    let host_id = ctl.pair_to(&host, "addOnly").await;
+    let send = || {
+        ctl.cmd("remote_invoke", json!({"hostId": host_id, "cmd": "add_links_text",
+            "args": {"text": link("9701", "a"), "destDir": null, "packageName": null, "sourceUrl": null}}))
+    };
+    assert_eq!(send().await.unwrap()["queued"], json!(1));
+    let r = send().await.unwrap();
+    assert_eq!(
+        (r["queued"].clone(), r["skipped"].clone()),
+        (json!(0), json!(1))
+    );
+    host.env.wait_state("9701", ItemState::Completed).await;
+    assert_eq!(host.env.items().len(), 1);
+}
+
+#[tokio::test]
+async fn kept_rows_that_do_not_parse_are_deleted_and_the_error_can_be_dismissed() {
+    let host = app(true).await;
+    let ctl = app(false).await;
+    host.turn_on(false).await;
+    ctl.turn_on(false).await;
+    let host_id = ctl.pair_to(&host, "addOnly").await;
+    let db = ctl.env.core.remote_db();
+    for (rid, args) in [
+        ("0000000000000000000000000000000a", "not json"),
+        ("0000000000000000000000000000000b", "[1,2]"),
+    ] {
+        db.add_pending(&PendingRow {
+            host_id: host_id.clone(),
+            request_id: rid.into(),
+            args: args.into(),
+            made_at: 1,
+        })
+        .unwrap();
+    }
+    let hosts = ctl.cmd("list_hosts", json!({})).await.unwrap();
+    assert_eq!(hosts[0]["pendingLinks"], json!(0), "not counted");
+    assert_eq!(hosts[0]["pendingError"], Value::Null);
+    assert!(db.pending(&host_id).unwrap().is_empty(), "and deleted");
+    // dismiss_pending_error is a local command, not callable remotely.
+    assert_eq!(
+        ctl.cmd("dismiss_pending_error", json!({"hostId": host_id}))
+            .await
+            .unwrap(),
+        Value::Null
+    );
+    let e = host
+        .ctx
+        .dispatch(
+            Caller::Remote(Role::Full),
+            "dismiss_pending_error",
+            json!({"hostId": "x"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e, MSG_NOT_ALLOWED);
 }

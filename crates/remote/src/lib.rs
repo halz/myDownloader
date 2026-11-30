@@ -12,6 +12,7 @@ pub mod controller;
 pub mod host;
 pub mod identity;
 pub mod keys;
+mod limited;
 pub mod mem;
 pub mod net;
 pub mod offer;
@@ -23,7 +24,7 @@ pub mod wire;
 pub use controller::Controller;
 pub use host::Host;
 pub use identity::{Identity, SecretStore, Secrets};
-pub use net::{AddressSource, FixedAddresses, SystemAddresses};
+pub use net::{AddressSource, FixedAddresses, FixedInterfaces, IfAddr, Os, SystemAddresses};
 pub use offer::Offer;
 pub use policy::{REMOTE_ADD_ONLY, REMOTE_DENIED};
 pub use store::*;
@@ -109,6 +110,29 @@ pub struct Tuning {
     pub messages_per_minute: u32,
     /// Age after which a kept request is dropped.
     pub pending_max_age: i64,
+    /// A connection that has not finished the HTTP upgrade is cut after this.
+    pub pre_upgrade_timeout: Duration,
+    /// A session socket must complete the handshake within this.
+    pub session_deadline: Duration,
+    /// WebSocket ping from the host, and how long it waits for a pong.
+    pub ws_ping_interval: Duration,
+    pub ws_pong_timeout: Duration,
+    /// One send on a socket may take this long.
+    pub send_timeout: Duration,
+    /// Controller: a ping unanswered for this long drops the connection.
+    pub pong_deadline: Duration,
+    /// Controller: a connection silent for this long is pinged before a
+    /// request is sent on it, with `stale_ping_timeout` to answer.
+    pub stale_after: Duration,
+    pub stale_ping_timeout: Duration,
+    /// Kept requests the host answers with an error: first retry after
+    /// `retry_base`, doubling up to `retry_max`; dropped after
+    /// `max_failed_deliveries` failures.
+    pub retry_base: Duration,
+    pub retry_max: Duration,
+    pub max_failed_deliveries: u32,
+    /// Remembered request ids kept per controller.
+    pub max_request_ids: usize,
     /// How long a host remembers request ids.
     pub request_memory: i64,
 }
@@ -132,6 +156,18 @@ impl Default for Tuning {
             progress_interval: Duration::from_secs(1),
             messages_per_minute: 600,
             pending_max_age: 7 * 86400,
+            pre_upgrade_timeout: Duration::from_secs(5),
+            session_deadline: Duration::from_secs(10),
+            ws_ping_interval: Duration::from_secs(30),
+            ws_pong_timeout: Duration::from_secs(60),
+            send_timeout: Duration::from_secs(10),
+            pong_deadline: Duration::from_secs(15),
+            stale_after: Duration::from_secs(30),
+            stale_ping_timeout: Duration::from_secs(5),
+            retry_base: Duration::from_secs(60),
+            retry_max: Duration::from_secs(3600),
+            max_failed_deliveries: 5,
+            max_request_ids: 1000,
             request_memory: 8 * 86400,
         }
     }
@@ -141,6 +177,9 @@ impl Default for Tuning {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Caller {
     Local,
+    /// The browser extension's loopback endpoint: a local process, but not
+    /// the owner at the keyboard.
+    Extension,
     Remote(Role),
 }
 
@@ -213,6 +252,9 @@ pub struct RemoteHost {
     pub online: bool,
     pub last_seen_at: Option<i64>,
     pub pending_links: u32,
+    /// Why kept links could not be delivered or were dropped; null when
+    /// there is nothing to report.
+    pub pending_error: Option<String>,
 }
 
 /// `PairingOffer` of `src/lib/types.ts`.

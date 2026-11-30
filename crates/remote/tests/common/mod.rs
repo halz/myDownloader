@@ -40,6 +40,7 @@ pub fn tuning() -> Tuning {
         messages_per_minute: 600,
         pending_max_age: 7 * 86400,
         request_memory: 8 * 86400,
+        ..Tuning::default()
     }
 }
 
@@ -326,4 +327,105 @@ pub async fn raw_recv(ws: &mut Ws, s: &mut Session) -> Option<Value> {
             return serde_json::from_slice(&p).ok();
         }
     }
+}
+
+/// A host with a dispatcher of the test's own (its `disp` field stays unused).
+pub async fn start_host_with_dispatcher(t: Tuning, d: Arc<dyn Dispatcher>, port: u16) -> H {
+    let identity = Arc::new(Identity::load_or_create(Arc::new(MemSecrets::default())).unwrap());
+    let store = Arc::new(MemHostStore::default());
+    let notes = Arc::new(Notes::default());
+    let addrs = Arc::new(FixedAddresses(Mutex::new(loopback())));
+    let host = Host::new(
+        identity.clone(),
+        store.clone(),
+        d,
+        notes.clone(),
+        t,
+        addrs.clone(),
+        "Desk".into(),
+    );
+    host.configure(Some(port)).await;
+    let h = H {
+        host,
+        store,
+        identity,
+        disp: Arc::new(MockDisp::default()),
+        notes,
+        addrs,
+        port,
+    };
+    h.wait_listening().await;
+    h
+}
+
+/// A TCP forwarder in front of a host that can stop forwarding without
+/// closing anything (a path that died). Returns (port, frozen, accepted).
+pub async fn freezable_proxy(
+    host_port: u16,
+) -> (u16, Arc<std::sync::atomic::AtomicBool>, Arc<AtomicU32>) {
+    use std::sync::atomic::AtomicBool;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let frozen = Arc::new(AtomicBool::new(false));
+    let accepted = Arc::new(AtomicU32::new(0));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (f2, a2) = (frozen.clone(), accepted.clone());
+    tokio::spawn(async move {
+        loop {
+            let Ok((a, _)) = l.accept().await else { return };
+            a2.fetch_add(1, Ordering::SeqCst);
+            let Ok(b) = TcpStream::connect(("127.0.0.1", host_port)).await else {
+                continue;
+            };
+            let (mut ar, mut aw) = a.into_split();
+            let (mut br, mut bw) = b.into_split();
+            let fa = f2.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                loop {
+                    let Ok(n) = ar.read(&mut buf).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    while fa.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    if bw.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let fb = f2.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                loop {
+                    let Ok(n) = br.read(&mut buf).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    while fb.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    if aw.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (port, frozen, accepted)
+}
+
+pub async fn wait_until(what: &str, f: impl Fn() -> bool) {
+    for _ in 0..200 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for: {what}");
 }
