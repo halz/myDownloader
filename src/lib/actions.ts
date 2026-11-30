@@ -44,7 +44,17 @@ function coalesced(load: () => Promise<void>): () => Promise<void> {
 }
 
 /** The lists exist on this PC, or on a PC that is reachable and lets this device see them (not 'addOnly'). */
+/**
+ * No PC is being operated and this device has nothing of its own to show:
+ * the Android app before it is paired (or after the last PC was forgotten).
+ * Nothing may be asked then: the phone does not serve the PC commands.
+ */
+function nothingToShow(): boolean {
+  return getTarget() === null && useRemote.getState().info?.canDownload === false;
+}
+
 function listsAvailable(): boolean {
+  if (nothingToShow()) return false;
   const host = currentHost();
   return host === null || (host.online && host.role === 'full');
 }
@@ -62,6 +72,7 @@ export const refreshWatches = coalesced(async () => {
 });
 
 export async function refreshSettings(): Promise<void> {
+  if (nothingToShow()) return;
   try {
     useApp.getState().setSettings(await invoke('get_settings'));
   } catch (e) {
@@ -175,6 +186,7 @@ async function loadHostInfo(): Promise<void> {
 
 /** Loads what the screens of the current target show. An 'addOnly' or offline PC has nothing to load. */
 export async function loadTargetData(): Promise<void> {
+  if (nothingToShow()) return;
   const host = currentHost();
   if (host && host.role === 'addOnly') {
     await loadHostInfo().catch(toastError);

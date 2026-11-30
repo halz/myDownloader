@@ -1135,6 +1135,20 @@ function clone<T>(v: T): T {
 // --------------------------------------------------------- remote control
 
 const android = params.get('platform') === 'android';
+/** What the Android build serves (keep in step with `ANDROID_COMMANDS` in src-tauri/src/android.rs). */
+const ANDROID_COMMANDS = new Set([
+  'get_app_info',
+  'get_remote_config',
+  'set_remote_config',
+  'get_remote_status',
+  'list_hosts',
+  'inspect_pairing_code',
+  'pair_with_host',
+  'forget_host',
+  'remote_attach',
+  'dismiss_pending_error',
+  'remote_invoke',
+]);
 const pairTtl = Number(params.get('pairttl')) || 600;
 const tailnetUp = params.get('tailnet') !== '0';
 const DENIED = new Set<string>(REMOTE_DENIED);
@@ -1795,6 +1809,9 @@ export async function mockInvoke<K extends keyof Commands>(cmd: K, args: Command
   calls[cmd] = (calls[cmd] ?? 0) + 1;
   callLog.push({ cmd: String(cmd), args: clone(args) });
   if (callLog.length > 200) callLog.shift();
+  // Like the real Android build (src-tauri/src/android.rs): the phone serves
+  // only what a remote control needs; anything else is not found.
+  if (android && !ANDROID_COMMANDS.has(String(cmd))) throw `Command ${String(cmd)} not found`;
   const fn = impl[cmd] as (a: Commands[K]['args']) => Commands[K]['result'] | Promise<Commands[K]['result']>;
   if (!fn) throw `unknown command ${String(cmd)}`;
   return fn(args);

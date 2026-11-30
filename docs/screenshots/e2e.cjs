@@ -1080,12 +1080,24 @@ const ok = (c, m) => { if (!c) throw new Error('FAIL: ' + m); console.log('ok  '
   await r4.close();
 
   // ---- Android layout
-  const a1 = await newPage('?platform=android&speed=1&watchtimer=0', { width: 412, height: 915 }, { isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
+  const a1 = await newPage('?platform=android&speed=1&watchtimer=0&lang=ja', { width: 412, height: 915 }, { isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
   await a1.getByTestId('first-run').waitFor();
   ok(await a1.getByTestId('mobile-app').isVisible(), 'Android layout is used when platform is android');
   ok(await a1.getByTestId('scan-qr').isDisabled(), 'the QR scan hook is shown but not available yet');
   ok((await a1.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)), 'no horizontal overflow at phone width');
   ok(!(await a1.locator('main').textContent()).includes('この PC を'), 'first run has no this-PC target');
+  // Before any PC is paired the phone has nothing to ask: no command of a PC
+  // may be sent to it (the real app answers "Command … not found").
+  await a1.waitForTimeout(1200);
+  ok((await a1.getByText(/not found/i).count()) === 0, 'first run asks the phone for no PC data (no "not found" errors)');
+  for (const tab of ['監視', '設定', 'ダウンロード']) {
+    const b = a1.getByRole('button', { name: tab, exact: true }).last();
+    if (await b.count()) { await b.click(); await a1.waitForTimeout(500); }
+  }
+  ok((await a1.getByText(/not found/i).count()) === 0, 'switching tabs before pairing asks the phone for no PC data either');
+  const pcCalls = await a1.evaluate(() => Object.keys(window.__mock.calls).filter((c) => /^(get_settings|get_account|list_packages|list_watches|get_api_status)$/.test(c)));
+  ok(pcCalls.length === 0, 'none of the PC commands were called on the phone: ' + JSON.stringify(pcCalls));
+  await a1.getByTestId('first-run').waitFor();
   await a1.locator('#fr-code').fill(mkCode({ hostName: '書斎のデスクトップ' }));
   await a1.locator('#fr-name').fill('わたしのスマートフォン');
   await a1.getByTestId('first-check').click();
