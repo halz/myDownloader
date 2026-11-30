@@ -22,7 +22,7 @@ fn missing_next(set: &ArchiveSet) -> Option<ExtractError> {
 
 /// The signature header names where the end header lives; if that is beyond the
 /// data we have, the trailing volume(s) are missing.
-fn check_truncated(set: &ArchiveSet) -> Result<(), ExtractError> {
+pub(crate) fn check_truncated(set: &ArchiveSet) -> Result<(), ExtractError> {
     if set.volumes.len() < 2 {
         return Ok(());
     }
@@ -46,7 +46,7 @@ fn check_truncated(set: &ArchiveSet) -> Result<(), ExtractError> {
     Ok(())
 }
 
-fn map_err(e: SzError) -> ExtractError {
+pub(crate) fn map_err(e: SzError) -> ExtractError {
     match e {
         SzError::PasswordRequired | SzError::MaybeBadPassword(_) => ExtractError::WrongPassword,
         SzError::Io(e, ctx) if !matches!(e.kind(), std::io::ErrorKind::InvalidData) => {
@@ -130,7 +130,7 @@ pub(crate) fn extract(
 
 /// Unix mode is kept in the high 16 bits when bit 15 is set; 0x400 is the
 /// Windows reparse-point attribute.
-fn is_symlink(attr: u32) -> bool {
+pub(crate) fn is_symlink(attr: u32) -> bool {
     (attr & 0x8000 != 0 && (attr >> 16) & 0o170000 == 0o120000) || attr & 0x400 != 0
 }
 

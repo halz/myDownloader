@@ -1,7 +1,10 @@
 name: CI
 
 on:
+  # A branch with an open pull request is covered by `pull_request`; running on
+  # every push as well started each check twice.
   push:
+    branches: [main]
   pull_request:
 
 permissions:

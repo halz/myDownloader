@@ -1,0 +1,3 @@
+[default]
+description = "Lets the UI tell the share-menu receiver that it is listening."
+permissions = ["allow-ready"]

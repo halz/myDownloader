@@ -1,5 +1,6 @@
 //! Download engine: scheduler, per-item workers, progress, extraction.
 
+use crate::ai::AiHub;
 use crate::api::ApiError;
 use crate::db::{Db, ItemRow, SegRow};
 use crate::error::{CoreError, Result};
@@ -38,6 +39,19 @@ pub struct Tuning {
     /// How long the whole queue stays on hold after the API failed, per
     /// consecutive failure (the last entry repeats).
     pub hold_backoff: Vec<Duration>,
+    /// Base delay between tries of a failed AI request (doubles).
+    pub ai_retry_base: Duration,
+    /// Longest wait honoured from an AI provider's `retry-after`.
+    pub ai_max_retry_wait: Duration,
+    /// How often the watch scheduler looks for due watches.
+    pub watch_tick: Duration,
+    /// Move AI-renamed files by copy even on the same file system (tests).
+    pub ai_force_copy: bool,
+    /// Pause between two `check_link` batches of one watch check.
+    pub watch_batch_pause: Duration,
+    /// Test hook: simulated crashes inside the AI move.
+    #[doc(hidden)]
+    pub ai_fault: Option<crate::ai::mover::Fault>,
 }
 
 impl Default for Tuning {
@@ -56,6 +70,12 @@ impl Default for Tuning {
                 Duration::from_secs(300),
                 Duration::from_secs(600),
             ],
+            ai_retry_base: Duration::from_secs(2),
+            ai_max_retry_wait: Duration::from_secs(60),
+            watch_tick: Duration::from_secs(30),
+            ai_force_copy: false,
+            watch_batch_pause: Duration::from_millis(500),
+            ai_fault: None,
         }
     }
 }
@@ -195,13 +215,22 @@ pub struct Engine {
     pub extract_cancel: Arc<AtomicBool>,
     http: reqwest::Client,
     settings: RwLock<Settings>,
-    extractor: Arc<dyn Extractor>,
+    pub(crate) extractor: Arc<dyn Extractor>,
+    pub(crate) ai: AiHub,
     running: Mutex<HashMap<i64, Arc<Running>>>,
     notify: Notify,
     dirty: Mutex<HashSet<i64>>,
     extracting: Mutex<HashSet<i64>>,
-    path_lock: Mutex<()>,
+    pub(crate) path_lock: Mutex<()>,
     gate: Mutex<Gate>,
+    /// The runtime everything runs on. Commands that are plain functions
+    /// (the shell calls some of them from a thread with no runtime) spawn
+    /// through this, never through `tokio::spawn`.
+    pub(crate) rt: tokio::runtime::Handle,
+    /// Archives auto-extraction has taken on, so none is extracted twice.
+    auto_started: Mutex<HashSet<(i64, PathBuf)>>,
+    /// Files whose auto-extraction waits for the one running now.
+    extract_queue: Mutex<HashMap<i64, Vec<PathBuf>>>,
 }
 
 async fn or_cancel<T>(token: &CancellationToken, fut: impl Future<Output = T>) -> Option<T> {
@@ -229,20 +258,8 @@ fn compound_suffix() -> &'static regex::Regex {
 }
 
 /// `("x", ".part1.rar")`, `("x", ".7z.001")`, or stem and last extension.
-fn split_name(name: &str) -> (String, String) {
-    if let Some(m) = compound_suffix().find(name) {
-        if m.start() > 0 {
-            return (name[..m.start()].to_string(), name[m.start()..].to_string());
-        }
-    }
-    let p = Path::new(name);
-    match (p.file_stem(), p.extension()) {
-        (Some(st), Some(ext)) => (
-            st.to_string_lossy().into_owned(),
-            format!(".{}", ext.to_string_lossy()),
-        ),
-        _ => (name.to_string(), String::new()),
-    }
+pub(crate) fn split_name(name: &str) -> (String, String) {
+    crate::util::split_suffix(name)
 }
 
 /// Suffixes that belong to a multi-volume set (as opposed to `.tar.gz`).
@@ -252,7 +269,7 @@ fn is_volume_suffix(suffix: &str) -> bool {
 }
 
 /// The counter in `base (n)suffix`, if `name` has that shape.
-fn counter_of(name: &str, base: &str, suffix: &str) -> Option<u32> {
+pub(crate) fn counter_of(name: &str, base: &str, suffix: &str) -> Option<u32> {
     let rest = name.strip_prefix(base)?.strip_prefix(" (")?;
     let n = rest.strip_suffix(suffix)?.strip_suffix(')')?;
     n.parse().ok()
@@ -337,6 +354,7 @@ impl Engine {
         settings: Settings,
         extractor: Arc<dyn Extractor>,
         tuning: Tuning,
+        ai: AiHub,
     ) -> Arc<Engine> {
         let limiter = Arc::new(Limiter::new());
         let e = Arc::new(Engine {
@@ -350,11 +368,15 @@ impl Engine {
             http,
             settings: RwLock::new(settings.clone()),
             extractor,
+            ai,
             running: Mutex::new(HashMap::new()),
             notify: Notify::new(),
             dirty: Mutex::new(HashSet::new()),
             extracting: Mutex::new(HashSet::new()),
             path_lock: Mutex::new(()),
+            rt: tokio::runtime::Handle::current(),
+            auto_started: Mutex::new(HashSet::new()),
+            extract_queue: Mutex::new(HashMap::new()),
             gate: Mutex::new(Gate {
                 verified: false,
                 held: false,
@@ -373,9 +395,9 @@ impl Engine {
 
     pub fn start(self: &Arc<Self>) {
         let a = self.clone();
-        tokio::spawn(async move { a.scheduler_loop().await });
+        self.rt.spawn(async move { a.scheduler_loop().await });
         let b = self.clone();
-        tokio::spawn(async move { b.ticker().await });
+        self.rt.spawn(async move { b.ticker().await });
         self.schedule();
     }
 
@@ -431,7 +453,7 @@ impl Engine {
     }
 
     /// No API request may be made right now.
-    fn hold_blocks(&self) -> bool {
+    pub(crate) fn hold_blocks(&self) -> bool {
         let g = self.gate.lock().unwrap();
         g.held && Instant::now() < g.until
     }
@@ -492,7 +514,7 @@ impl Engine {
         };
         self.emit_status();
         let eng = self.clone();
-        tokio::spawn(async move {
+        self.rt.spawn(async move {
             tokio::select! {
                 _ = eng.root.cancelled() => {}
                 _ = tokio::time::sleep(delay) => {
@@ -666,7 +688,7 @@ impl Engine {
                 running.insert(id, run.clone());
                 let eng = self.clone();
                 let r2 = run.clone();
-                let h = tokio::spawn(async move {
+                let h = self.rt.spawn(async move {
                     let exit = eng.process(id, &r2).await;
                     eng.finish(id, &r2, exit);
                 });
@@ -752,6 +774,16 @@ impl Engine {
                 .map(|i| i.state == ItemState::Completed)
                 .unwrap_or(false);
             if completed {
+                let ai_pending = self
+                    .db
+                    .get_item(id)
+                    .ok()
+                    .flatten()
+                    .map(|i| i.ai_state == AiState::Pending)
+                    .unwrap_or(false);
+                if ai_pending {
+                    self.ai_kick(id);
+                }
                 self.after_completed(item.package_id);
             }
         }
@@ -776,10 +808,38 @@ impl Engine {
             }));
         if self.settings().auto_extract {
             let e = self.clone();
-            tokio::spawn(async move {
-                let _ = e.start_extraction(pid).await;
+            let fut: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+                let _ = e.start_extraction_inner(pid, true, None).await;
             });
+            self.rt.spawn(fut);
         }
+    }
+
+    /// Starts an automatic extraction of `files` on the runtime (a function
+    /// of its own so the futures do not contain each other).
+    fn extract_later(self: &Arc<Self>, pid: i64, files: Vec<PathBuf>) {
+        let e = self.clone();
+        let fut: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+            let _ = e.start_extraction_inner(pid, true, Some(files)).await;
+        });
+        self.rt.spawn(fut);
+    }
+
+    /// Files that left the AI step as ordinary files (not a book of images,
+    /// or the AI was switched off) are extracted like any other download of
+    /// their package, once the package is complete.
+    pub(crate) fn auto_extract_released(self: &Arc<Self>, pid: i64, files: Vec<PathBuf>) {
+        if !self.settings().auto_extract {
+            return;
+        }
+        let Ok((total, done)) = self.db.package_item_count(pid) else {
+            return;
+        };
+        if total == 0 || total != done {
+            // `after_completed` will take them with the rest.
+            return;
+        }
+        self.extract_later(pid, files);
     }
 
     // --------------------------------------------------------- worker
@@ -902,7 +962,8 @@ impl Engine {
                 };
                 match res {
                     Ok(info) => {
-                        let name = if info.name.is_empty() {
+                        // (a name the user chose is kept)
+                        let name = if info.name.is_empty() || item.name_locked {
                             item.name.clone()
                         } else {
                             info.name
@@ -929,7 +990,35 @@ impl Engine {
         }
 
         // ---- 2. target path, disk space
-        let dest = PathBuf::from(&pkg.dest_dir);
+        // The real name may differ from the hint the item was added with:
+        // decide again, as long as nothing was written yet.
+        if item.final_path.is_none() {
+            let plan = crate::plan::plan_item(
+                &self.settings(),
+                &pkg.name,
+                Path::new(&pkg.dest_dir),
+                pkg.subfolder,
+                &item.name,
+                &item.relative_dir,
+                item.source_url.as_deref(),
+            );
+            if plan.dest_dir != item.dest_dir
+                || plan.ai_state != item.ai_state
+                || plan.relative_dir != item.relative_dir
+            {
+                tri!(self
+                    .db
+                    .set_plan(id, &plan.dest_dir, &plan.relative_dir, plan.ai_state));
+                item.dest_dir = plan.dest_dir;
+                item.relative_dir = plan.relative_dir;
+                item.ai_state = plan.ai_state;
+            }
+        }
+        let dest = if item.dest_dir.is_empty() {
+            PathBuf::from(&pkg.dest_dir)
+        } else {
+            PathBuf::from(&item.dest_dir)
+        };
         let final_path = match &item.final_path {
             Some(p) => PathBuf::from(p),
             None => {
@@ -1269,8 +1358,31 @@ impl Engine {
                 }
             }
         }
+        // A new completion is a new file: whatever was extracted from an
+        // earlier file of this name is not this one.
+        if let Ok(Some(row)) = self.db.get_item(id) {
+            self.forget_auto_started(row.package_id, row.final_path.as_deref());
+        }
         let _ = self.db.set_state(id, ItemState::Completed, None);
         Exit::Completed
+    }
+
+    /// Is the package being extracted right now?
+    pub(crate) fn is_extracting(&self, pid: i64) -> bool {
+        self.extracting.lock().unwrap().contains(&pid)
+    }
+
+    /// Drops the "already extracted" memory of one archive path (or, with no
+    /// path, of the whole package).
+    fn forget_auto_started(&self, pid: i64, path: Option<&str>) {
+        let mut set = self.auto_started.lock().unwrap();
+        match path {
+            Some(p) => {
+                let p = PathBuf::from(p);
+                set.retain(|(q, f)| !(*q == pid && *f == p));
+            }
+            None => set.retain(|(q, _)| *q != pid),
+        }
     }
 
     /// Throws away a finished-but-wrong download so a retry starts clean.
@@ -1472,6 +1584,8 @@ impl Engine {
                 error: r.error,
                 speed,
                 verified: r.verified,
+                ai_state: r.ai_state,
+                ai_error: r.ai_error,
             });
         }
         Ok(self
@@ -1571,6 +1685,7 @@ impl Engine {
                 continue;
             };
             self.delete_item_files(&item, delete_files);
+            self.forget_auto_started(item.package_id, item.final_path.as_deref());
             self.db.delete_item(id)?;
             self.dirty.lock().unwrap().insert(id);
             pkgs.insert(item.package_id);
@@ -1594,16 +1709,20 @@ impl Engine {
         // All items of all packages at once, so none is started on the way.
         self.remove_items(&item_ids, delete_files).await?;
         for &pid in ids {
+            self.forget_auto_started(pid, None);
             self.db.delete_package(pid)?;
         }
         self.changed();
         Ok(())
     }
 
+    /// Removes the finished packages. One that still has a file in the AI
+    /// step (waiting, running or failed) stays: its file is in the AI folder
+    /// and the list entry is the only way to retry or resolve it.
     pub fn clear_completed(&self) -> Result<()> {
         for p in self.db.list_packages()? {
             let (total, done) = self.db.package_item_count(p.id)?;
-            if total > 0 && total == done {
+            if total > 0 && total == done && !self.db.package_ai_open(p.id)? {
                 self.db.delete_package(p.id)?;
             }
         }
@@ -1616,12 +1735,15 @@ impl Engine {
     fn delete_item_files(&self, item: &ItemRow, delete_finished: bool) {
         let Some(fp) = &item.final_path else { return };
         let fp = PathBuf::from(fp);
-        let dest = self
-            .db
-            .get_package(item.package_id)
-            .ok()
-            .flatten()
-            .map(|p| PathBuf::from(p.dest_dir));
+        let dest = if item.dest_dir.is_empty() {
+            self.db
+                .get_package(item.package_id)
+                .ok()
+                .flatten()
+                .map(|p| PathBuf::from(p.dest_dir))
+        } else {
+            Some(PathBuf::from(&item.dest_dir))
+        };
         let Some(dest) = dest else { return };
         if !is_within(&fp, &dest) {
             return;
@@ -1648,27 +1770,57 @@ impl Engine {
     /// Detects archives among the package's downloaded files and extracts
     /// them in the background. Returns an error when nothing can be done.
     pub async fn start_extraction(self: &Arc<Self>, pid: i64) -> Result<()> {
+        self.start_extraction_inner(pid, false, None).await
+    }
+
+    /// `auto`: files held for AI renaming are left alone, and an archive
+    /// that automatic extraction already took on is not extracted again.
+    /// `only` limits the files looked at.
+    async fn start_extraction_inner(
+        self: &Arc<Self>,
+        pid: i64,
+        auto: bool,
+        only: Option<Vec<PathBuf>>,
+    ) -> Result<()> {
         let Some(pkg) = self.db.get_package(pid)? else {
             return Err("Package not found".into());
         };
-        let files: Vec<PathBuf> = self
-            .db
-            .items_of_package(pid)?
-            .into_iter()
-            .filter(|i| i.state == ItemState::Completed)
-            .filter_map(|i| i.final_path.map(PathBuf::from))
-            .filter(|p| p.exists())
-            .collect();
+        let files: Vec<PathBuf> = match only {
+            Some(f) => f.into_iter().filter(|p| p.exists()).collect(),
+            None => self
+                .db
+                .items_of_package(pid)?
+                .into_iter()
+                .filter(|i| i.state == ItemState::Completed)
+                .filter(|i| !auto || i.ai_state == AiState::None)
+                .filter_map(|i| i.final_path.map(PathBuf::from))
+                .filter(|p| p.exists())
+                .collect(),
+        };
         if files.is_empty() {
             return Err("This package has no downloaded files".into());
         }
         if !self.extracting.lock().unwrap().insert(pid) {
+            if auto {
+                // Taken up when the running extraction is over.
+                self.extract_queue
+                    .lock()
+                    .unwrap()
+                    .entry(pid)
+                    .or_default()
+                    .extend(files);
+                return Ok(());
+            }
             return Err("Extraction is already running for this package".into());
         }
         let ex = self.extractor.clone();
-        let sets = tokio::task::spawn_blocking(move || ex.find_sets(&files))
+        let mut sets = tokio::task::spawn_blocking(move || ex.find_sets(&files))
             .await
             .map_err(|e| CoreError(format!("Internal error: {e}")))?;
+        if auto {
+            let mut started = self.auto_started.lock().unwrap();
+            sets.retain(|s| started.insert((pid, s.volumes[0].clone())));
+        }
         if sets.is_empty() {
             self.extracting.lock().unwrap().remove(&pid);
             return Err("No archives found in this package".into());
@@ -1692,7 +1844,7 @@ impl Engine {
             delete_archives: settings.delete_archives_after_extract,
         };
         let eng = self.clone();
-        tokio::spawn(async move {
+        self.rt.spawn(async move {
             let ex = eng.extractor.clone();
             let cancel = eng.extract_cancel.clone();
             let e2 = eng.clone();
@@ -1744,6 +1896,10 @@ impl Engine {
             }
             eng.extracting.lock().unwrap().remove(&pid);
             eng.changed();
+            let queued = eng.extract_queue.lock().unwrap().remove(&pid);
+            if let Some(files) = queued {
+                eng.extract_later(pid, files);
+            }
         });
         Ok(())
     }
@@ -1886,6 +2042,7 @@ mod tests {
                 "/x",
                 None,
                 0,
+                false,
                 &[NewItem {
                     file_id: "1".into(),
                     url: "u".into(),
@@ -1893,6 +2050,9 @@ mod tests {
                     relative_dir: String::new(),
                     size: lens.iter().sum(),
                     hash: String::new(),
+                    source_url: None,
+                    dest_dir: String::new(),
+                    ai_state: AiState::None,
                 }],
                 ItemState::Queued,
             )

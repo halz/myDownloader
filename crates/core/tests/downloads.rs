@@ -688,7 +688,15 @@ async fn insufficient_disk_space_fails_before_first_byte() {
         hash: "0".repeat(32),
     };
     env.core
-        .add_remote("h".into(), env.dest_str(), None, vec![f], vec![], true)
+        .add_remote(
+            "h".into(),
+            env.dest_str(),
+            None,
+            vec![f],
+            vec![],
+            true,
+            false,
+        )
         .await
         .unwrap();
     let it = env.wait_state("1070", ItemState::Failed).await;

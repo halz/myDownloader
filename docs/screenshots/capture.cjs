@@ -27,6 +27,37 @@ async function openAdd(page, { check = true } = {}) {
   }
 }
 
+const PAGE_TEXT = 'https://scans.example.test/list/hoshifuru\nhttps://scans.example.test/list/twoservices\nhttps://scans.example.test/list/broken';
+
+async function openAddPages(page) {
+  await page.getByRole('button', { name: /リンクを追加|Add links/ }).first().click();
+  await page.locator('#add-text').fill(PAGE_TEXT);
+  await page.locator('#add-text').press('Control+Enter');
+  await page.locator('[role=table] label').first().waitFor();
+  await page.waitForTimeout(400);
+}
+
+/** Opens the rename dialog for the scan package with a pattern that gives mixed statuses. */
+async function openRename(page) {
+  await page.locator('[role=row][aria-expanded]', { hasText: '星降る図書館の司書 (スキャン)' }).first().click({ button: 'right' });
+  await page.getByRole('menuitem', { name: /名前を置換|Replace in names/ }).click();
+  await page.getByLabel(/^正規表現$|^Regular expression$/).check();
+  await page.locator('#rn-find').fill('\\d\\d$');
+  await page.locator('#rn-replace').fill('00');
+  await page.locator('[data-testid=rename-preview]').waitFor();
+  await page.waitForFunction(() => document.querySelectorAll('[role=row][data-status]').length === 5);
+  await page.waitForTimeout(250);
+}
+
+/** Scrolls the settings column so that the group with this id starts at the top. */
+async function scrollToGroup(page, id) {
+  await page.locator('main .scroll-thin').first().evaluate((el, gid) => {
+    const g = document.getElementById(gid);
+    el.scrollTop += g.getBoundingClientRect().top - el.getBoundingClientRect().top - 8;
+  }, id);
+  await page.waitForTimeout(250);
+}
+
 async function run(theme, lang, vp, tag, which) {
   const browser = await chromium.launch();
   const ctx = await browser.newContext({
@@ -40,7 +71,7 @@ async function run(theme, lang, vp, tag, which) {
   page.on('console', (m) => m.type() === 'error' && errors.push('console: ' + m.text()));
   page.on('request', (r) => { if (!r.url().startsWith(BASE) && !r.url().startsWith('data:')) errors.push('external request: ' + r.url()); });
   const shot = (n) => page.screenshot({ path: path.join(out, `${tag}-${n}.png`) });
-  await page.goto(`${BASE}?loggedin=1&lang=${lang}&speed=0.5`);
+  await page.goto(`${BASE}?loggedin=1&lang=${lang}&speed=0.5&watchtimer=0${which === 'final' ? '&aikey=1' : ''}`);
   await page.waitForSelector('[role=row]');
   await page.waitForTimeout(900);
 
@@ -48,17 +79,38 @@ async function run(theme, lang, vp, tag, which) {
     await shot('placeholder').catch(() => {});
     fs.rmSync(path.join(out, `${tag}-placeholder.png`), { force: true });
     await page.locator('[role=row][aria-selected]').nth(1).click();
-    await page.waitForTimeout(300);
+    await page.locator('[role=grid]').evaluate((el) => (el.scrollTop = el.scrollHeight));
+    await page.waitForTimeout(400);
     await page.screenshot({ path: path.join(out, 'downloads.png') });
-    await openAdd(page);
+    await page.locator('[role=grid]').evaluate((el) => (el.scrollTop = 0));
+    await openAddPages(page);
     await page.screenshot({ path: path.join(out, 'add-links.png') });
     await page.keyboard.press('Escape');
+    await page.getByRole('button', { name: /^監視$|^Watches$/ }).click();
+    await page.getByTestId('watch-card').first().waitFor();
+    await page.waitForTimeout(300);
+    await page.screenshot({ path: path.join(out, 'watches.png') });
+    await page.getByRole('button', { name: /^ダウンロード$|^Downloads$/ }).click();
+    await page.locator('[role=grid]').evaluate((el) => (el.scrollTop = el.scrollHeight));
+    await openRename(page);
+    await page.screenshot({ path: path.join(out, 'rename.png') });
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', { name: /^監視$|^Watches$/ }).click();
+    await page.getByRole('button', { name: /^設定$|^Settings$/ }).click();
+    await page.waitForTimeout(300);
+    await scrollToGroup(page, 'rules');
+    await page.screenshot({ path: path.join(out, 'rules.png') });
+    await scrollToGroup(page, 'ai');
+    await page.getByRole('button', { name: /接続テスト|Test connection/ }).click();
+    await page.getByTestId('ai-test-result').getByText(/接続できました|Connection works/).waitFor();
+    await page.screenshot({ path: path.join(out, 'ai.png') });
     await page.getByRole('button', { name: /マイファイル|My Files/ }).click();
     await page.getByText(/^Backups$/).waitFor();
     await page.waitForTimeout(300);
     await page.screenshot({ path: path.join(out, 'my-files.png') });
     await page.getByRole('button', { name: /^設定$|^Settings$/ }).click();
     await page.waitForTimeout(300);
+    await page.locator('main .scroll-thin').first().evaluate((el) => (el.scrollTop = 0));
     await page.screenshot({ path: path.join(out, 'settings.png') });
     await browser.close();
     return errors;
@@ -83,6 +135,44 @@ async function run(theme, lang, vp, tag, which) {
   await openAdd(page);
   await shot('add-results');
   await page.keyboard.press('Escape');
+  // add dialog with link-list pages (existing marks, page error), destination change, watch dialog
+  await openAddPages(page);
+  await shot('add-pages');
+  await page.locator('input[id$="-dir"]').fill('/mnt/nas/books');
+  await page.waitForTimeout(700);
+  await shot('add-pages-existing');
+  await page.locator('input[id$="-dir"]').fill('/home/user/Downloads');
+  await page.getByRole('button', { name: /このページを監視|Watch this page/ }).first().click();
+  await page.waitForTimeout(250);
+  await shot('watch-dialog-prefilled');
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Escape');
+  // downloads: rename dialog with mixed statuses
+  await page.locator('[role=grid]').evaluate((el) => (el.scrollTop = el.scrollHeight));
+  await page.waitForTimeout(300);
+  await openRename(page);
+  await shot('rename');
+  await page.keyboard.press('Escape');
+  // downloads: AI states, menu, manual form
+  await page.locator('main .scroll-thin, [role=grid]').first().evaluate((el) => (el.scrollTop = el.scrollHeight));
+  await page.waitForTimeout(300);
+  await shot('downloads-ai');
+  await page.locator('[role=row]', { hasText: 'scan_0023_unreadable.zip' }).click({ button: 'right' });
+  await page.waitForSelector('[role=menu]');
+  await shot('ai-menu');
+  await page.getByRole('menuitem', { name: /手動で確定|Resolve by hand/ }).click();
+  await page.waitForSelector('[role=dialog]');
+  await shot('ai-resolve');
+  await page.keyboard.press('Escape');
+  // watches
+  await page.getByRole('button', { name: /^監視$|^Watches$/ }).click();
+  await page.getByTestId('watch-card').first().waitFor();
+  await shot('watches');
+  await page.getByRole('button', { name: /監視を追加|Add watch/ }).first().click();
+  await page.locator('#w-url').fill('https://scans.example.test/list/mixed');
+  await page.locator('#w-int').fill('10');
+  await shot('watch-dialog');
+  await page.keyboard.press('Escape');
   // my files
   await page.getByRole('button', { name: /マイファイル|My Files/ }).click();
   await page.getByText(/^Backups$/).waitFor();
@@ -101,6 +191,21 @@ async function run(theme, lang, vp, tag, which) {
   await shot('settings');
   await page.locator('main .scroll-thin').first().evaluate((el) => (el.scrollTop = el.scrollHeight));
   await shot('settings-bottom');
+  await scrollToGroup(page, 'existing');
+  await shot('settings-existing');
+  await scrollToGroup(page, 'rules');
+  await shot('rules');
+  // an invalid rule: inline validation
+  await page.getByRole('button', { name: /ルールを追加|Add rule/ }).click();
+  await page.locator('[data-testid=rule]').last().scrollIntoViewIfNeeded();
+  await page.locator('[data-testid=rule]').last().locator('input[id^="rule-dest-"]').fill('books');
+  await page.waitForTimeout(200);
+  await shot('rules-invalid');
+  await scrollToGroup(page, 'ai');
+  await shot('ai');
+  await page.getByRole('radio', { name: /OpenAI/ }).check();
+  await scrollToGroup(page, 'ai');
+  await shot('ai-openai');
   // login dialog via auth:required
   await page.evaluate(() => window.__mock.authRequired({ reason: 'session_expired', message: 'セッションの有効期限が切れました。もう一度ログインしてください。' }));
   await page.waitForSelector('[role=dialog]');

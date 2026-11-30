@@ -30,6 +30,14 @@ impl Extractor for Fake {
             })
             .collect()
     }
+    fn read_cover(
+        &self,
+        _set: &ArchiveSet,
+        _passwords: &[String],
+        _max_bytes: u64,
+    ) -> Result<Option<CoverImage>, ExtractError> {
+        Ok(None)
+    }
     fn extract(
         &self,
         set: &ArchiveSet,
@@ -86,6 +94,7 @@ async fn add_pkg(env: &Env, files: &[(&str, &str)]) -> i64 {
             Some("pkgpw".into()),
             links,
             true,
+            false,
         )
         .await
         .unwrap()
@@ -151,6 +160,7 @@ async fn extraction_waits_for_the_last_item() {
                 env.link("3011", "y.bin", None),
             ],
             false,
+            false,
         )
         .await
         .unwrap();
@@ -195,7 +205,23 @@ async fn extract_package_without_archives_is_an_error() {
     let env = env_with(fake.clone(), true).await;
     let pid = add_pkg(&env, &[("3030", "plain.txt")]).await;
     env.wait_state("3030", ItemState::Completed).await;
-    let e = env.core.extract_package(pid).await.unwrap_err();
+    // Auto-extract (on here) looks at the package right after its last item
+    // finishes; while that look is running a manual request is told that
+    // extraction is already running, which is true for that moment. Ask
+    // again until the look is over: the answer must then be that there is
+    // nothing to extract.
+    let t = std::time::Instant::now();
+    let e = loop {
+        let e = env.core.extract_package(pid).await.unwrap_err();
+        if e != "Extraction is already running for this package" {
+            break e;
+        }
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(20),
+            "the automatic look at the package never finished"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
     assert_eq!(e, "No archives found in this package");
     assert_eq!(pkg(&env, pid).extract_state, ExtractState::None);
     assert!(env.core.extract_package(9999).await.is_err());

@@ -1,0 +1,192 @@
+{
+  "extName": {
+    "message": "Send to myDownloader"
+  },
+  "extDescription": {
+    "message": "Send Rapidgator links or link-list pages from the context menu to myDownloader on this PC."
+  },
+  "actionTitle": {
+    "message": "myDownloader settings"
+  },
+  "menuSendLink": {
+    "message": "Send to myDownloader"
+  },
+  "menuSendLinkTo": {
+    "message": "Send to a chosen target"
+  },
+  "menuSendPage": {
+    "message": "Send this page's links"
+  },
+  "menuSendPageTo": {
+    "message": "Send this page's links to a chosen target"
+  },
+  "offline": {
+    "message": "offline"
+  },
+  "notifyQueued": {
+    "message": "Added $n1$ link(s) (target: $n2$).",
+    "placeholders": {
+      "n1": {
+        "content": "$1"
+      },
+      "n2": {
+        "content": "$2"
+      }
+    }
+  },
+  "notifyAlsoSkipped": {
+    "message": "($n1$ skipped as already added or similar.)",
+    "placeholders": {
+      "n1": {
+        "content": "$1"
+      }
+    }
+  },
+  "notifySkipped": {
+    "message": "Nothing added. $n1$ link(s) are already added, duplicates or unavailable (target: $n2$).",
+    "placeholders": {
+      "n1": {
+        "content": "$1"
+      },
+      "n2": {
+        "content": "$2"
+      }
+    }
+  },
+  "notifyNone": {
+    "message": "No links to send were found (target: $n1$).",
+    "placeholders": {
+      "n1": {
+        "content": "$1"
+      }
+    }
+  },
+  "notifyDeferred": {
+    "message": "$n1$ cannot be reached. myDownloader keeps the request and sends it when it is back.",
+    "placeholders": {
+      "n1": {
+        "content": "$1"
+      }
+    }
+  },
+  "err_unreachable": {
+    "message": "Cannot reach myDownloader. Check that the app is running, that \"Allow the browser extension to connect\" is on, and that the port matches."
+  },
+  "err_badCode": {
+    "message": "The pairing code was not accepted. It is wrong, already used or older than 10 minutes. Make a new code in the app. When trying again, wait a few seconds first."
+  },
+  "err_unauthorized": {
+    "message": "myDownloader refused the request. The extension may have been removed in the app or re-installed. Pair again in the extension's settings."
+  },
+  "err_unknownTarget": {
+    "message": "That target no longer exists. The target list was refreshed; choose again."
+  },
+  "err_notPaired": {
+    "message": "Not paired yet. Enter the pairing code in the settings."
+  },
+  "err_noLink": {
+    "message": "Not a link that can be sent (only http and https links)."
+  },
+  "err_noPage": {
+    "message": "This page cannot be sent (only ordinary web pages)."
+  },
+  "err_badPort": {
+    "message": "Enter a port number from 1024 to 65535."
+  },
+  "err_badCodeFormat": {
+    "message": "The code has 8 characters (capital letters and digits)."
+  },
+  "errRejected": {
+    "message": "myDownloader did not accept the request."
+  },
+  "errRejectedWith": {
+    "message": "myDownloader did not accept the request: $n1$",
+    "placeholders": {
+      "n1": {
+        "content": "$1"
+      }
+    }
+  },
+  "errServer": {
+    "message": "Unexpected answer ($n1$). Check the app version.",
+    "placeholders": {
+      "n1": {
+        "content": "$1"
+      }
+    }
+  },
+  "optTitle": {
+    "message": "Send to myDownloader"
+  },
+  "optConnection": {
+    "message": "Connection"
+  },
+  "optPortLabel": {
+    "message": "Port"
+  },
+  "optPortHint": {
+    "message": "The port in myDownloader's settings (Remote control > Browser extension). Default 47821."
+  },
+  "optSave": {
+    "message": "Save"
+  },
+  "optPairing": {
+    "message": "Pairing"
+  },
+  "optPairedState": {
+    "message": "Paired"
+  },
+  "optUnpairedState": {
+    "message": "Not paired"
+  },
+  "optPairHint": {
+    "message": "In myDownloader's settings (Remote control > Browser extension) turn on \"Allow the browser extension to connect\", press \"Make a code\" and enter the 8-character code here."
+  },
+  "optCodeLabel": {
+    "message": "Pairing code"
+  },
+  "optPair": {
+    "message": "Pair"
+  },
+  "optDisconnect": {
+    "message": "Disconnect"
+  },
+  "optDisconnectHint": {
+    "message": "This only forgets the pairing in this browser. Revoke the extension in the app's settings as well."
+  },
+  "optCheck": {
+    "message": "Check connection"
+  },
+  "optConnectedTo": {
+    "message": "Connected ($n1$).",
+    "placeholders": {
+      "n1": {
+        "content": "$1"
+      }
+    }
+  },
+  "optPaired": {
+    "message": "Paired."
+  },
+  "optDisconnected": {
+    "message": "Disconnected."
+  },
+  "optSaved": {
+    "message": "Saved."
+  },
+  "optTargets": {
+    "message": "Default target"
+  },
+  "optTargetsHint": {
+    "message": "Where \"Send to myDownloader\" goes. Other PCs can also be chosen from the right-click submenu."
+  },
+  "optRefresh": {
+    "message": "Refresh list"
+  },
+  "optThisPc": {
+    "message": "This PC"
+  },
+  "optWorking": {
+    "message": "Working…"
+  }
+}

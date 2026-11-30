@@ -1,0 +1,17 @@
+[package]
+name = "tauri-plugin-share-intent"
+version.workspace = true
+edition.workspace = true
+description = "Android share-menu receiver for myDownloader: hands text shared from another app to the webview as the share:received event"
+repository.workspace = true
+publish = false
+# Lets the app's Gradle build find this plugin's Android project.
+links = "tauri-plugin-share-intent"
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tauri = { version = "2", default-features = false }
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }

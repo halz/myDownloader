@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { useApp, applyExtractEvent, applyProgressDelta, computeAgg, initialDownloads, replacePackages } from './store';
-import type { DownloadItem, DownloadPackage } from './types';
+import { useApp, replaceWatches, applyExtractEvent, applyProgressDelta, computeAgg, initialDownloads, replacePackages } from './store';
+import type { DownloadItem, DownloadPackage, WatchPage } from './types';
 
 const item = (id: number, packageId: number, over: Partial<DownloadItem> = {}): DownloadItem => ({
   id,
@@ -15,6 +15,8 @@ const item = (id: number, packageId: number, over: Partial<DownloadItem> = {}): 
   error: null,
   speed: 0,
   verified: false,
+  aiState: 'none',
+  aiError: null,
   ...over,
 });
 const pkg = (id: number, items: DownloadItem[]): DownloadPackage => ({
@@ -156,5 +158,73 @@ describe('api status', () => {
     expect(useApp.getState()).toBe(before);
     useApp.getState().setApiStatus({ available: true, message: null, retryAt: null });
     expect(useApp.getState().apiStatus!.available).toBe(true);
+  });
+});
+
+describe('AI state in the list', () => {
+  it('a change of aiState or aiError produces a new item identity', () => {
+    const s = replacePackages(initialDownloads, [pkg(1, [item(1, 1, { state: 'completed', aiState: 'processing' })])]);
+    const same = replacePackages(s, [pkg(1, [item(1, 1, { state: 'completed', aiState: 'processing' })])]);
+    expect(same.itemsById[1]).toBe(s.itemsById[1]);
+    const done = replacePackages(s, [pkg(1, [item(1, 1, { state: 'completed', aiState: 'done' })])]);
+    expect(done.itemsById[1]).not.toBe(s.itemsById[1]);
+    expect(done.itemsById[1]!.aiState).toBe('done');
+    const failed = replacePackages(done, [pkg(1, [item(1, 1, { state: 'completed', aiState: 'failed', aiError: 'x' })])]);
+    expect(failed.itemsById[1]!.aiError).toBe('x');
+    const msg = replacePackages(failed, [pkg(1, [item(1, 1, { state: 'completed', aiState: 'failed', aiError: 'y' })])]);
+    expect(msg.itemsById[1]).not.toBe(failed.itemsById[1]);
+  });
+  it('progress deltas keep the AI fields', () => {
+    const s = replacePackages(initialDownloads, [pkg(1, [item(1, 1, { state: 'downloading', aiState: 'pending' })])]);
+    const n = applyProgressDelta(s, { totalSpeed: 5, items: [{ id: 1, downloaded: 10, speed: 5, state: 'downloading' }] });
+    expect(n.itemsById[1]!.aiState).toBe('pending');
+  });
+});
+
+const watch = (id: number, over: Partial<WatchPage> = {}): WatchPage => ({
+  id,
+  url: `https://example.test/${id}`,
+  title: 't',
+  intervalMinutes: 60,
+  destDir: '/d',
+  enabled: true,
+  lastCheckedAt: null,
+  lastAddedAt: null,
+  lastError: null,
+  knownLinks: 0,
+  addedLinks: 0,
+  skippedLinks: 0,
+  ...over,
+});
+
+describe('watch list (watches:changed -> list_watches)', () => {
+  it('first load adopts the list', () => {
+    const l = [watch(1)];
+    expect(replaceWatches(null, l)).toBe(l);
+  });
+  it('keeps identities of unchanged watches and the whole array when nothing changed', () => {
+    const a = [watch(1), watch(2)];
+    const same = replaceWatches(a, [watch(1), watch(2)]);
+    expect(same).toBe(a);
+  });
+  it('replaces only the changed watch', () => {
+    const a = [watch(1), watch(2)];
+    const n = replaceWatches(a, [watch(1), watch(2, { addedLinks: 3, lastAddedAt: 5 })]);
+    expect(n).not.toBe(a);
+    expect(n[0]).toBe(a[0]);
+    expect(n[1]).not.toBe(a[1]);
+  });
+  it('handles removal and addition', () => {
+    const a = [watch(1), watch(2)];
+    expect(replaceWatches(a, [watch(2)]).map((w) => w.id)).toEqual([2]);
+    expect(replaceWatches(a, [...a, watch(3)]).map((w) => w.id)).toEqual([1, 2, 3]);
+  });
+  it('the store keeps the list and starts out unloaded', () => {
+    useApp.setState({ watches: null });
+    expect(useApp.getState().watches).toBeNull();
+    useApp.getState().setWatches([watch(1)]);
+    expect(useApp.getState().watches).toHaveLength(1);
+    useApp.getState().setWatches([]);
+    expect(useApp.getState().watches).toEqual([]);
   });
 });

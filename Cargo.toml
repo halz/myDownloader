@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/extract", "src-tauri"]
+members = ["crates/core", "crates/extract", "crates/remote", "src-tauri"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 repository = "https://github.com/halz/myDownloader"
 

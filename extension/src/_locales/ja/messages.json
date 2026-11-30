@@ -1,0 +1,192 @@
+{
+  "extName": {
+    "message": "myDownloader に送る"
+  },
+  "extDescription": {
+    "message": "右クリックで Rapidgator のリンクやリンク集ページを、同じ PC の myDownloader に送ります。"
+  },
+  "actionTitle": {
+    "message": "myDownloader の設定"
+  },
+  "menuSendLink": {
+    "message": "myDownloader に送る"
+  },
+  "menuSendLinkTo": {
+    "message": "送り先を選んで送る"
+  },
+  "menuSendPage": {
+    "message": "このページのリンクを送る"
+  },
+  "menuSendPageTo": {
+    "message": "このページのリンクを送る（送り先を選ぶ）"
+  },
+  "offline": {
+    "message": "オフライン"
+  },
+  "notifyQueued": {
+    "message": "$n1$ 件を追加しました（送り先: $n2$）。",
+    "placeholders": {
+      "n1": {
+        "content": "$1"
+      },
+      "n2": {
+        "content": "$2"
+      }
+    }
+  },
+  "notifyAlsoSkipped": {
+    "message": "（$n1$ 件は追加済みなどで見送りました）",
+    "placeholders": {
+      "n1": {
+        "content": "$1"
+      }
+    }
+  },
+  "notifySkipped": {
+    "message": "追加しませんでした。$n1$ 件は追加済み、重複、または利用できないリンクです（送り先: $n2$）。",
+    "placeholders": {
+      "n1": {
+        "content": "$1"
+      },
+      "n2": {
+        "content": "$2"
+      }
+    }
+  },
+  "notifyNone": {
+    "message": "送れるリンクが見つかりませんでした（送り先: $n1$）。",
+    "placeholders": {
+      "n1": {
+        "content": "$1"
+      }
+    }
+  },
+  "notifyDeferred": {
+    "message": "$n1$ に届きません。myDownloader が預かり、つながったら送ります。",
+    "placeholders": {
+      "n1": {
+        "content": "$1"
+      }
+    }
+  },
+  "err_unreachable": {
+    "message": "myDownloader に接続できません。アプリが起動していて、設定の「ブラウザ拡張からの接続を許可」がオンで、ポートが合っているか確かめてください。"
+  },
+  "err_badCode": {
+    "message": "ペアリングコードが受け付けられませんでした。コードが違う、使用済み、または 10 分を過ぎています。アプリで新しいコードを作ってください。続けて試すときは、数秒おいてから入力してください。"
+  },
+  "err_unauthorized": {
+    "message": "myDownloader に拒否されました。アプリ側で取り消されたか、再インストールされた可能性があります。拡張の設定でペアリングし直してください。"
+  },
+  "err_unknownTarget": {
+    "message": "その送り先は見つかりません。送り先の一覧を更新しました。もう一度選んでください。"
+  },
+  "err_notPaired": {
+    "message": "まだペアリングしていません。設定でペアリングコードを入力してください。"
+  },
+  "err_noLink": {
+    "message": "送れるリンクではありません（http または https のリンクだけ送れます）。"
+  },
+  "err_noPage": {
+    "message": "このページは送れません（通常の Web ページだけ送れます）。"
+  },
+  "err_badPort": {
+    "message": "ポートは 1024〜65535 の数字で入力してください。"
+  },
+  "err_badCodeFormat": {
+    "message": "コードは 8 文字です（英大文字と数字）。"
+  },
+  "errRejected": {
+    "message": "myDownloader がリクエストを受け付けませんでした。"
+  },
+  "errRejectedWith": {
+    "message": "myDownloader がリクエストを受け付けませんでした: $n1$",
+    "placeholders": {
+      "n1": {
+        "content": "$1"
+      }
+    }
+  },
+  "errServer": {
+    "message": "予期しない応答です（$n1$）。アプリのバージョンを確認してください。",
+    "placeholders": {
+      "n1": {
+        "content": "$1"
+      }
+    }
+  },
+  "optTitle": {
+    "message": "myDownloader に送る"
+  },
+  "optConnection": {
+    "message": "接続"
+  },
+  "optPortLabel": {
+    "message": "ポート"
+  },
+  "optPortHint": {
+    "message": "myDownloader の設定（遠隔操作 > ブラウザ拡張）のポートと同じ数字。初期値は 47821。"
+  },
+  "optSave": {
+    "message": "保存"
+  },
+  "optPairing": {
+    "message": "ペアリング"
+  },
+  "optPairedState": {
+    "message": "ペアリング済み"
+  },
+  "optUnpairedState": {
+    "message": "未ペアリング"
+  },
+  "optPairHint": {
+    "message": "myDownloader の設定（遠隔操作 > ブラウザ拡張）で「ブラウザ拡張からの接続を許可」をオンにし、「コードを作る」で出た 8 文字のコードを入力します。"
+  },
+  "optCodeLabel": {
+    "message": "ペアリングコード"
+  },
+  "optPair": {
+    "message": "ペアリング"
+  },
+  "optDisconnect": {
+    "message": "解除"
+  },
+  "optDisconnectHint": {
+    "message": "解除はこのブラウザの記録を消すだけです。アプリ側の登録は、アプリの設定から取り消してください。"
+  },
+  "optCheck": {
+    "message": "接続を確認"
+  },
+  "optConnectedTo": {
+    "message": "接続できました（$n1$）。",
+    "placeholders": {
+      "n1": {
+        "content": "$1"
+      }
+    }
+  },
+  "optPaired": {
+    "message": "ペアリングしました。"
+  },
+  "optDisconnected": {
+    "message": "解除しました。"
+  },
+  "optSaved": {
+    "message": "保存しました。"
+  },
+  "optTargets": {
+    "message": "既定の送り先"
+  },
+  "optTargetsHint": {
+    "message": "「myDownloader に送る」の送り先です。ほかの PC は右クリックのサブメニューからも選べます。"
+  },
+  "optRefresh": {
+    "message": "一覧を更新"
+  },
+  "optThisPc": {
+    "message": "この PC"
+  },
+  "optWorking": {
+    "message": "確認しています…"
+  }
+}

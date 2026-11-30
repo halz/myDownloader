@@ -8,20 +8,45 @@ default-run = "mydownloader"
 
 [lib]
 name = "mydownloader_lib"
-crate-type = ["rlib"]
+# `cdylib` is what the Android app loads (`tauri android build` looks for
+# libmydownloader_lib.so); the desktop binary links the rlib as before.
+crate-type = ["cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-keyring = "4.2.0"
-mydownloader-core = { path = "../crates/core" }
+async-trait = "0.1.92"
+futures-util = "0.3.34"
+mydownloader-remote = { path = "../crates/remote" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tauri = { version = "2", features = [] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros", "net"] }
+
+# Desktop only: the download engine, the host listener, the extension
+# endpoint, the keychain and the clipboard monitor. None of this is built for
+# Android, which is a remote control only (see `src/android.rs`).
+[target.'cfg(not(target_os = "android"))'.dependencies]
+axum = "0.8.9"
+keyring = "4.2.0"
+mydownloader-core = { path = "../crates/core" }
 tauri-plugin-clipboard-manager = "2.5.0"
 tauri-plugin-dialog = "2.8.4"
 tauri-plugin-notification = "2.8.1"
 tauri-plugin-opener = "2.7.3"
 tauri-plugin-single-instance = "2.5.5"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+
+# Android only: the QR scanner, copying text, and the share-menu receiver.
+[target.'cfg(target_os = "android")'.dependencies]
+tauri-plugin-barcode-scanner = "2"
+tauri-plugin-clipboard-manager = "2.5.0"
+tauri-plugin-share-intent = { path = "plugins/share-intent" }
+
+[dev-dependencies]
+if-addrs = "0.15.0"
+encoding_rs = "0.8.44"
+md-5 = "0.11.0"
+regex = "1.13.2"
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["full"] }

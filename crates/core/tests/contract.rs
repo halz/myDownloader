@@ -165,3 +165,215 @@ async fn settings_are_clamped_persisted_and_applied() {
     env.reopen(&Opts::default()).await;
     assert_eq!(env.core.get_settings(), s2);
 }
+
+fn keys(v: &serde_json::Value) -> Vec<String> {
+    let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+    k.sort();
+    k
+}
+
+fn sorted(mut v: Vec<&str>) -> Vec<String> {
+    v.sort();
+    v.into_iter().map(String::from).collect()
+}
+
+#[tokio::test]
+async fn new_dtos_match_types_ts() {
+    let env = setup(Opts::default()).await;
+    env.mock.state.add_file("9101", "a.bin", payload(10, 1));
+    env.add(vec![env.link("9101", "a.bin", Some(10))], false)
+        .await;
+    let j = serde_json::to_value(env.core.list_packages().unwrap()).unwrap();
+    let it = &j[0]["items"][0];
+    assert_eq!(it["aiState"], "none");
+    assert!(it["aiError"].is_null());
+    for st in [
+        AiState::None,
+        AiState::Pending,
+        AiState::Processing,
+        AiState::Done,
+        AiState::Failed,
+    ] {
+        assert_eq!(serde_json::to_value(st).unwrap(), st.as_str());
+    }
+
+    let s = serde_json::to_value(env.core.get_settings()).unwrap();
+    for k in [
+        "skipExisting",
+        "skipDuplicateVolumes",
+        "packageSubfolder",
+        "packageNameFromPageTitle",
+        "groupByWorkTitle",
+        "folderRules",
+        "ai",
+    ] {
+        assert!(s.get(k).is_some(), "settings.{k}");
+    }
+    assert_eq!(s["skipExisting"], true);
+    assert_eq!(s["skipDuplicateVolumes"], true);
+    assert_eq!(s["packageSubfolder"], true);
+    assert_eq!(s["packageNameFromPageTitle"], true);
+    assert_eq!(s["groupByWorkTitle"], false);
+    assert_eq!(s["folderRules"], json!([]));
+    assert_eq!(
+        keys(&s["ai"]),
+        sorted(vec![
+            "enabled",
+            "provider",
+            "anthropicModel",
+            "openaiBaseUrl",
+            "openaiModel",
+            "stagingDir",
+            "renameTemplate",
+            "renameTemplateNoVolume"
+        ])
+    );
+    assert_eq!(s["ai"]["enabled"], false);
+    assert_eq!(s["ai"]["provider"], "anthropic");
+    assert_eq!(s["ai"]["anthropicModel"], "claude-opus-5-5");
+    assert_eq!(s["ai"]["openaiBaseUrl"], "https://api.openai.com/v1");
+    assert_eq!(s["ai"]["renameTemplate"], "{title} 第{volume2}巻");
+    assert_eq!(s["ai"]["renameTemplateNoVolume"], "{title}");
+    assert_eq!(
+        s["ai"]["stagingDir"],
+        format!("{}/_AI未処理", env.dest_str())
+    );
+
+    // a Settings document in the TS shape, with a rule and the other provider
+    let ts = json!({
+        "folderRules": [{"id": "r1", "name": "n", "enabled": true, "destDir": "/x/{title}",
+            "conditions": [{"field": "workTitle", "op": "startsWith", "value": "a"},
+                           {"field": "sourceUrl", "op": "regex", "value": "x"},
+                           {"field": "packageName", "op": "endsWith", "value": "x"},
+                           {"field": "fileName", "op": "equals", "value": "x"},
+                           {"field": "extension", "op": "contains", "value": "x"},
+                           {"field": "author", "op": "contains", "value": "x"},
+                           {"field": "publisher", "op": "contains", "value": "x"}]}],
+    });
+    let mut full = s.clone();
+    full["folderRules"] = ts["folderRules"].clone();
+    full["ai"]["provider"] = json!("openai_compatible");
+    let back: Settings = serde_json::from_value(full.clone()).unwrap();
+    assert_eq!(back.ai.provider, AiProvider::OpenaiCompatible);
+    assert_eq!(back.folder_rules[0].conditions.len(), 7);
+    assert_eq!(serde_json::to_value(&back).unwrap(), full);
+
+    let l = CheckedLink {
+        url: "u".into(),
+        file_id: "1".into(),
+        name: None,
+        size: None,
+        status: LinkStatus::Online,
+        relative_dir: String::new(),
+        error: None,
+        source_url: Some("p".into()),
+        title_key: Some(TitleKey {
+            title: "t".into(),
+            volume: "1".into(),
+            part: String::new(),
+            ..Default::default()
+        }),
+        exists_locally: true,
+        duplicate_of: None,
+    };
+    let lj = serde_json::to_value(&l).unwrap();
+    assert_eq!(
+        keys(&lj),
+        sorted(vec![
+            "url",
+            "fileId",
+            "name",
+            "size",
+            "status",
+            "relativeDir",
+            "error",
+            "sourceUrl",
+            "titleKey",
+            "existsLocally",
+            "duplicateOf"
+        ])
+    );
+    assert_eq!(
+        lj["titleKey"],
+        json!({"title": "t", "volume": "1", "part": ""})
+    );
+    let r = LinkCheckResult {
+        links: vec![l],
+        pages: vec![PageInfo {
+            url: "u".into(),
+            title: "t".into(),
+            clean_title: "c".into(),
+            link_count: 1,
+            error: None,
+        }],
+    };
+    let rj = serde_json::to_value(&r).unwrap();
+    assert_eq!(keys(&rj), sorted(vec!["links", "pages"]));
+    assert_eq!(
+        keys(&rj["pages"][0]),
+        sorted(vec!["url", "title", "cleanTitle", "linkCount", "error"])
+    );
+    let w = WatchPage {
+        id: 1,
+        url: "u".into(),
+        title: "t".into(),
+        interval_minutes: 15,
+        dest_dir: "/d".into(),
+        enabled: true,
+        last_checked_at: None,
+        last_added_at: None,
+        last_error: None,
+        known_links: 0,
+        added_links: 0,
+        skipped_links: 0,
+    };
+    assert_eq!(
+        keys(&serde_json::to_value(w).unwrap()),
+        sorted(vec![
+            "id",
+            "url",
+            "title",
+            "intervalMinutes",
+            "destDir",
+            "enabled",
+            "lastCheckedAt",
+            "lastAddedAt",
+            "lastError",
+            "knownLinks",
+            "addedLinks",
+            "skippedLinks"
+        ])
+    );
+    assert_eq!(
+        serde_json::to_value(AiKeyStatus {
+            anthropic: true,
+            openai_compatible: false
+        })
+        .unwrap(),
+        json!({"anthropic": true, "openaiCompatible": false})
+    );
+    let b: BookInfo = serde_json::from_value(
+        json!({"title":"t","volume":"1","author":"a","publisher":"p","confidence":0.5}),
+    )
+    .unwrap();
+    assert_eq!(b.confidence, 0.5);
+    let n: NewLink = serde_json::from_value(
+        json!({"url":"u","fileId":"1","name":null,"size":null,"relativeDir":"","sourceUrl":"p"}),
+    )
+    .unwrap();
+    assert_eq!(n.source_url.as_deref(), Some("p"));
+    // events
+    let added = CoreEvent::WatchesAdded(WatchesAddedEvent {
+        watch_id: 3,
+        title: "T".into(),
+        count: 2,
+        skipped: 1,
+    });
+    assert_eq!(added.name(), "watches:added");
+    assert_eq!(
+        added.payload(),
+        json!({"watchId": 3, "title": "T", "count": 2, "skipped": 1})
+    );
+    assert_eq!(CoreEvent::WatchesChanged.name(), "watches:changed");
+    assert!(CoreEvent::WatchesChanged.payload().is_null());
+}
