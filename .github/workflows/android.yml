@@ -1,0 +1,126 @@
+name: Android
+
+# Run by hand: Actions -> Android -> Run workflow.
+#
+# Builds the Android app (a remote control for the PCs that run myDownloader)
+# as a release APK for arm64-v8a, and optionally armeabi-v7a, and attaches it
+# to the run as an artifact.
+#
+# Signing: when the four repository secrets ANDROID_KEYSTORE_BASE64,
+# ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD are
+# all set, the APK is signed with that key. Otherwise it is signed with the
+# debug key (it installs, but is not a distribution key); the job summary says
+# which one was used. How to make the key: README.md, "Android".
+on:
+  workflow_dispatch:
+    inputs:
+      armv7:
+        description: 'Also build armeabi-v7a (32-bit ARM phones). A second full Rust build: it adds several minutes.'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  apk:
+    name: Release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      # `secrets` cannot be tested in `if:` directly; these only say whether they are set.
+      HAVE_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' && secrets.ANDROID_KEYSTORE_PASSWORD != '' && secrets.ANDROID_KEY_ALIAS != '' && secrets.ANDROID_KEY_PASSWORD != '' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android${{ inputs.armv7 && ',armv7-linux-androideabi' || '' }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-${{ inputs.armv7 && 'v7' || 'arm64' }}
+
+      # The runner image already has the Android SDK, the NDK and Java. The
+      # generated project (src-tauri/gen/android) compiles against platform 37
+      # and the plugins against 36: make sure both are there.
+      - name: Android SDK and NDK
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+          if [ -n "$JAVA_HOME_21_X64" ]; then echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"; fi
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-36" "platforms;android-37.0" > /dev/null
+          echo "NDK: $ANDROID_NDK_LATEST_HOME"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Signing key
+        if: env.HAVE_KEYSTORE == 'true'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          keystore="$RUNNER_TEMP/release.keystore"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          echo "ANDROID_KEYSTORE_PATH=$keystore" >> "$GITHUB_ENV"
+
+      - name: Build the APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          targets="--target aarch64"
+          if [ "${{ inputs.armv7 }}" = "true" ]; then targets="$targets --target armv7"; fi
+          npm run tauri android build -- --apk $targets
+
+      - name: Name and check the APK
+        id: apk
+        run: |
+          version=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          src=$(find src-tauri/gen/android/app/build/outputs/apk -name '*.apk' | head -n 1)
+          test -n "$src"
+          mkdir -p dist-apk
+          abis="arm64-v8a"
+          if [ "${{ inputs.armv7 }}" = "true" ]; then abis="arm64-v8a+armeabi-v7a"; fi
+          out="dist-apk/myDownloader-$version-android-$abis.apk"
+          cp "$src" "$out"
+          apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
+          "$apksigner" verify --print-certs "$out" | tee dist-apk/signature.txt
+          echo "path=$out" >> "$GITHUB_OUTPUT"
+          echo "size=$(du -h "$out" | cut -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Job summary
+        run: |
+          {
+            echo "## myDownloader for Android"
+            echo
+            echo "APK: \`$(basename '${{ steps.apk.outputs.path }}')\` (${{ steps.apk.outputs.size }})"
+            echo
+            if [ "$HAVE_KEYSTORE" = "true" ]; then
+              echo "**Signed with the release key** from the repository secrets."
+            else
+              echo "**Signed with the DEBUG key**: the four secrets \`ANDROID_KEYSTORE_BASE64\`, \`ANDROID_KEYSTORE_PASSWORD\`, \`ANDROID_KEY_ALIAS\` and \`ANDROID_KEY_PASSWORD\` are not all set. This APK installs, but it is not a distribution build, and a later build signed with another key cannot update it (uninstall first)."
+            fi
+            echo
+            echo '```'
+            cat dist-apk/signature.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: myDownloader-android-apk
+          path: dist-apk/*.apk
+          if-no-files-found: error

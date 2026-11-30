@@ -18,16 +18,24 @@ android {
     compileSdk = 37
     namespace = "io.github.halz.mydownloader"
     defaultConfig {
-        manifestPlaceholders["usesCleartextTraffic"] = "false"
         applicationId = "io.github.halz.mydownloader"
         minSdk = 24
         targetSdk = 37
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
     }
+    // Release signing comes from the environment (the CI workflow sets these
+    // from repository secrets). Without them the release build is signed with
+    // the debug key, so that it still installs; it is not a distribution key.
+    val releaseKeystore = providers.environmentVariable("ANDROID_KEYSTORE_PATH").orNull
+    val releaseSigning = if (releaseKeystore.isNullOrEmpty()) null else signingConfigs.create("release") {
+        storeFile = file(releaseKeystore)
+        storePassword = providers.environmentVariable("ANDROID_KEYSTORE_PASSWORD").orNull
+        keyAlias = providers.environmentVariable("ANDROID_KEY_ALIAS").orNull
+        keyPassword = providers.environmentVariable("ANDROID_KEY_PASSWORD").orNull
+    }
     buildTypes {
         getByName("debug") {
-            manifestPlaceholders["usesCleartextTraffic"] = "true"
             isDebuggable = true
             isJniDebuggable = true
             isMinifyEnabled = false
@@ -39,6 +47,7 @@ android {
             }
         }
         getByName("release") {
+            signingConfig = releaseSigning ?: signingConfigs.getByName("debug")
             optimization {
                enable = true
             }

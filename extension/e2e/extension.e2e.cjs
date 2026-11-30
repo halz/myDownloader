@@ -16,7 +16,7 @@ const check = (cond, msg) => {
 /** A raw request with chosen headers (a browser would not let us set Host or Origin). */
 function raw(method, urlPath, headers, body) {
   return new Promise((resolve, reject) => {
-    const req = http.request({ host: '127.0.0.1', port: PORT, method, path: urlPath, headers }, (res) => {
+    const req = http.request({ host: '127.0.0.1', port: PORT, method, path: urlPath, headers: body ? { ...headers, 'Content-Length': Buffer.byteLength(body) } : headers }, (res) => {
       let b = '';
       res.on('data', (d) => (b += d));
       res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: b }));
