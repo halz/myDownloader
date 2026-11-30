@@ -4,7 +4,7 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const { EXT_DIR, PROFILE, PHASE, EXT_PORT, CODE, LINK, PAGE_URL, OUT } = process.env;
+const { EXT_DIR, PROFILE, PHASE, EXT_PORT, CODE, LINK, LINK2, PAGE_URL, OUT } = process.env;
 const PORT = Number(EXT_PORT);
 let failed = 0;
 const check = (cond, msg) => {
@@ -12,8 +12,6 @@ const check = (cond, msg) => {
   if (!cond) failed++;
 };
 
-// A known mismatch with the endpoint: reported, but it does not fail the run (see the report).
-const known = (cond, msg) => console.log((cond ? 'ok   ' : 'KNOWN ISSUE (not counted) ') + msg);
 
 /** A raw request with chosen headers (a browser would not let us set Host or Origin). */
 function raw(method, urlPath, headers, body) {
@@ -100,7 +98,9 @@ async function phase1() {
     }));
     check(typeof store.local.token === 'string' && store.local.token.length >= 32, 'the token is in chrome.storage.local');
     check(Object.keys(store.sync).length === 0, 'nothing in chrome.storage.sync');
-    known(Array.isArray(store.local.targets) && store.local.targets[0]?.id === 'local', 'GET /v1/targets from the extension returned the target list: ' + JSON.stringify(store.local.targets ?? null));
+    const tg = store.local.targets;
+    check(Array.isArray(tg) && tg[0]?.id === 'local' && tg.length >= 2, 'POST /v1/targets from the extension returned this PC and the host: ' + JSON.stringify(tg ?? null));
+    const hostTarget = (tg || []).find((x) => x.id !== 'local');
     const token = store.local.token;
     const html = await page.content();
     check(!html.includes(token) && !page.url().includes(token), 'the token appears neither in the page nor in its URL');
@@ -109,6 +109,7 @@ async function phase1() {
     await sw.evaluate(() => globalThis.mydlBackground.refreshAll());
     const ids = (await sw.evaluate(() => globalThis.mydlBackground.menuModel())).map((m) => m.id);
     check(ids.includes('send-link') && ids.includes('send-page'), 'context menu entries exist: ' + ids.join(','));
+    check(hostTarget && ids.includes('send-link-to:' + hostTarget.id) && ids.includes('send-page-to:' + hostTarget.id), 'the submenus list the host: ' + ids.join(','));
     const titles = (await sw.evaluate(() => globalThis.mydlBackground.menuModel())).map((m) => m.title);
     check(titles.includes('myDownloader に送る') && titles.includes('このページのリンクを送る'), 'menu titles are Japanese: ' + titles.join(' / '));
 
@@ -120,6 +121,8 @@ async function phase1() {
     check(r.result.ok && r.notes.length === 1, 'the same link again is answered by the app: ' + r.notes.join(' | '));
     r = await click(sw, { menuItemId: 'send-page', pageUrl: PAGE_URL });
     check(r.result.ok && r.result.summary.queued === 2, 'the page sent as its URL: the app read it and queued 2 links: ' + r.notes.join(' | '));
+    r = await click(sw, { menuItemId: 'send-link-to:' + hostTarget.id, linkUrl: LINK2, pageUrl: 'https://forum.example/thread/2' });
+    check(r.result.ok && r.result.target === hostTarget.id && r.result.summary.kind === 'queued', 'a link sent to the other PC through the submenu: ' + JSON.stringify(r.result) + ' ' + r.notes.join(' | '));
     r = await click(sw, { menuItemId: 'send-link-to:nonexistent', linkUrl: LINK });
     check(r.result.ok === false && r.result.code === 'unknownTarget', 'an unknown target is reported: ' + r.notes.join(' | '));
     r = await click(sw, { menuItemId: 'send-link', linkUrl: 'javascript:alert(1)' });
@@ -127,16 +130,15 @@ async function phase1() {
 
     // ---- a wrong token is refused
     const J = { Host: `127.0.0.1:${PORT}`, Origin: origin, 'Content-Type': 'application/json' };
-    let x = await raw('GET', '/v1/targets', { ...J, Authorization: 'Bearer wrong-token' });
+    let x = await raw('POST', '/v1/targets', { ...J, Authorization: 'Bearer wrong-token' }, '{}');
     check(x.status === 403 && x.body === '', 'a wrong token is refused with a bare 403');
-    x = await raw('GET', '/v1/targets', { ...J, Authorization: 'Bearer ' + token });
+    x = await raw('POST', '/v1/targets', { ...J, Authorization: 'Bearer ' + token }, '{}');
     check(x.status === 200, 'the real token works from the extension origin (control)');
-    const { Origin: _o, ...noOrigin } = J;
-    x = await raw('GET', '/v1/targets', { ...noOrigin, Authorization: 'Bearer ' + token });
-    check(x.status === 403, 'a GET without Origin is refused by the endpoint (which is what Chrome sends for extension GETs)');
-    x = await raw('GET', '/v1/targets', { ...J, Authorization: 'Bearer ' + token, Origin: 'chrome-extension://' + 'a'.repeat(32) });
+    x = await raw('GET', '/v1/targets', { ...J, Authorization: 'Bearer ' + token });
+    check(x.status === 404, 'GET /v1/targets is gone (404)');
+    x = await raw('POST', '/v1/targets', { ...J, Authorization: 'Bearer ' + token, Origin: 'chrome-extension://' + 'a'.repeat(32) }, '{}');
     check(x.status === 403, 'the real token from another extension origin is refused');
-    x = await raw('GET', '/v1/targets', { ...J, Authorization: 'Bearer ' + token, Host: 'evil.example' });
+    x = await raw('POST', '/v1/targets', { ...J, Authorization: 'Bearer ' + token, Host: 'evil.example' }, '{}');
     check(x.status === 403, 'a wrong Host (DNS rebinding) is refused');
     check(!('access-control-allow-origin' in x.headers), 'the endpoint sends no CORS headers');
     // the same through the extension: store a wrong token, send, restore
@@ -163,11 +165,12 @@ async function phase1() {
         try { const r = await fn(); out[name] = 'status ' + r.status; } catch (e) { out[name] = 'blocked: ' + e.name; }
       };
       // even with the stolen token and a JSON body: a preflight is needed, and the endpoint sends no CORS headers
-      await attempt('cors-get-with-token', () => fetch(base + '/v1/targets', { headers: { Authorization: 'Bearer ' + token } }));
+      await attempt('cors-get-with-token', () => fetch(base + '/v1/targets', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token }, body: '{}' }));
       await attempt('cors-post-links', () => fetch(base + '/v1/links', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token }, body: JSON.stringify({ target: 'local', text: 'https://rapidgator.net/file/55555555555555555555555555555555/web.txt.html' }) }));
       await attempt('cors-pair', () => fetch(base + '/v1/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: 'ZZZZZZZZ', name: 'web' }) }));
       // a simple request needs no preflight: it reaches the endpoint, which must answer 403 (opaque to the page)
       await attempt('no-cors-get', () => fetch(base + '/v1/targets', { mode: 'no-cors' }));
+      await attempt('no-cors-post-targets', () => fetch(base + '/v1/targets', { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' }, body: '{}' }));
       await attempt('no-cors-post-text', () => fetch(base + '/v1/links', { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' }, body: '{"target":"local","text":"x"}' }));
       return out;
     }, { port: PORT, token });
@@ -176,7 +179,7 @@ async function phase1() {
     await web.waitForTimeout(500);
     const toEndpoint = seen.filter(([, u]) => u.startsWith(`http://127.0.0.1:${PORT}/`));
     console.log('     requests the page made that reached the endpoint: ' + JSON.stringify(toEndpoint));
-    check(toEndpoint.length > 0 && toEndpoint.every(([, , s]) => s === 403), 'every request the page managed to send got 403');
+    check(toEndpoint.length > 0 && toEndpoint.every(([, , s]) => s === 403 || s === 404), 'every request the page managed to send got 403');
     x = await raw('POST', '/v1/links', { ...J, Origin: `http://127.0.0.1:${otherPort}`, Authorization: 'Bearer ' + token }, JSON.stringify({ target: 'local', text: LINK }));
     check(x.status === 403, 'an http://127.0.0.1:<other port> Origin is refused even with the token');
     x = await raw('POST', '/v1/pair', { ...J, Origin: 'null' }, JSON.stringify({ code: 'ZZZZZZZZ', name: 'x' }));

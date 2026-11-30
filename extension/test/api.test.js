@@ -27,9 +27,12 @@ describe('endpoint client', () => {
   it('sends the token only as a bearer header, never in the URL', async () => {
     const f = fakeFetch(200, [{ id: 'local', name: 'PC', online: true }]);
     expect(await getTargets(f, 47821, 'SECRET')).toEqual([{ id: 'local', name: 'PC', online: true }]);
+    expect(f.calls[0].url).toBe('http://127.0.0.1:47821/v1/targets');
+    expect(f.calls[0].init.method).toBe('POST');
     expect(f.calls[0].init.headers.Authorization).toBe('Bearer SECRET');
+    expect(f.calls[0].init.headers['Content-Type']).toBe('application/json');
     expect(f.calls[0].url).not.toContain('SECRET');
-    expect(f.calls[0].init.body).toBeUndefined();
+    expect(f.calls[0].init.body).toBe('{}');
   });
   it('posts links as the endpoint documents', async () => {
     const f = fakeFetch(200, { queued: 1, skipped: 0, deferred: false });

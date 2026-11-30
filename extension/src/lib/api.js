@@ -43,9 +43,9 @@ export async function pair(fetchImpl, port, code, name) {
   return { id: r.id, token: r.token };
 }
 
-/** GET /v1/targets -> targets */
+/** POST /v1/targets (body `{}`) -> targets. A POST because Chrome sends no Origin on an extension's GET. */
 export async function getTargets(fetchImpl, port, token) {
-  const r = await call(fetchImpl, 'api', port, '/v1/targets', { token });
+  const r = await call(fetchImpl, 'api', port, '/v1/targets', { method: 'POST', token, body: {} });
   return normalizeTargets(r);
 }
 
