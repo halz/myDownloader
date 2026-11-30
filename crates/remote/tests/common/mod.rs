@@ -40,6 +40,8 @@ pub fn tuning() -> Tuning {
         messages_per_minute: 600,
         pending_max_age: 7 * 86400,
         request_memory: 8 * 86400,
+        // (the sockets of tests hold tokens without handshaking for a while)
+        session_deadline: Duration::from_secs(120),
         ..Tuning::default()
     }
 }
@@ -382,10 +384,7 @@ pub async fn freezable_proxy(
             let fa = f2.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 65536];
-                loop {
-                    let Ok(n) = ar.read(&mut buf).await else {
-                        break;
-                    };
+                while let Ok(n) = ar.read(&mut buf).await {
                     if n == 0 {
                         break;
                     }
@@ -400,10 +399,7 @@ pub async fn freezable_proxy(
             let fb = f2.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 65536];
-                loop {
-                    let Ok(n) = br.read(&mut buf).await else {
-                        break;
-                    };
+                while let Ok(n) = br.read(&mut buf).await {
                     if n == 0 {
                         break;
                     }

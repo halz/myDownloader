@@ -6,7 +6,6 @@
 
 use crate::identity::{new_token, Identity};
 use crate::keys::device_id;
-use crate::limited::Limited;
 use crate::net::{bindable, select_bind_addresses, AddressSource, Os};
 use crate::offer::Offer;
 use crate::store::{DeviceRecord, HostStore};
@@ -39,8 +38,6 @@ const MAX_SOCKETS_PER_TOKEN: usize = 4;
 /// Sockets that have not finished the HTTP upgrade, in all and per address.
 const MAX_PRE_UPGRADE: usize = 32;
 const MAX_PRE_UPGRADE_PER_IP: usize = 8;
-/// What an unauthenticated socket may make the host read before the upgrade.
-const MAX_UPGRADE_REQUEST: usize = 64 * 1024;
 const MAX_SOCKETS: usize = 64;
 const MAX_IN_FLIGHT: usize = 32;
 const MAX_PAIR_FAILURES: u32 = 5;
@@ -665,8 +662,6 @@ async fn handle_socket(inner: Arc<Inner>, stream: TcpStream, pre: PreSlot) {
     let cfg = WebSocketConfig::default()
         .max_message_size(Some(wire::MAX_WS_MESSAGE))
         .max_frame_size(Some(wire::MAX_WS_MESSAGE));
-    let active = Arc::new(AtomicBool::new(true));
-    let stream = Limited::new(stream, MAX_UPGRADE_REQUEST, active.clone());
     let ws = match tokio::time::timeout(
         inner.tuning.pre_upgrade_timeout,
         accept_hdr_async_with_config(stream, cb, Some(cfg)),
@@ -676,7 +671,6 @@ async fn handle_socket(inner: Arc<Inner>, stream: TcpStream, pre: PreSlot) {
         Ok(Ok(ws)) => ws,
         _ => return,
     };
-    active.store(false, Ordering::SeqCst);
     drop(pre);
     let Some((auth, slot)) = found.lock().unwrap().take() else {
         return;
@@ -686,7 +680,7 @@ async fn handle_socket(inner: Arc<Inner>, stream: TcpStream, pre: PreSlot) {
 
 // --------------------------------------------------------- a connection
 
-type Sock = Limited<TcpStream>;
+type Sock = TcpStream;
 type Sink = SplitSink<WebSocketStream<Sock>, Message>;
 
 enum PairState {
@@ -1086,7 +1080,7 @@ async fn run_conn(inner: Arc<Inner>, ws: WebSocketStream<Sock>, auth: Auth, slot
                     last_ping = Instant::now();
                     if !tx(&mut sink, Message::Ping(Vec::new().into()), send_limit, &mut kill).await { break 'conn }
                 }
-                if false {
+                if last_pong.elapsed() > inner.tuning.ws_pong_timeout {
                     break 'conn;
                 }
                 if last_traffic.elapsed() > inner.tuning.idle_timeout {

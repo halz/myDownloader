@@ -21,10 +21,13 @@ impl SecretStore for MemSecrets {
     }
 }
 
+/// A remembered request: its result, when, and its order.
+type Remembered = (Value, i64, u64);
+
 #[derive(Default)]
 pub struct MemHostStore {
     devices: Mutex<Vec<DeviceRecord>>,
-    requests: Mutex<HashMap<(String, String), (Value, i64, u64)>>,
+    requests: Mutex<HashMap<(String, String), Remembered>>,
     seq: std::sync::atomic::AtomicU64,
 }
 

@@ -51,7 +51,12 @@ Terms:
 - **Bind addresses.** It binds to each of its tailnet addresses only, one
   socket per address, never `0.0.0.0` or `::`:
   - IPv4 in `100.64.0.0/10`;
-  - IPv6 in `fd7a:115c:a1e0::/48`.
+  - IPv6 in `fd7a:115c:a1e0::/48`;
+  - and only on Tailscale's own interface. Linux and Windows: the interface
+    name contains "tailscale" (any case). macOS: `utun*` (Tailscale's tunnel
+    has no distinctive name there). An address in these ranges on another
+    interface (a LAN, a container network, another VPN) is ignored, neither
+    bound nor advertised.
 - **No tailnet address.** If the host has none (Tailscale not installed, not
   running or logged out), the state is `no_tailnet` and it checks again every
   30 s. Addresses that appear or disappear are bound or released. Failing to
@@ -67,12 +72,28 @@ Terms:
     constant time.
   - A request with an `Origin` header is refused. Browsers send one; our
     clients do not.
-  - At most 4 concurrent sockets per token, 64 overall.
+  - At most 4 concurrent sockets per token, 64 overall. When a fifth socket
+    of a token authenticates, the **oldest** socket of that token is closed:
+    the newest wins, so a stolen token cannot keep the owner out.
+- **Before the upgrade.** A connection that has not finished the HTTP
+  upgrade is cut after 5 s (the WebSocket library accepts at most 64 KiB of request), and counts
+  against caps of 32 such connections at once and 8 per source address;
+  beyond them the connection is closed at once.
 - **What the token is for.** It binds the socket to one device id, or to
   "pairing". It only keeps strangers from opening sockets: everything after
   the upgrade must also pass the Noise checks below.
 - **Rate limits.** 600 messages per minute per socket. Beyond that the socket
   is closed with code 4008.
+- **Liveness.**
+  - A session socket must complete the KK handshake within 10 s of the
+    upgrade (and within 10 s after its session ended), or it is closed.
+    `0x07` without a session counts as no traffic.
+  - The host sends a WebSocket ping every 30 s and closes the socket when no
+    pong arrives within 60 s.
+  - A send on a socket may take at most 10 s, or the socket is closed.
+    Revoking a controller, a config change and turning remote control off
+    close a socket also while a send is blocked; events still queued for it
+    are dropped.
 - **Address checks.** The host does not trust the source address. Tailscale
   already checks it; the app checks the token and the keys.
 
@@ -89,6 +110,12 @@ Terms:
   minute". Hosts with a screen attached are pinged with a session ping every
   20 s. Other hosts are probed only when something is sent to them, plus
   once a minute for hosts with pending links.
+- **Dead connections.** A session ping unanswered for 15 s drops the
+  connection. A request is not sent on a connection that has been silent for
+  30 s without a session ping first, answered within 5 s; if it is not, the
+  connection is dropped and made again once, then the request falls back as
+  for an unreachable host (`add_links_text` is kept, other commands fail). A
+  request that times out also drops its connection.
 - **Reconnects** use backoff 1 s → 60 s with jitter.
 
 ## Messages
@@ -145,6 +172,8 @@ closes the socket. Such events are logged as counts only.
   - `{ "t": "evt", "name": "<Events key>", "payload": … }`, only while
     attached, and only to a `full` controller (an `addOnly` controller sees
     no download names). `downloads:progress` is merged and sent at most once a second.
+    A new session starts with nothing of the last one: no attach, no pending
+    progress, and no `evt` before it attaches.
     `remote:*`, `share:*` and `clipboard:links` (the host's clipboard) are
     never forwarded.
   - The controller attaches to the host its screens operate (`remote_attach`)
@@ -180,8 +209,36 @@ closes the socket. Such events are logged as counts only.
   `"requestId": "<hex>"`. The host remembers request ids for 8 days and
   answers a repeated id with the result it gave the first time, without
   adding again. A resend after a lost answer therefore adds nothing twice.
-- A kept request older than 7 days is dropped.
+- When the host answers a kept request with an error, the request stays and
+  is tried again after 1 min, then 2 min, doubling up to 1 h. After the
+  fifth failed delivery it is dropped and `RemoteHost.pendingError` is set
+  to the host's error text. A delivery that succeeds clears the error.
+- A kept request older than 7 days is dropped, and `pendingError` says how
+  many links were dropped ("N 件のリンクを 7 日以内に届けられなかったため破棄しました").
+- When the host refuses this device (the upgrade is answered with 401), the
+  kept requests for it are dropped and `pendingError` says the PC no longer
+  accepts this device.
+- Kept rows whose args cannot be read are deleted and not counted.
 - `RemoteHost.pendingLinks` is the number kept for that host.
+  `pendingError` stays until a delivery succeeds or the user dismisses it
+  (`dismiss_pending_error`); every change of it is announced with
+  `remote:hosts`.
+- **Request ids on the host.** At most 1000 per controller (the oldest are
+  forgotten first), held under a lock per controller, and deleted when the
+  controller is revoked, also when a request of it finishes afterwards.
+- **Pages.** `add_links_text` and `check_links` read the link-list pages
+  named in the text for a remote controller or for the browser extension
+  only at public addresses: loopback, private (RFC 1918), link-local, CGNAT
+  100.64/10, IPv6 unique-local and link-local, unspecified, multicast and
+  broadcast addresses are refused, as are names that resolve to them and
+  redirects to them (checked when the connection is made). Every refusal
+  gives the same error, so it says nothing about what listens there. No
+  proxy is used for such reads. A page read for the owner at this PC is
+  unchanged.
+- **Links already in the list.** `add_links_text` skips a link whose file is
+  already an item of the download list (queued, running, paused, or finished
+  with its file present) and counts it as skipped, so a double send adds
+  nothing twice.
 
 ## Pairing
 
@@ -208,11 +265,20 @@ closes the socket. Such events are logged as counts only.
 
    Then it:
    - makes an access token for the controller;
+   - answers `0x06` with payload
+     `{ "accessToken": "…", "hostName": …, "role": …, "addresses": [ … ], "port": <n> }`.
+
+   The host cannot tell a wrong PSK from message 1, because the PSK enters
+   the handshake only at the end of message 2. So it stores nothing yet. The
+   controller proves it holds the PSK by sending a second `0x05` whose body is
+   a transport message (the keys of the finished handshake) with the plaintext
+   `{"t":"confirm"}`. Only then the host:
    - stores the device with the offer's role, the token hash and the public
      key;
-   - answers `0x06` with payload
-     `{ "accessToken": "…", "hostName": …, "role": …, "addresses": [ … ], "port": <n> }`;
-   - closes the offer. One success ends the offer.
+   - answers `0x06` with a transport message `{"t":"ok"}` and closes the
+     offer. One success ends the offer.
+
+   An answered pairing that is never confirmed counts as a failed attempt.
    - Five failed `0x05` attempts (bad PSK, bad payload, wrong id) also end
      the offer.
 
@@ -306,7 +372,10 @@ reached.
   - `POST /v1/pair`, body `{ "code": "…", "name": "Chrome" }` →
     `{ "id": "…", "token": "…" }`.
     - `code` comes from `start_extension_pairing`. It is single-use and
-      valid for 10 minutes. Five wrong codes end the current code.
+      valid for 10 minutes. Attempts are rate limited: at most one a second,
+      and after five wrong attempts one every 10 s. Wrong attempts do not end
+      the code, so another process cannot spoil it; it expires after its 10
+      minutes or when it is used.
     - The request's `Origin` is recorded.
     - The token is 32 random bytes, base64url; only its SHA-256 is stored.
   - `POST /v1/targets`, body `{}` → `[{ "id": "local", "name": "<this PC>", "online": true }, { "id": "<hostId>", "name": …, "online": …, "role": … }, …]`.

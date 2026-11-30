@@ -12,7 +12,6 @@ pub mod controller;
 pub mod host;
 pub mod identity;
 pub mod keys;
-mod limited;
 pub mod mem;
 pub mod net;
 pub mod offer;

@@ -759,6 +759,24 @@ def run_remote_mode():
     ok(sum(1 for p in packages(hw) if p["name"] == "kept") == 1, "added exactly once")
     hw.wait(lambda: item(hw, "Kept Tale.txt")["state"] == "completed", 30, "the kept link was downloaded by the host")
 
+    # ---- the same links sent twice, and pages that are not public
+    r2 = cw.invoke("remote_invoke", hostId=host_id, cmd="add_links_text",
+                   args={"text": link2, "destDir": BASE + "/dest/kept", "packageName": "kept", "sourceUrl": None})
+    ok(r2["queued"] == 0 and r2["skipped"] == 1 and not r2["deferred"], f"a second send of the same link adds nothing: {r2}")
+    try:
+        cw.invoke("remote_invoke", hostId=host_id, cmd="add_links_text",
+                  args={"text": pages_root + "/anything", "destDir": None, "packageName": None, "sourceUrl": None})
+        ok(False, "a page on the host's loopback must not be read for a remote controller")
+    except RuntimeError as e:
+        ok("内部のアドレス" in str(e), f"a loopback page is refused with the one generic error: {e}")
+    h0 = cw.invoke("list_hosts")[0]
+    ok(h0["pendingError"] is None and h0["pendingLinks"] == 0, "no pending error after a clean delivery")
+    ok(cw.invoke("dismiss_pending_error", hostId=host_id) is None, "dismiss_pending_error is a command")
+    try:
+        cw.invoke("remote_invoke", hostId=host_id, cmd="dismiss_pending_error", args={"hostId": host_id}); ok(False, "refused remotely")
+    except RuntimeError as e:
+        ok("not allowed from a remote device" in str(e), "dismiss_pending_error is refused remotely")
+
     # ---- revocation
     hw.invoke("revoke_device", id=did)
     time.sleep(1)

@@ -5,7 +5,7 @@
 mod common;
 
 use common::*;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::SinkExt;
 use mydownloader_remote::wire::{self, Hello1, Session};
 use mydownloader_remote::{
     Caller, ControllerStore, DeviceKind, Dispatcher, FixedInterfaces, HostStore, IfAddr,
@@ -94,25 +94,27 @@ async fn sockets_that_never_upgrade_are_capped_in_all() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_header_without_an_end_is_cut_at_a_small_size() {
     let t = Tuning {
-        pre_upgrade_timeout: Duration::from_secs(4),
+        pre_upgrade_timeout: Duration::from_secs(20),
         ..tuning()
     };
     let h = start_host_with(t, loopback(), free_port()).await;
     let mut s = TcpStream::connect(("127.0.0.1", h.port)).await.unwrap();
     s.write_all(b"GET /v1/ws HTTP/1.1\r\nX-A: ").await.unwrap();
-    let chunk = vec![b'a'; 1 << 20];
-    let t0 = Instant::now();
-    let mut failed = false;
+    // 512 KiB of one header line, in small pieces: far more than any request
+    // needs (the WebSocket library stops reading a request at 64 KiB).
+    let piece = vec![b'a'; 8 * 1024];
     for _ in 0..64 {
-        if s.write_all(&chunk).await.is_err() {
-            failed = true;
+        if s.write_all(&piece).await.is_err() {
             break;
         }
-        if t0.elapsed() > Duration::from_secs(3) {
-            break;
-        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert!(failed, "the host kept reading a header of 64 MiB");
+    let mut b = [0u8; 16];
+    let closed = matches!(
+        tokio::time::timeout(Duration::from_secs(2), s.read(&mut b)).await,
+        Ok(Ok(0)) | Ok(Err(_))
+    );
+    assert!(closed, "the host went on reading a header of 512 KiB");
 }
 
 // ------------------------------------------------------------------- M4
@@ -171,20 +173,13 @@ async fn a_closed_message_without_a_session_does_not_keep_a_socket_alive() {
     pair(&h, &c, Role::Full).await;
     let token = c.identity.access_token(&h.id()).unwrap();
     let mut ws = raw_connect(h.port, Some(&token), None).await.unwrap();
-    for _ in 0..25 {
-        if ws
-            .send(Message::Binary(vec![wire::T_CLOSED].into()))
-            .await
-            .is_err()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+    // Sending `0x07` all the time: the socket is still cut at the idle timeout.
+    let t0 = Instant::now();
+    while h.host.socket_count() == 1 {
+        assert!(t0.elapsed() < Duration::from_secs(4), "kept alive by 0x07");
+        let _ = ws.send(Message::Binary(vec![wire::T_CLOSED].into())).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    wait_until("the idle socket to be closed", || {
-        h.host.socket_count() == 0
-    })
-    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -693,7 +688,13 @@ async fn one_controllers_slow_request_does_not_hold_up_anothers_and_a_revoke_lea
         json!({"t":"req","id":1,"cmd":"add_links_text","args":args}),
     )
     .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    wait_until("A's request to start", || {
+        !d.started.lock().unwrap().is_empty()
+    })
+    .await;
+    // A is revoked while its request runs.
+    h.host.revoke_device(&a.identity.device_id()).unwrap();
+    // B is not held up by A's request, whatever it carries.
     let mut args = add_args("y");
     args["requestId"] = json!("000000000000000000000000000000bb");
     let t0 = Instant::now();
@@ -709,15 +710,9 @@ async fn one_controllers_slow_request_does_not_hold_up_anothers_and_a_revoke_lea
         "B waited for A: {:?}",
         t0.elapsed()
     );
-    // A is revoked while its request runs: when it finishes, nothing of it is stored.
-    let a_id = a.identity.device_id();
-    wait_until("A's request to start", || {
-        !d.started.lock().unwrap().is_empty()
-    })
-    .await;
-    h.host.revoke_device(&a_id).unwrap();
     wait_until("both finished", || d.finished.load(Ordering::SeqCst) >= 2).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
+    // When A's request finished, nothing of it was stored.
     assert_eq!(h.store.request_count(), 1, "only B's id is remembered");
 }
 
