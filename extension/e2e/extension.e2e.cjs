@@ -85,6 +85,8 @@ async function phase1() {
     await page.click('#pair');
     await page.waitForSelector('#message.error');
     check((await page.locator('#message').innerText()).includes('ペアリングコード'), 'a wrong code is refused: ' + (await page.locator('#message').innerText()).slice(0, 40));
+    // The app accepts at most one attempt a second at a pairing code.
+    await page.waitForTimeout(1500);
     await page.fill('#code', CODE.toLowerCase());
     await page.click('#pair');
     await page.waitForSelector('#paired:not([hidden])');

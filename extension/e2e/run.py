@@ -54,6 +54,9 @@ env = dict(os.environ, DISPLAY=DISPLAY, HOME=home, TAURI_WEBVIEW_AUTOMATION="tru
            PATH=BASE + "/bin:" + os.environ["PATH"], WEBKIT_DISABLE_COMPOSITING_MODE="1",
            MYDOWNLOADER_REMOTE_SECRETS_FILE=BASE + "/secrets.json")
 env["MYDOWNLOADER_REMOTE_TEST_LOOPBACK"] = "1"  # debug builds: the two apps pair over loopback, as in src-tauri/e2e/e2e.py remote
+# debug builds only: let page reads for the extension reach the mock page server on 127.0.0.1
+# (release builds refuse internal addresses for remote callers and the extension)
+env["MYDOWNLOADER_PAGES_ALLOW_LOOPBACK"] = "1"
 env.pop("XDG_DATA_HOME", None); env.pop("DBUS_SESSION_BUS_ADDRESS", None)
 open(BASE + "/bin/xdg-open", "w").write("#!/bin/sh\nexit 0\n"); os.chmod(BASE + "/bin/xdg-open", 0o755)
 open(BASE + "/bin/app", "w").write(f"#!/bin/sh\nexec {APP} \"$@\" 2>> {BASE}/app-stderr.log\n"); os.chmod(BASE + "/bin/app", 0o755)

@@ -73,7 +73,7 @@
     "message": "Cannot reach myDownloader. Check that the app is running, that \"Allow the browser extension to connect\" is on, and that the port matches."
   },
   "err_badCode": {
-    "message": "The pairing code was not accepted. It is wrong, already used or older than 10 minutes. Make a new code in the app."
+    "message": "The pairing code was not accepted. It is wrong, already used or older than 10 minutes. Make a new code in the app. When trying again, wait a few seconds first."
   },
   "err_unauthorized": {
     "message": "myDownloader refused the request. The extension may have been removed in the app or re-installed. Pair again in the extension's settings."
