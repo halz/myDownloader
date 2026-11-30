@@ -6,7 +6,8 @@
 
 use crate::identity::{new_token, Identity};
 use crate::keys::device_id;
-use crate::net::{bindable, select_bind_addresses, AddressSource};
+use crate::limited::Limited;
+use crate::net::{bindable, select_bind_addresses, AddressSource, Os};
 use crate::offer::Offer;
 use crate::store::{DeviceRecord, HostStore};
 use crate::util::{b64, ct_eq, hex, now, rand_bytes, sha256};
@@ -24,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, mpsc, Notify};
+use tokio::sync::{broadcast, mpsc, watch, Notify};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http;
@@ -35,6 +36,13 @@ use tokio_tungstenite::{accept_hdr_async_with_config, WebSocketStream};
 use zeroize::Zeroize;
 
 const MAX_SOCKETS_PER_TOKEN: usize = 4;
+/// Sockets that have not finished the HTTP upgrade, in all and per address.
+const MAX_PRE_UPGRADE: usize = 32;
+const MAX_PRE_UPGRADE_PER_IP: usize = 8;
+/// What an unauthenticated socket may make the host read before the upgrade.
+const MAX_UPGRADE_REQUEST: usize = 64 * 1024;
+/// Remembered request ids per controller.
+const MAX_REMEMBERED_IDS: usize = 1000;
 const MAX_SOCKETS: usize = 64;
 const MAX_IN_FLIGHT: usize = 32;
 const MAX_PAIR_FAILURES: u32 = 5;
@@ -55,8 +63,6 @@ struct Inner {
     device_name: Mutex<String>,
     st: Mutex<State>,
     events: broadcast::Sender<(String, Value)>,
-    /// Serializes requests that carry a request id.
-    dedupe: tokio::sync::Mutex<()>,
     wake: Notify,
 }
 
@@ -71,8 +77,11 @@ struct State {
     offer_seq: u64,
     conns: HashMap<u64, ConnEntry>,
     next_conn: u64,
-    token_counts: HashMap<[u8; 32], usize>,
     total_sockets: usize,
+    pre_total: usize,
+    pre_by_ip: HashMap<IpAddr, usize>,
+    /// Per controller: serializes its requests that carry a request id.
+    dedupe: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
 }
 
 struct OpenOffer {
@@ -93,7 +102,11 @@ impl Drop for OpenOffer {
 
 struct ConnEntry {
     device: Option<String>,
+    /// SHA-256 of the token this socket was opened with.
+    token: [u8; 32],
     ctl: mpsc::UnboundedSender<Ctl>,
+    /// Set when the socket must go now, also while a send is blocked.
+    kill: watch::Sender<bool>,
     session: Arc<AtomicBool>,
 }
 
@@ -102,27 +115,49 @@ enum Ctl {
     Revoke,
     /// Send `0x07` and drop the session (role change).
     DropSession,
+    /// Close: a newer socket of the same token took its place.
+    Evict,
 }
 
 enum Auth {
     Device { id: String, hash: [u8; 32] },
-    Pairing { offer_id: u64 },
+    Pairing { offer_id: u64, hash: [u8; 32] },
 }
 
-/// Counts a socket against the per-token and overall caps.
+impl Auth {
+    fn hash(&self) -> [u8; 32] {
+        match self {
+            Auth::Device { hash, .. } | Auth::Pairing { hash, .. } => *hash,
+        }
+    }
+}
+
+/// Counts a socket against the overall cap.
 struct Slot {
     inner: Arc<Inner>,
-    key: [u8; 32],
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
         let mut st = self.inner.st.lock().unwrap();
         st.total_sockets = st.total_sockets.saturating_sub(1);
-        if let Some(c) = st.token_counts.get_mut(&self.key) {
+    }
+}
+
+/// Counts a connection that has not finished the upgrade.
+struct PreSlot {
+    inner: Arc<Inner>,
+    ip: IpAddr,
+}
+
+impl Drop for PreSlot {
+    fn drop(&mut self) {
+        let mut st = self.inner.st.lock().unwrap();
+        st.pre_total = st.pre_total.saturating_sub(1);
+        if let Some(c) = st.pre_by_ip.get_mut(&self.ip) {
             *c = c.saturating_sub(1);
             if *c == 0 {
-                st.token_counts.remove(&self.key);
+                st.pre_by_ip.remove(&self.ip);
             }
         }
     }
@@ -167,11 +202,12 @@ impl Host {
                     offer_seq: 0,
                     conns: HashMap::new(),
                     next_conn: 1,
-                    token_counts: HashMap::new(),
                     total_sockets: 0,
+                    pre_total: 0,
+                    pre_by_ip: HashMap::new(),
+                    dedupe: HashMap::new(),
                 }),
                 events,
-                dedupe: tokio::sync::Mutex::new(()),
                 wake: Notify::new(),
             }),
         }
@@ -392,7 +428,11 @@ impl Inner {
         let st = self.st.lock().unwrap();
         for c in st.conns.values() {
             if c.device.as_deref() == Some(id) {
-                let _ = c.ctl.send(msg());
+                let m = msg();
+                if matches!(m, Ctl::Revoke) {
+                    c.kill.send_replace(true);
+                }
+                let _ = c.ctl.send(m);
             }
         }
     }
@@ -423,25 +463,36 @@ impl Inner {
         }
         match (dev, pair) {
             (Some(id), _) => Some(Auth::Device { id, hash: h }),
-            (None, Some(offer_id)) => Some(Auth::Pairing { offer_id }),
+            (None, Some(offer_id)) => Some(Auth::Pairing { offer_id, hash: h }),
             _ => None,
         }
     }
 
-    fn reserve(self: &Arc<Self>, key: [u8; 32]) -> Option<Slot> {
+    /// A socket that passed the token check counts against the overall cap.
+    /// (The per-token cap is applied when the socket registers: the newest
+    /// socket wins and the oldest of that token is closed.)
+    fn reserve(self: &Arc<Self>) -> Option<Slot> {
         let mut st = self.st.lock().unwrap();
         if st.total_sockets >= MAX_SOCKETS {
             return None;
         }
-        let c = st.token_counts.entry(key).or_insert(0);
-        if *c >= MAX_SOCKETS_PER_TOKEN {
-            return None;
-        }
-        *c += 1;
         st.total_sockets += 1;
         Some(Slot {
             inner: self.clone(),
-            key,
+        })
+    }
+
+    /// A connection that has not finished the upgrade; refused beyond the caps.
+    fn reserve_pre(self: &Arc<Self>, ip: IpAddr) -> Option<PreSlot> {
+        let mut st = self.st.lock().unwrap();
+        if st.pre_total >= MAX_PRE_UPGRADE || st.pre_by_ip.get(&ip).copied().unwrap_or(0) >= MAX_PRE_UPGRADE_PER_IP {
+            return None;
+        }
+        st.pre_total += 1;
+        *st.pre_by_ip.entry(ip).or_insert(0) += 1;
+        Some(PreSlot {
+            inner: self.clone(),
+            ip,
         })
     }
 
@@ -464,7 +515,7 @@ impl Inner {
 
 async fn supervise(inner: Arc<Inner>, port: u16) {
     loop {
-        let desired = select_bind_addresses(&inner.addrs.addresses(), &inner.tuning);
+        let desired = select_bind_addresses(&inner.addrs.addresses(), &inner.tuning, Os::current());
         let mut bind_err: Option<String> = None;
         {
             let mut st = inner.st.lock().unwrap();
@@ -551,9 +602,14 @@ async fn supervise(inner: Arc<Inner>, port: u16) {
 async fn accept_loop(inner: Arc<Inner>, listener: TcpListener) {
     loop {
         match listener.accept().await {
-            Ok((s, _)) => {
+            Ok((s, peer)) => {
+                // Not yet upgraded: capped in all and per address.
+                let Some(pre) = inner.reserve_pre(peer.ip()) else {
+                    drop(s);
+                    continue;
+                };
                 let i = inner.clone();
-                tokio::spawn(async move { handle_socket(i, s).await });
+                tokio::spawn(async move { handle_socket(i, s, pre).await });
             }
             Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
         }
@@ -580,7 +636,7 @@ fn bearer(req: &Request) -> Option<String> {
     Some(tok.trim().to_string())
 }
 
-async fn handle_socket(inner: Arc<Inner>, stream: TcpStream) {
+async fn handle_socket(inner: Arc<Inner>, stream: TcpStream, pre: PreSlot) {
     let found: Arc<Mutex<Option<(Auth, Slot)>>> = Arc::new(Mutex::new(None));
     let f2 = found.clone();
     let me = inner.clone();
@@ -598,7 +654,7 @@ async fn handle_socket(inner: Arc<Inner>, stream: TcpStream) {
         let Some(auth) = me.authenticate(&tok) else {
             return Err(refuse(401));
         };
-        let Some(slot) = me.reserve(sha256(tok.as_bytes())) else {
+        let Some(slot) = me.reserve() else {
             return Err(refuse(403));
         };
         *f2.lock().unwrap() = Some((auth, slot));
@@ -607,8 +663,10 @@ async fn handle_socket(inner: Arc<Inner>, stream: TcpStream) {
     let cfg = WebSocketConfig::default()
         .max_message_size(Some(wire::MAX_WS_MESSAGE))
         .max_frame_size(Some(wire::MAX_WS_MESSAGE));
+    let active = Arc::new(AtomicBool::new(true));
+    let stream = Limited::new(stream, MAX_UPGRADE_REQUEST, active.clone());
     let ws = match tokio::time::timeout(
-        inner.tuning.handshake_timeout,
+        inner.tuning.pre_upgrade_timeout,
         accept_hdr_async_with_config(stream, cb, Some(cfg)),
     )
     .await
@@ -616,6 +674,8 @@ async fn handle_socket(inner: Arc<Inner>, stream: TcpStream) {
         Ok(Ok(ws)) => ws,
         _ => return,
     };
+    active.store(false, Ordering::SeqCst);
+    drop(pre);
     let Some((auth, slot)) = found.lock().unwrap().take() else {
         return;
     };
