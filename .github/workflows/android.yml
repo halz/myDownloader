@@ -4,7 +4,9 @@ name: Android
 #
 # Builds the Android app (a remote control for the PCs that run myDownloader)
 # as a release APK for arm64-v8a, and optionally armeabi-v7a, and attaches it
-# to the run as an artifact.
+# to the run as an artifact. With `release_tag` (e.g. v0.3.0) it also attaches
+# the APK to that draft release, which the Release workflow made; a published
+# release is never touched.
 #
 # Signing: when the four repository secrets ANDROID_KEYSTORE_BASE64,
 # ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD are
@@ -19,9 +21,15 @@ on:
         required: false
         type: boolean
         default: false
+      release_tag:
+        description: 'Optional: also attach the APK to this existing DRAFT release (e.g. v0.3.0). Empty: artifact only.'
+        required: false
+        type: string
+        default: ''
 
 permissions:
-  contents: read
+  # write only to attach the APK to a draft release (release_tag)
+  contents: write
 
 concurrency:
   group: android-${{ github.ref }}
@@ -124,3 +132,37 @@ jobs:
           name: myDownloader-android-apk
           path: dist-apk/*.apk
           if-no-files-found: error
+
+      - name: Attach the APK to the draft release
+        if: ${{ inputs.release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          APK: ${{ steps.apk.outputs.path }}
+        run: |
+          set -euo pipefail
+          # The get-release-by-tag endpoint does not return drafts: list and filter.
+          list="$(gh api --paginate "repos/$REPO/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$RELEASE_TAG\") | [.id, .draft] | @tsv")"
+          found="${list%%$'\n'*}"  # the first match, without a pipe into head
+          if [ -z "$found" ]; then
+            echo "::error::No release $RELEASE_TAG. Run the Release workflow with this release_tag first."
+            exit 1
+          fi
+          id="${found%%$'\t'*}"; draft="${found##*$'\t'}"
+          if [ "$draft" != "true" ]; then
+            echo "::error::Release $RELEASE_TAG is already published. Refusing to touch it."
+            exit 1
+          fi
+          name="$(basename "$APK")"
+          # Replace an APK of the same name from an earlier run.
+          old="$(gh api "repos/$REPO/releases/$id/assets?per_page=100" --jq ".[] | select(.name == \"$name\") | .id")"
+          if [ -n "$old" ]; then gh api -X DELETE "repos/$REPO/releases/assets/$old"; fi
+          curl -sS --fail-with-body -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Content-Type: application/vnd.android.package-archive" \
+            --data-binary @"$APK" \
+            "https://uploads.github.com/repos/$REPO/releases/$id/assets?name=$name" > /dev/null
+          echo "Attached $name to draft release $RELEASE_TAG."
+          echo "Attached to the draft release **$RELEASE_TAG**." >> "$GITHUB_STEP_SUMMARY"
