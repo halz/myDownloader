@@ -89,7 +89,7 @@ impl Extension {
     /// returns the port. Replaces a running endpoint.
     pub async fn start(self: &Arc<Self>, port: u16) -> Result<u16, String> {
         self.stop();
-        let listener = tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port)))
+        let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
             .await
             .map_err(|e| format!("Cannot listen on 127.0.0.1:{port}: {}", e.kind()))?;
         let bound = listener.local_addr().map_err(|e| e.to_string())?.port();
