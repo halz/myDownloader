@@ -581,6 +581,22 @@ export interface Commands {
    * when the PC cannot be reached.
    */
   pair_with_host: { args: { code: string; name: string }; result: RemoteHost };
+  /**
+   * Controller side: reads a pairing code without using it, so the UI can
+   * show what the user is about to pair with before `pair_with_host`.
+   * Rejects a malformed or expired code. Never returns the secrets in it.
+   */
+  inspect_pairing_code: {
+    args: { code: string };
+    result: { hostName: string; hostId: string; role: DeviceRole; addresses: string[]; port: number; expiresAt: number };
+  };
+  /**
+   * Controller side: which PC this device's screens operate now (null: this
+   * PC). Events of that PC are delivered as `remote:event` while it is
+   * attached; events of other PCs are not. Call it on every switch of the
+   * target. Detaches from the previous PC.
+   */
+  remote_attach: { args: { hostId: string | null }; result: null };
   /** Controller side: forget a PC (it should also revoke this device). */
   forget_host: { args: { hostId: string }; result: null };
   /**
@@ -645,7 +661,6 @@ export const REMOTE_DENIED = [
   'logout',
   'set_ai_key',
   'test_ai',
-  'browse_folder',
   'reveal_item',
   'open_package_dir',
   'open_log_dir',
@@ -661,6 +676,8 @@ export const REMOTE_DENIED = [
   'list_hosts',
   'pair_with_host',
   'forget_host',
+  'inspect_pairing_code',
+  'remote_attach',
   'remote_invoke',
   'start_extension_pairing',
   'list_extensions',

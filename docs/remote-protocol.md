@@ -144,7 +144,10 @@ closes the socket. Such events are logged as counts only.
     host's events.
   - `{ "t": "evt", "name": "<Events key>", "payload": … }`, only while
     attached. `downloads:progress` is merged and sent at most once a second.
-    `remote:*` and `share:*` events are never forwarded.
+    `remote:*`, `share:*` and `clipboard:links` (the host's clipboard) are
+    never forwarded.
+  - The controller attaches to the host its screens operate (`remote_attach`)
+    and detaches from the previous one.
   - `{ "t": "ping" }` / `{ "t": "pong" }`
 - **Checks on every request.** The host checks each request against its
   current device list:
