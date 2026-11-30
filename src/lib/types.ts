@@ -597,6 +597,8 @@ export interface Commands {
    * target. Detaches from the previous PC.
    */
   remote_attach: { args: { hostId: string | null }; result: null };
+  /** Controller side: clears `RemoteHost.pendingError` for a PC. */
+  dismiss_pending_error: { args: { hostId: string }; result: null };
   /** Controller side: forget a PC (it should also revoke this device). */
   forget_host: { args: { hostId: string }; result: null };
   /**
@@ -678,6 +680,7 @@ export const REMOTE_DENIED = [
   'forget_host',
   'inspect_pairing_code',
   'remote_attach',
+  'dismiss_pending_error',
   'remote_invoke',
   'start_extension_pairing',
   'list_extensions',
@@ -777,6 +780,13 @@ export interface RemoteHost {
   lastSeenAt: number | null;
   /** add_links_text requests waiting on this device until the PC is reachable. */
   pendingLinks: number;
+  /**
+   * Why the last attempt to deliver the kept requests failed, or why some
+   * were dropped (the PC refused this device, a request expired after 7
+   * days, or the PC kept failing it); null when there is nothing to report.
+   * Cleared when a delivery succeeds or the user dismisses it.
+   */
+  pendingError: string | null;
 }
 
 export interface HostInfo {

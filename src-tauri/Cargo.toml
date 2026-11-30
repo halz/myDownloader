@@ -8,7 +8,9 @@ default-run = "mydownloader"
 
 [lib]
 name = "mydownloader_lib"
-crate-type = ["rlib"]
+# `cdylib` is what the Android app loads (`tauri android build` looks for
+# libmydownloader_lib.so); the desktop binary links the rlib as before.
+crate-type = ["cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
