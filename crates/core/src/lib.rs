@@ -6,6 +6,7 @@
 
 pub mod ai;
 pub mod api;
+mod add_links;
 mod core;
 mod db;
 mod engine;

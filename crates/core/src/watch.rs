@@ -669,7 +669,7 @@ impl Core {
 
     /// The duplicate signature of a link (`None` with the setting off, or for
     /// a name that is not a clear volume of a clear title).
-    fn link_signature(
+    pub(crate) fn link_signature(
         &self,
         l: &CheckedLink,
         settings: &Settings,
@@ -685,7 +685,7 @@ impl Core {
     /// Signatures of the volumes in the download list that are still on their
     /// way (queued or running), with the item; a paused or failed one stands
     /// in for nothing.
-    fn pending_signatures(&self) -> crate::titlekey::DupIndex<i64> {
+    pub(crate) fn pending_signatures(&self) -> crate::titlekey::DupIndex<i64> {
         let mut out = crate::titlekey::DupIndex::default();
         for i in self.inner.db.all_items().unwrap_or_default() {
             // (a finished one whose file is there counts as existing)
@@ -710,7 +710,7 @@ impl Core {
     /// Signatures of the finished downloads whose file is still there, with
     /// the item. The existence checks run off the async threads (the files may
     /// be on a share that does not answer), all in one blocking call.
-    async fn completed_signatures(&self) -> crate::titlekey::DupIndex<i64> {
+    pub(crate) async fn completed_signatures(&self) -> crate::titlekey::DupIndex<i64> {
         let db = self.inner.db.clone();
         tokio::task::spawn_blocking(move || {
             let mut out = crate::titlekey::DupIndex::default();
@@ -853,7 +853,7 @@ fn stand_holds(state: ItemState, file_there: bool, s: &Settings) -> bool {
 
 /// The copy of a volume that is on its way: queued in this check, or in the
 /// list (queued or running).
-fn stand_on_its_way(
+pub(crate) fn stand_on_its_way(
     kept: &crate::titlekey::DupIndex<String>,
     pending: &crate::titlekey::DupIndex<i64>,
     sig: &crate::titlekey::DupSig,
@@ -866,12 +866,12 @@ fn stand_on_its_way(
 /// What stands in for a duplicate link: an item of the list, or the link of
 /// this check that was just queued (its item exists after queueing).
 #[derive(Clone)]
-enum Stand {
+pub(crate) enum Stand {
     Item(i64),
     File(String),
 }
 
-fn new_link(l: &CheckedLink, source: &str) -> NewLink {
+pub(crate) fn new_link(l: &CheckedLink, source: &str) -> NewLink {
     NewLink {
         url: l.url.clone(),
         file_id: l.file_id.clone(),

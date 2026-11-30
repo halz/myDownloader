@@ -674,3 +674,15 @@ pub struct RenameRow {
     pub status: RenameStatus,
     pub error: Option<String>,
 }
+
+/// Result of `add_links_text` (see `src/lib/types.ts`, `AddLinksResult`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddLinksResult {
+    /// Links queued for download.
+    pub queued: u32,
+    /// Links held back as existing, duplicate or offline.
+    pub skipped: u32,
+    /// The PC was offline: the request waits (set by the remote layer).
+    pub deferred: bool,
+}
