@@ -331,7 +331,9 @@ pub fn spawn_event_bridge(core: &Core, remote: Arc<RemoteApp>) {
         loop {
             match rx.recv().await {
                 Ok(ev) => remote.publish_event(ev.name(), &ev.payload()),
-                Err(RecvError::Lagged(_)) => remote.publish_event("downloads:changed", &Value::Null),
+                Err(RecvError::Lagged(_)) => {
+                    remote.publish_event("downloads:changed", &Value::Null)
+                }
                 Err(RecvError::Closed) => break,
             }
         }

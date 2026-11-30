@@ -101,7 +101,7 @@ Every WebSocket message is binary. Its first byte is the type:
 | `0x02` | session handshake, host → controller | KK, message 2 |
 | `0x03` | session transport | KK transport |
 | `0x05` | pairing, controller → host | `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`, message 1 |
-| `0x06` | pairing, host → controller | IKpsk2, message 2 |
+| `0x06` | pairing, host → controller | IKpsk2, message 2, then the confirmation answer |
 | `0x07` | session closed | none |
 
 Framing:
@@ -143,7 +143,8 @@ closes the socket. Such events are logged as counts only.
   - `{ "t": "attach", "on": true|false }`: whether the controller wants this
     host's events.
   - `{ "t": "evt", "name": "<Events key>", "payload": … }`, only while
-    attached. `downloads:progress` is merged and sent at most once a second.
+    attached, and only to a `full` controller (an `addOnly` controller sees
+    no download names). `downloads:progress` is merged and sent at most once a second.
     `remote:*`, `share:*` and `clipboard:links` (the host's clipboard) are
     never forwarded.
   - The controller attaches to the host its screens operate (`remote_attach`)
@@ -214,6 +215,19 @@ closes the socket. Such events are logged as counts only.
    - closes the offer. One success ends the offer.
    - Five failed `0x05` attempts (bad PSK, bad payload, wrong id) also end
      the offer.
+
+   **Confirmation step.** With IKpsk2 the PSK is mixed in only at the end of
+   message 2, so message 1 alone cannot prove that the controller knows the
+   PSK. Therefore:
+   - The host holds the new device, its token and the answer as pending.
+   - The controller sends a second `0x05` with the transport-encrypted
+     payload `{ "t": "confirm" }`. Only a controller that knows the PSK can
+     produce it.
+   - The host stores the device and closes the offer only after that
+     decrypts. It then answers `0x06` with the transport-encrypted payload
+     `{ "t": "ok" }`.
+   - An answered pairing that is not confirmed within 30 s counts as one
+     failed attempt, and nothing is stored.
 5. The controller stores the host: id, name, static key, addresses, port,
    role and access token. It then opens a session socket with the access
    token.
@@ -223,6 +237,14 @@ Why someone in the network path cannot take over pairing:
   IKpsk2 as either side.
 - The offer travels outside the network: on the screen, as a QR code or as
   text the user copies.
+
+`forget_host` on a controller removes the host locally only. The owner
+should also revoke the device on the host, since a controller cannot do that
+remotely.
+
+A kept request that the host refuses because the controller was removed (the
+upgrade gets 401) is dropped with an error shown to the user. It is not
+retried until the 7-day limit.
 
 ## Revocation and role changes
 

@@ -40,7 +40,11 @@ async fn links_are_checked_and_queued_as_one_package() {
         url("8001", "Moon Garden 第01巻.zip"),
         url("8002", "Moon Garden 第02巻.zip")
     );
-    let r = env.core.add_links_text(&text, None, None, None).await.unwrap();
+    let r = env
+        .core
+        .add_links_text(&text, None, None, None)
+        .await
+        .unwrap();
     assert_eq!(
         r,
         AddLinksResult {
@@ -96,7 +100,11 @@ async fn offline_existing_and_duplicate_links_are_counted_as_skipped() {
         .map(|id| url(id, "x.zip"))
         .collect::<Vec<_>>()
         .join("\n");
-    let r = env.core.add_links_text(&text, None, None, None).await.unwrap();
+    let r = env
+        .core
+        .add_links_text(&text, None, None, None)
+        .await
+        .unwrap();
     assert_eq!((r.queued, r.skipped), (2, 3), "{r:?}");
     let ids: Vec<String> = packages(&env)[0]
         .items
@@ -123,14 +131,23 @@ async fn the_switches_of_the_settings_are_honoured() {
         .map(|id| url(id, "x.zip"))
         .collect::<Vec<_>>()
         .join("\n");
-    let r = env.core.add_links_text(&text, None, None, None).await.unwrap();
+    let r = env
+        .core
+        .add_links_text(&text, None, None, None)
+        .await
+        .unwrap();
     assert_eq!((r.queued, r.skipped), (3, 0), "{r:?}");
 }
 
 #[tokio::test]
 async fn text_without_a_link_is_rejected_and_nothing_is_created() {
     let env = env_plain().await;
-    for t in ["", "hello world", "https://example.com/not-a-list", "rapidgator.net"] {
+    for t in [
+        "",
+        "hello world",
+        "https://example.com/not-a-list",
+        "rapidgator.net",
+    ] {
         let e = env.core.add_links_text(t, None, None, None).await;
         // (a plain web address counts as a page URL and fails when read)
         assert!(e.is_err(), "{t:?}");
@@ -143,7 +160,11 @@ async fn text_without_a_link_is_rejected_and_nothing_is_created() {
     assert!(e.contains("No Rapidgator link"), "{e}");
     assert!(packages(&env).is_empty());
     let huge = "a".repeat(5 * 1024 * 1024);
-    assert!(env.core.add_links_text(&huge, None, None, None).await.is_err());
+    assert!(env
+        .core
+        .add_links_text(&huge, None, None, None)
+        .await
+        .is_err());
 }
 
 #[tokio::test]
@@ -152,7 +173,8 @@ async fn a_link_list_page_names_the_package_and_supplies_the_links() {
     let pages = start_pages().await;
     add_file(&env, "8301", "Paper Lanterns 第01巻.zip");
     add_file(&env, "8302", "Paper Lanterns 第02巻.zip");
-    let mut body = String::from("<html><head><title>Paper Lanterns 第1-2巻 [Raw]</title></head><body>");
+    let mut body =
+        String::from("<html><head><title>Paper Lanterns 第1-2巻 [Raw]</title></head><body>");
     for id in ["8301", "8302"] {
         body.push_str(&format!(
             "<a href=\"https://rapidgator.net/file/{id}/f{id}.zip.html\">f{id}</a>\n"

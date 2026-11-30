@@ -4,7 +4,8 @@
 use mydownloader_core::{DeviceRow, HostRow, PendingRow, RemoteDb};
 use mydownloader_remote::util::{b64, hex, unb64, unhex32};
 use mydownloader_remote::{
-    ControllerStore, DeviceKind, DeviceRecord, HostRecord, HostStore, PendingRecord, Role, StoreResult,
+    ControllerStore, DeviceKind, DeviceRecord, HostRecord, HostStore, PendingRecord, Role,
+    StoreResult,
 };
 use serde_json::Value;
 
@@ -45,7 +46,12 @@ pub struct SqlHostStore(pub RemoteDb);
 impl HostStore for SqlHostStore {
     fn devices(&self) -> StoreResult<Vec<DeviceRecord>> {
         // A damaged row is skipped: it can never match a token.
-        Ok(self.0.devices()?.into_iter().filter_map(|r| dev_from(r).ok()).collect())
+        Ok(self
+            .0
+            .devices()?
+            .into_iter()
+            .filter_map(|r| dev_from(r).ok())
+            .collect())
     }
     fn device(&self, id: &str) -> StoreResult<Option<DeviceRecord>> {
         self.0.device(id)?.map(dev_from).transpose()
@@ -54,7 +60,10 @@ impl HostStore for SqlHostStore {
         self.0.put_device(&dev_to(d))
     }
     fn update_device(&self, id: &str, name: &str, role: Role) -> StoreResult<Option<DeviceRecord>> {
-        self.0.update_device(id, name, role.as_str())?.map(dev_from).transpose()
+        self.0
+            .update_device(id, name, role.as_str())?
+            .map(dev_from)
+            .transpose()
     }
     fn remove_device(&self, id: &str) -> StoreResult<bool> {
         self.0.remove_device(id)
@@ -62,14 +71,26 @@ impl HostStore for SqlHostStore {
     fn touch_device(&self, id: &str, at: i64) -> StoreResult<()> {
         self.0.touch_device(id, at)
     }
-    fn request_result(&self, controller: &str, request_id: &str, not_before: i64) -> StoreResult<Option<Value>> {
+    fn request_result(
+        &self,
+        controller: &str,
+        request_id: &str,
+        not_before: i64,
+    ) -> StoreResult<Option<Value>> {
         Ok(self
             .0
             .request_result(controller, request_id, not_before)?
             .and_then(|s| serde_json::from_str(&s).ok()))
     }
-    fn put_request(&self, controller: &str, request_id: &str, result: &Value, at: i64) -> StoreResult<()> {
-        self.0.put_request(controller, request_id, &result.to_string(), at)
+    fn put_request(
+        &self,
+        controller: &str,
+        request_id: &str,
+        result: &Value,
+        at: i64,
+    ) -> StoreResult<()> {
+        self.0
+            .put_request(controller, request_id, &result.to_string(), at)
     }
     fn prune_requests(&self, before: i64) -> StoreResult<()> {
         self.0.prune_requests(before)
@@ -80,7 +101,8 @@ fn host_from(r: HostRow) -> StoreResult<HostRecord> {
     Ok(HostRecord {
         role: Role::parse(&r.role).ok_or("A stored host is damaged")?,
         public_key: key32(&r.public_key)?,
-        addresses: serde_json::from_str(&r.addresses).map_err(|_| "A stored host is damaged".to_string())?,
+        addresses: serde_json::from_str(&r.addresses)
+            .map_err(|_| "A stored host is damaged".to_string())?,
         id: r.id,
         name: r.name,
         port: r.port,
@@ -104,7 +126,12 @@ pub struct SqlControllerStore(pub RemoteDb);
 
 impl ControllerStore for SqlControllerStore {
     fn hosts(&self) -> StoreResult<Vec<HostRecord>> {
-        Ok(self.0.hosts()?.into_iter().filter_map(|r| host_from(r).ok()).collect())
+        Ok(self
+            .0
+            .hosts()?
+            .into_iter()
+            .filter_map(|r| host_from(r).ok())
+            .collect())
     }
     fn host(&self, id: &str) -> StoreResult<Option<HostRecord>> {
         self.0.host(id)?.map(host_from).transpose()

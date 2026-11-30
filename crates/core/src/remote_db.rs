@@ -82,7 +82,9 @@ impl RemoteDb {
 
     /// For tests of the mapping layer: an in-memory database.
     pub fn open_memory() -> R<RemoteDb> {
-        Ok(RemoteDb::new(Arc::new(Db::open_memory().map_err(|e| e.to_string())?)))
+        Ok(RemoteDb::new(Arc::new(
+            Db::open_memory().map_err(|e| e.to_string())?,
+        )))
     }
 
     // ------------------------------------------------------------ config
@@ -140,12 +142,16 @@ impl RemoteDb {
         })
     }
 
-    const DEV_COLS: &'static str = "id, name, kind, role, public_key, token_hash, paired_at, last_seen";
+    const DEV_COLS: &'static str =
+        "id, name, kind, role, public_key, token_hash, paired_at, last_seen";
 
     pub fn devices(&self) -> R<Vec<DeviceRow>> {
         let c = self.db.conn();
         let mut st = c
-            .prepare(&format!("SELECT {} FROM remote_devices ORDER BY paired_at, id", Self::DEV_COLS))
+            .prepare(&format!(
+                "SELECT {} FROM remote_devices ORDER BY paired_at, id",
+                Self::DEV_COLS
+            ))
             .map_err(e)?;
         let rows = st.query_map([], Self::device_from).map_err(e)?;
         rows.collect::<Result<_, _>>().map_err(e)
@@ -189,19 +195,29 @@ impl RemoteDb {
         let c = self.db.conn();
         c.execute("DELETE FROM remote_requests WHERE controller_id=?1", [id])
             .map_err(e)?;
-        Ok(c.execute("DELETE FROM remote_devices WHERE id=?1", [id]).map_err(e)? > 0)
+        Ok(c.execute("DELETE FROM remote_devices WHERE id=?1", [id])
+            .map_err(e)?
+            > 0)
     }
 
     pub fn touch_device(&self, id: &str, at: i64) -> R<()> {
         let c = self.db.conn();
-        c.execute("UPDATE remote_devices SET last_seen=?2 WHERE id=?1", params![id, at])
-            .map_err(e)?;
+        c.execute(
+            "UPDATE remote_devices SET last_seen=?2 WHERE id=?1",
+            params![id, at],
+        )
+        .map_err(e)?;
         Ok(())
     }
 
     // ---------------------------------------------------- remembered ids
 
-    pub fn request_result(&self, controller: &str, request_id: &str, not_before: i64) -> R<Option<String>> {
+    pub fn request_result(
+        &self,
+        controller: &str,
+        request_id: &str,
+        not_before: i64,
+    ) -> R<Option<String>> {
         let c = self.db.conn();
         c.query_row(
             "SELECT result FROM remote_requests WHERE controller_id=?1 AND request_id=?2 AND at>=?3",
@@ -224,7 +240,8 @@ impl RemoteDb {
 
     pub fn prune_requests(&self, before: i64) -> R<()> {
         let c = self.db.conn();
-        c.execute("DELETE FROM remote_requests WHERE at<?1", [before]).map_err(e)?;
+        c.execute("DELETE FROM remote_requests WHERE at<?1", [before])
+            .map_err(e)?;
         Ok(())
     }
 
@@ -247,7 +264,10 @@ impl RemoteDb {
     pub fn hosts(&self) -> R<Vec<HostRow>> {
         let c = self.db.conn();
         let mut st = c
-            .prepare(&format!("SELECT {} FROM remote_hosts ORDER BY name, id", Self::HOST_COLS))
+            .prepare(&format!(
+                "SELECT {} FROM remote_hosts ORDER BY name, id",
+                Self::HOST_COLS
+            ))
             .map_err(e)?;
         let rows = st.query_map([], Self::host_from).map_err(e)?;
         rows.collect::<Result<_, _>>().map_err(e)
@@ -277,8 +297,11 @@ impl RemoteDb {
     /// Also drops the host's kept requests.
     pub fn remove_host(&self, id: &str) -> R<bool> {
         let c = self.db.conn();
-        c.execute("DELETE FROM remote_pending WHERE host_id=?1", [id]).map_err(e)?;
-        Ok(c.execute("DELETE FROM remote_hosts WHERE id=?1", [id]).map_err(e)? > 0)
+        c.execute("DELETE FROM remote_pending WHERE host_id=?1", [id])
+            .map_err(e)?;
+        Ok(c.execute("DELETE FROM remote_hosts WHERE id=?1", [id])
+            .map_err(e)?
+            > 0)
     }
 
     // ----------------------------------------------------------- pending
@@ -303,9 +326,11 @@ impl RemoteDb {
 
     pub fn pending_count(&self, host_id: &str) -> R<u32> {
         let c = self.db.conn();
-        c.query_row("SELECT COUNT(*) FROM remote_pending WHERE host_id=?1", [host_id], |r| {
-            r.get::<_, i64>(0)
-        })
+        c.query_row(
+            "SELECT COUNT(*) FROM remote_pending WHERE host_id=?1",
+            [host_id],
+            |r| r.get::<_, i64>(0),
+        )
         .map(|n| n.max(0) as u32)
         .map_err(e)
     }
@@ -364,13 +389,18 @@ impl RemoteDb {
 
     pub fn remove_extension(&self, id: &str) -> R<bool> {
         let c = self.db.conn();
-        Ok(c.execute("DELETE FROM extension_clients WHERE id=?1", [id]).map_err(e)? > 0)
+        Ok(c.execute("DELETE FROM extension_clients WHERE id=?1", [id])
+            .map_err(e)?
+            > 0)
     }
 
     pub fn touch_extension(&self, id: &str, at: i64) -> R<()> {
         let c = self.db.conn();
-        c.execute("UPDATE extension_clients SET last_used=?2 WHERE id=?1", params![id, at])
-            .map_err(e)?;
+        c.execute(
+            "UPDATE extension_clients SET last_used=?2 WHERE id=?1",
+            params![id, at],
+        )
+        .map_err(e)?;
         Ok(())
     }
 }
@@ -385,24 +415,58 @@ mod tests {
         let c = db.config().unwrap();
         assert!(!c.enabled);
         assert_eq!((c.listen_port, c.extension_port), (47822, 47821));
-        db.set_config(&RemoteConfigRow { enabled: true, device_name: "Desk".into(), ..c }).unwrap();
+        db.set_config(&RemoteConfigRow {
+            enabled: true,
+            device_name: "Desk".into(),
+            ..c
+        })
+        .unwrap();
         assert!(db.config().unwrap().enabled);
 
         let d = DeviceRow {
-            id: "d1".into(), name: "Phone".into(), kind: "android".into(), role: "full".into(),
-            public_key: "pk".into(), token_hash: "ab".into(), paired_at: 5, last_seen: None,
+            id: "d1".into(),
+            name: "Phone".into(),
+            kind: "android".into(),
+            role: "full".into(),
+            public_key: "pk".into(),
+            token_hash: "ab".into(),
+            paired_at: 5,
+            last_seen: None,
         };
         db.put_device(&d).unwrap();
         db.put_request("d1", "r1", "{}", 10).unwrap();
-        assert_eq!(db.request_result("d1", "r1", 0).unwrap().as_deref(), Some("{}"));
+        assert_eq!(
+            db.request_result("d1", "r1", 0).unwrap().as_deref(),
+            Some("{}")
+        );
         assert!(db.request_result("d1", "r1", 11).unwrap().is_none());
-        assert_eq!(db.update_device("d1", "P2", "addOnly").unwrap().unwrap().role, "addOnly");
+        assert_eq!(
+            db.update_device("d1", "P2", "addOnly")
+                .unwrap()
+                .unwrap()
+                .role,
+            "addOnly"
+        );
         assert!(db.remove_device("d1").unwrap());
         assert!(db.request_result("d1", "r1", 0).unwrap().is_none());
 
-        let h = HostRow { id: "h".into(), name: "Desk".into(), public_key: "k".into(), addresses: "[]".into(), port: 1, role: "full".into(), last_seen: None };
+        let h = HostRow {
+            id: "h".into(),
+            name: "Desk".into(),
+            public_key: "k".into(),
+            addresses: "[]".into(),
+            port: 1,
+            role: "full".into(),
+            last_seen: None,
+        };
         db.put_host(&h).unwrap();
-        db.add_pending(&PendingRow { host_id: "h".into(), request_id: "r".into(), args: "{}".into(), made_at: 1 }).unwrap();
+        db.add_pending(&PendingRow {
+            host_id: "h".into(),
+            request_id: "r".into(),
+            args: "{}".into(),
+            made_at: 1,
+        })
+        .unwrap();
         assert_eq!(db.pending_count("h").unwrap(), 1);
         db.remove_host("h").unwrap();
         assert_eq!(db.pending_count("h").unwrap(), 0);

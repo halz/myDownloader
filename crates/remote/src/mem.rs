@@ -38,7 +38,13 @@ impl HostStore for MemHostStore {
         Ok(self.devices.lock().unwrap().clone())
     }
     fn device(&self, id: &str) -> StoreResult<Option<DeviceRecord>> {
-        Ok(self.devices.lock().unwrap().iter().find(|d| d.id == id).cloned())
+        Ok(self
+            .devices
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|d| d.id == id)
+            .cloned())
     }
     fn put_device(&self, d: &DeviceRecord) -> StoreResult<()> {
         let mut v = self.devices.lock().unwrap();
@@ -67,7 +73,12 @@ impl HostStore for MemHostStore {
         }
         Ok(())
     }
-    fn request_result(&self, controller: &str, request_id: &str, not_before: i64) -> StoreResult<Option<Value>> {
+    fn request_result(
+        &self,
+        controller: &str,
+        request_id: &str,
+        not_before: i64,
+    ) -> StoreResult<Option<Value>> {
         Ok(self
             .requests
             .lock()
@@ -76,15 +87,24 @@ impl HostStore for MemHostStore {
             .filter(|(_, at)| *at >= not_before)
             .map(|(v, _)| v.clone()))
     }
-    fn put_request(&self, controller: &str, request_id: &str, result: &Value, at: i64) -> StoreResult<()> {
-        self.requests
-            .lock()
-            .unwrap()
-            .insert((controller.to_string(), request_id.to_string()), (result.clone(), at));
+    fn put_request(
+        &self,
+        controller: &str,
+        request_id: &str,
+        result: &Value,
+        at: i64,
+    ) -> StoreResult<()> {
+        self.requests.lock().unwrap().insert(
+            (controller.to_string(), request_id.to_string()),
+            (result.clone(), at),
+        );
         Ok(())
     }
     fn prune_requests(&self, before: i64) -> StoreResult<()> {
-        self.requests.lock().unwrap().retain(|_, (_, at)| *at >= before);
+        self.requests
+            .lock()
+            .unwrap()
+            .retain(|_, (_, at)| *at >= before);
         Ok(())
     }
 }
@@ -100,7 +120,13 @@ impl ControllerStore for MemControllerStore {
         Ok(self.hosts.lock().unwrap().clone())
     }
     fn host(&self, id: &str) -> StoreResult<Option<HostRecord>> {
-        Ok(self.hosts.lock().unwrap().iter().find(|h| h.id == id).cloned())
+        Ok(self
+            .hosts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|h| h.id == id)
+            .cloned())
     }
     fn put_host(&self, h: &HostRecord) -> StoreResult<()> {
         let mut v = self.hosts.lock().unwrap();
@@ -135,7 +161,13 @@ impl ControllerStore for MemControllerStore {
         Ok(v)
     }
     fn pending_count(&self, host_id: &str) -> StoreResult<u32> {
-        Ok(self.pending.lock().unwrap().iter().filter(|p| p.host_id == host_id).count() as u32)
+        Ok(self
+            .pending
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.host_id == host_id)
+            .count() as u32)
     }
     fn add_pending(&self, p: &PendingRecord) -> StoreResult<()> {
         self.pending.lock().unwrap().push(p.clone());

@@ -111,15 +111,8 @@ impl Core {
             }
         };
         let queued = queue.len() as u32;
-        self.add_package(
-            name,
-            dest,
-            None,
-            queue,
-            true,
-            settings.package_subfolder,
-        )
-        .await?;
+        self.add_package(name, dest, None, queue, true, settings.package_subfolder)
+            .await?;
         Ok(AddLinksResult {
             queued,
             skipped,

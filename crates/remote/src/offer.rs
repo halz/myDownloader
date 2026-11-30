@@ -200,7 +200,9 @@ mod tests {
         let p = parse(&o.encode(), 1000, &t).unwrap();
         assert_eq!(p.port, 47822);
         assert_eq!(p.role, Role::Full);
-        assert!(parse(&o.encode(), 2000, &t).unwrap_err().contains("expired"));
+        assert!(parse(&o.encode(), 2000, &t)
+            .unwrap_err()
+            .contains("expired"));
         let (o, _) = offer("192.168.1.2", 2000, 1);
         assert!(parse(&o.encode(), 1000, &t).is_err());
         let (o, _) = offer("127.0.0.1", 2000, 1);

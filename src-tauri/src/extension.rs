@@ -9,8 +9,8 @@ use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::Response;
 use axum::Router;
 use mydownloader_core::{ExtensionRow, RemoteDb};
-use mydownloader_remote::util::{b64, ct_eq, hex, now, rand_bytes, sha256, unhex32};
 use mydownloader_remote::clean_name;
+use mydownloader_remote::util::{b64, ct_eq, hex, now, rand_bytes, sha256, unhex32};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::net::SocketAddr;
@@ -233,7 +233,8 @@ fn origin_of(h: &HeaderMap) -> Option<String> {
 fn bearer(h: &HeaderMap) -> Option<String> {
     let v = h.get(header::AUTHORIZATION)?.to_str().ok()?;
     let (s, t) = v.split_once(' ')?;
-    (s.eq_ignore_ascii_case("bearer") && !t.is_empty() && t.len() <= 128).then(|| t.trim().to_string())
+    (s.eq_ignore_ascii_case("bearer") && !t.is_empty() && t.len() <= 128)
+        .then(|| t.trim().to_string())
 }
 
 fn is_json(h: &HeaderMap) -> bool {
@@ -338,7 +339,8 @@ fn pair(s: &Shared, origin: &str, body: &[u8]) -> Response {
 
 async fn targets(s: &Shared, client: ExtensionRow) -> Response {
     let _ = s.ext.db.touch_extension(&client.id, now());
-    let mut list = vec![json!({"id": "local", "name": s.ext.backend.this_pc_name(), "online": true})];
+    let mut list =
+        vec![json!({"id": "local", "name": s.ext.backend.this_pc_name(), "online": true})];
     list.extend(s.ext.backend.targets().await);
     json_response(StatusCode::OK, &Value::Array(list))
 }
@@ -353,7 +355,10 @@ async fn links(s: &Shared, client: ExtensionRow, body: &[u8]) -> Response {
         source_url: Option<String>,
     }
     let Ok(b) = serde_json::from_slice::<B>(body) else {
-        return json_response(StatusCode::BAD_REQUEST, &json!({"error": "Invalid request"}));
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({"error": "Invalid request"}),
+        );
     };
     let _ = s.ext.db.touch_extension(&client.id, now());
     if !s.ext.backend.has_target(&b.target) {

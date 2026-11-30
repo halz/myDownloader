@@ -22,7 +22,7 @@ pub mod wire;
 
 pub use controller::Controller;
 pub use host::Host;
-pub use identity::{Identity, Secrets, SecretStore};
+pub use identity::{Identity, SecretStore, Secrets};
 pub use net::{AddressSource, FixedAddresses, SystemAddresses};
 pub use offer::Offer;
 pub use policy::{REMOTE_ADD_ONLY, REMOTE_DENIED};

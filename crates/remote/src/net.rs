@@ -33,7 +33,11 @@ fn loopback_only(ip: &IpAddr) -> bool {
 
 /// The addresses to listen on, from every address the machine has.
 pub fn select_bind_addresses(all: &[IpAddr], tuning: &Tuning) -> Vec<IpAddr> {
-    let mut v: Vec<IpAddr> = all.iter().copied().filter(|a| bindable(a, tuning)).collect();
+    let mut v: Vec<IpAddr> = all
+        .iter()
+        .copied()
+        .filter(|a| bindable(a, tuning))
+        .collect();
     v.sort_by_key(|a| (a.is_ipv6(), *a));
     v.dedup();
     v

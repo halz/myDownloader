@@ -272,9 +272,9 @@ impl RemoteKeychain {
 impl mydownloader_remote::SecretStore for RemoteKeychain {
     fn load(&self) -> Result<Option<mydownloader_remote::Secrets>, String> {
         match Self::entry()?.get_password() {
-            Ok(v) => serde_json::from_str(&v)
-                .map(Some)
-                .map_err(|_| "The remote-control entry in the OS keychain is unreadable".to_string()),
+            Ok(v) => serde_json::from_str(&v).map(Some).map_err(|_| {
+                "The remote-control entry in the OS keychain is unreadable".to_string()
+            }),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(format!("The OS keychain cannot be read: {e}")),
         }
@@ -299,14 +299,19 @@ pub struct FileSecrets(pub std::path::PathBuf);
 impl mydownloader_remote::SecretStore for FileSecrets {
     fn load(&self) -> Result<Option<mydownloader_remote::Secrets>, String> {
         match std::fs::read_to_string(&self.0) {
-            Ok(v) => serde_json::from_str(&v).map(Some).map_err(|_| "unreadable secrets file".to_string()),
+            Ok(v) => serde_json::from_str(&v)
+                .map(Some)
+                .map_err(|_| "unreadable secrets file".to_string()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.to_string()),
         }
     }
     fn save(&self, s: &mydownloader_remote::Secrets) -> Result<(), String> {
-        std::fs::write(&self.0, serde_json::to_string(s).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())
+        std::fs::write(
+            &self.0,
+            serde_json::to_string(s).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())
     }
 }
 

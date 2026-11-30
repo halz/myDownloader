@@ -11,7 +11,9 @@ fn types_ts() -> String {
 
 /// The quoted names of `export const <name> = [ ... ]`.
 fn list_of(ts: &str, name: &str) -> Vec<String> {
-    let start = ts.find(&format!("export const {name} = [")).unwrap_or_else(|| panic!("{name}"));
+    let start = ts
+        .find(&format!("export const {name} = ["))
+        .unwrap_or_else(|| panic!("{name}"));
     let rest = &ts[start..];
     let end = rest.find("]").unwrap();
     Regex::new(r"'([a-z_]+)'")
@@ -27,8 +29,20 @@ fn remote_denied_and_add_only_match_types_ts_exactly() {
     let denied = list_of(&ts, "REMOTE_DENIED");
     let add_only = list_of(&ts, "REMOTE_ADD_ONLY");
     assert!(!denied.is_empty() && !add_only.is_empty());
-    assert_eq!(denied, REMOTE_DENIED.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-    assert_eq!(add_only, REMOTE_ADD_ONLY.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert_eq!(
+        denied,
+        REMOTE_DENIED
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        add_only,
+        REMOTE_ADD_ONLY
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -38,7 +52,10 @@ fn the_command_table_is_exactly_the_commands_of_types_ts() {
     let body = &ts[start..];
     let end = body.find("\n}\n").unwrap();
     let re = Regex::new(r"(?m)^  ([a-z_]+): [{A-Za-z]").unwrap();
-    let mut keys: Vec<String> = re.captures_iter(&body[..end]).map(|c| c[1].to_string()).collect();
+    let mut keys: Vec<String> = re
+        .captures_iter(&body[..end])
+        .map(|c| c[1].to_string())
+        .collect();
     keys.sort();
     let mut ours: Vec<String> = COMMANDS.iter().map(|s| s.to_string()).collect();
     ours.sort();
@@ -53,7 +70,14 @@ fn the_command_table_is_exactly_the_commands_of_types_ts() {
 fn the_event_names_of_the_remote_block_are_the_ones_we_emit() {
     // The names used in the source of this crate for remote events.
     let ts = types_ts();
-    for e in ["remote:status", "remote:devices", "remote:hosts", "remote:event", "remote:links-added", "share:received"] {
+    for e in [
+        "remote:status",
+        "remote:devices",
+        "remote:hosts",
+        "remote:event",
+        "remote:links-added",
+        "share:received",
+    ] {
         assert!(ts.contains(&format!("'{e}'")), "{e}");
     }
 }

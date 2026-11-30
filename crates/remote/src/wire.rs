@@ -44,7 +44,11 @@ fn params(s: &str) -> snow::params::NoiseParams {
 }
 
 /// KK, controller side. The host's static key is known from pairing.
-pub fn kk_initiator(keys: &DeviceKeys, host_key: &[u8; 32], host_id: &str) -> Result<HandshakeState, String> {
+pub fn kk_initiator(
+    keys: &DeviceKeys,
+    host_key: &[u8; 32],
+    host_id: &str,
+) -> Result<HandshakeState, String> {
     let plog = prologue(host_id);
     Builder::new(params(KK))
         .local_private_key(keys.private())
@@ -55,7 +59,11 @@ pub fn kk_initiator(keys: &DeviceKeys, host_key: &[u8; 32], host_id: &str) -> Re
 }
 
 /// KK, host side, for the controller whose static key is in the list.
-pub fn kk_responder(keys: &DeviceKeys, controller_key: &[u8; 32], host_id: &str) -> Result<HandshakeState, String> {
+pub fn kk_responder(
+    keys: &DeviceKeys,
+    controller_key: &[u8; 32],
+    host_id: &str,
+) -> Result<HandshakeState, String> {
     let plog = prologue(host_id);
     Builder::new(params(KK))
         .local_private_key(keys.private())
@@ -81,7 +89,11 @@ pub fn pair_initiator(
         .map_err(|_| "Noise setup failed".to_string())
 }
 
-pub fn pair_responder(keys: &DeviceKeys, host_id: &str, psk: &[u8; 32]) -> Result<HandshakeState, String> {
+pub fn pair_responder(
+    keys: &DeviceKeys,
+    host_id: &str,
+    psk: &[u8; 32],
+) -> Result<HandshakeState, String> {
     let plog = prologue(host_id);
     Builder::new(params(IKPSK2))
         .psk(2, psk)
@@ -286,7 +298,9 @@ mod tests {
         let msg: Vec<u8> = (0..150_000u32).map(|i| (i % 251) as u8).collect();
         let parts = a.seal(&msg).unwrap();
         assert_eq!(parts.len(), 3);
-        assert!(parts.iter().all(|p| p.len() <= MAX_WS_MESSAGE && p[0] == T_DATA));
+        assert!(parts
+            .iter()
+            .all(|p| p.len() <= MAX_WS_MESSAGE && p[0] == T_DATA));
         let mut got = None;
         for (i, p) in parts.iter().enumerate() {
             let r = b.open(&p[1..]).unwrap();
@@ -347,7 +361,10 @@ mod tests {
             serde_json::to_value(App::err(1, "no".into())).unwrap(),
             serde_json::json!({"t":"res","id":1,"ok":false,"error":"no"})
         );
-        assert!(matches!(App::from_bytes(br#"{"t":"ping"}"#), Some(App::Ping)));
+        assert!(matches!(
+            App::from_bytes(br#"{"t":"ping"}"#),
+            Some(App::Ping)
+        ));
         assert!(App::from_bytes(br#"{"t":"zzz"}"#).is_none());
     }
 }

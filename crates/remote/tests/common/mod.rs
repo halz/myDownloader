@@ -78,7 +78,13 @@ impl Notes {
     }
 }
 
-pub const KNOWN: &[&str] = &["list_packages", "pause_items", "add_links_text", "get_host_info", "big_echo"];
+pub const KNOWN: &[&str] = &[
+    "list_packages",
+    "pause_items",
+    "add_links_text",
+    "get_host_info",
+    "big_echo",
+];
 
 #[derive(Default)]
 pub struct MockDisp {
@@ -107,7 +113,10 @@ impl Dispatcher for MockDisp {
         KNOWN.contains(&cmd) || REMOTE_DENIED.contains(&cmd)
     }
     async fn call(&self, _caller: Caller, cmd: &str, args: Value) -> Result<Value, String> {
-        self.calls.lock().unwrap().push((cmd.to_string(), args.clone()));
+        self.calls
+            .lock()
+            .unwrap()
+            .push((cmd.to_string(), args.clone()));
         match cmd {
             "list_packages" => Ok(json!([])),
             "pause_items" => Ok(Value::Null),
@@ -235,10 +244,15 @@ pub fn offer_of(h: &H, role: Role) -> PairingOffer {
 // ---------------------------------------------------------- raw sockets
 
 pub async fn raw_connect(port: u16, token: Option<&str>, origin: Option<&str>) -> Result<Ws, u16> {
-    let s = TcpStream::connect(("127.0.0.1", port)).await.map_err(|_| 0u16)?;
-    let mut req = format!("ws://127.0.0.1:{port}/v1/ws").into_client_request().unwrap();
+    let s = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .map_err(|_| 0u16)?;
+    let mut req = format!("ws://127.0.0.1:{port}/v1/ws")
+        .into_client_request()
+        .unwrap();
     if let Some(t) = token {
-        req.headers_mut().insert("authorization", format!("Bearer {t}").parse().unwrap());
+        req.headers_mut()
+            .insert("authorization", format!("Bearer {t}").parse().unwrap());
     }
     if let Some(o) = origin {
         req.headers_mut().insert("origin", o.parse().unwrap());
@@ -275,7 +289,9 @@ pub async fn is_closed(ws: &mut Ws) -> bool {
 /// A session socket opened by hand with the controller's real token and key.
 pub async fn raw_session(c: &C, h: &H, host_id: &str) -> (Ws, Session) {
     let token = c.identity.access_token(host_id).unwrap();
-    let mut ws = raw_connect(h.port, Some(&token), None).await.expect("upgrade");
+    let mut ws = raw_connect(h.port, Some(&token), None)
+        .await
+        .expect("upgrade");
     let keys = c.identity.keys();
     let mut hs = wire::kk_initiator(keys, h.identity.keys().public(), host_id).unwrap();
     let hello = Hello1 {
@@ -284,7 +300,9 @@ pub async fn raw_session(c: &C, h: &H, host_id: &str) -> (Ws, Session) {
         app: "0".into(),
     };
     let m1 = wire::hs_write(&mut hs, &serde_json::to_vec(&hello).unwrap()).unwrap();
-    ws.send(Message::Binary(wire::with_type(wire::T_HS1, &m1).into())).await.unwrap();
+    ws.send(Message::Binary(wire::with_type(wire::T_HS1, &m1).into()))
+        .await
+        .unwrap();
     let r = recv_bin(&mut ws).await.expect("handshake answer");
     assert_eq!(r[0], wire::T_HS2);
     let p = wire::hs_read(&mut hs, &r[1..]).unwrap();

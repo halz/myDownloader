@@ -7,9 +7,7 @@ use crate::net::bindable;
 use crate::store::{ControllerStore, HostRecord, PendingRecord};
 use crate::util::{now, rand_bytes};
 use crate::wire::{self, App, Hello1, Hello2, PairReply, PairRequest, Session};
-use crate::{
-    clean_name, DeviceKind, Notifier, RemoteHost, Tuning, ADD_LINKS_CMD, MSG_NOT_ALLOWED,
-};
+use crate::{clean_name, DeviceKind, Notifier, RemoteHost, Tuning, ADD_LINKS_CMD, MSG_NOT_ALLOWED};
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -129,7 +127,12 @@ fn fail_all(p: &Pending) {
 
 impl Link {
     fn live(&self) -> Option<Arc<Conn>> {
-        self.conn.lock().unwrap().as_ref().filter(|c| c.alive()).cloned()
+        self.conn
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|c| c.alive())
+            .cloned()
     }
 }
 
@@ -183,7 +186,10 @@ async fn open_socket(addr: &IpAddr, port: u16, token: &str, t: &Tuning) -> Resul
 async fn next_binary(ws: &mut Ws, timeout: Duration) -> Option<Vec<u8>> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        let m = tokio::time::timeout_at(deadline, ws.next()).await.ok()??.ok()?;
+        let m = tokio::time::timeout_at(deadline, ws.next())
+            .await
+            .ok()??
+            .ok()?;
         match m {
             Message::Binary(b) => return Some(b.to_vec()),
             Message::Ping(_) | Message::Pong(_) => continue,
@@ -377,7 +383,10 @@ impl Controller {
             Some(id) => Some(i.store.host(id)?.ok_or("This PC is not paired")?),
             None => None,
         };
-        let previous = std::mem::replace(&mut *i.attached.lock().unwrap(), host_id.map(str::to_string));
+        let previous = std::mem::replace(
+            &mut *i.attached.lock().unwrap(),
+            host_id.map(str::to_string),
+        );
         if let Some(prev) = previous.filter(|p| Some(p.as_str()) != host_id) {
             let link = i.links.lock().unwrap().get(&prev).cloned();
             if let Some(c) = link.and_then(|l| l.live()) {
@@ -471,7 +480,9 @@ impl Inner {
         ws.send(Message::Binary(wire::with_type(wire::T_PAIR1, &m1).into()))
             .await
             .map_err(|_| PairErr::Retry(UNREACHABLE.into()))?;
-        let r = next_binary(&mut ws, t.handshake_timeout).await.ok_or_else(bad)?;
+        let r = next_binary(&mut ws, t.handshake_timeout)
+            .await
+            .ok_or_else(bad)?;
         if r.first() != Some(&wire::T_PAIR2) {
             return Err(bad());
         }
@@ -490,7 +501,9 @@ impl Inner {
         ws.send(Message::Binary(wire::with_type(wire::T_PAIR1, &buf).into()))
             .await
             .map_err(|_| bad())?;
-        let r = next_binary(&mut ws, t.handshake_timeout).await.ok_or_else(bad)?;
+        let r = next_binary(&mut ws, t.handshake_timeout)
+            .await
+            .ok_or_else(bad)?;
         if r.first() != Some(&wire::T_PAIR2) {
             return Err(bad());
         }
@@ -506,7 +519,11 @@ impl Inner {
         if addresses.is_empty() {
             addresses = offer.addresses.iter().map(|a| a.to_string()).collect();
         }
-        let port = if reply.port >= 1024 { reply.port } else { offer.port };
+        let port = if reply.port >= 1024 {
+            reply.port
+        } else {
+            offer.port
+        };
         let host_name = {
             let n = clean_name(&reply.host_name);
             if n.is_empty() {
@@ -555,7 +572,11 @@ impl Inner {
             .collect()
     }
 
-    async fn invoke_links(self: &Arc<Self>, host: &HostRecord, mut args: Value) -> Result<Value, String> {
+    async fn invoke_links(
+        self: &Arc<Self>,
+        host: &HostRecord,
+        mut args: Value,
+    ) -> Result<Value, String> {
         let Some(o) = args.as_object_mut() else {
             return Err("Invalid arguments for add_links_text".into());
         };
@@ -612,7 +633,9 @@ impl Inner {
             cur = fresh;
         }
         for a in cur.addresses.clone() {
-            let Ok(ip) = a.parse::<IpAddr>() else { continue };
+            let Ok(ip) = a.parse::<IpAddr>() else {
+                continue;
+            };
             match self.connect_once(&cur, &ip, &token, &link).await {
                 Ok(c) => {
                     self.notify.emit("remote:hosts", Value::Null);
@@ -647,8 +670,11 @@ impl Inner {
             kind: self.kind,
             app: crate::APP_VERSION.to_string(),
         };
-        let m1 = wire::hs_write(&mut hs, &serde_json::to_vec(&hello).map_err(|_| UNREACHABLE)?)
-            .map_err(|_| UNREACHABLE.to_string())?;
+        let m1 = wire::hs_write(
+            &mut hs,
+            &serde_json::to_vec(&hello).map_err(|_| UNREACHABLE)?,
+        )
+        .map_err(|_| UNREACHABLE.to_string())?;
         ws.send(Message::Binary(wire::with_type(wire::T_HS1, &m1).into()))
             .await
             .map_err(|_| UNREACHABLE.to_string())?;
@@ -660,7 +686,10 @@ impl Inner {
         }
         let payload = wire::hs_read(&mut hs, &r[1..]).map_err(|_| UNREACHABLE.to_string())?;
         let h2: Hello2 = serde_json::from_slice(&payload).map_err(|_| UNREACHABLE.to_string())?;
-        let session = Session::new(hs.into_transport_mode().map_err(|_| UNREACHABLE.to_string())?);
+        let session = Session::new(
+            hs.into_transport_mode()
+                .map_err(|_| UNREACHABLE.to_string())?,
+        );
 
         // What the host says about itself: current addresses, role, name.
         let mut rec = host.clone();
@@ -732,9 +761,12 @@ impl Inner {
                         }
                     }
                     None => {
-                        let Ok(Some(h)) = inner.store.host(&id) else { return };
+                        let Ok(Some(h)) = inner.store.host(&id) else {
+                            return;
+                        };
                         if inner.ensure_conn_for_maintainer(&h).await.is_err() {
-                            let jitter = rand_bytes::<1>()[0] as u64 * backoff.as_millis() as u64 / 1024;
+                            let jitter =
+                                rand_bytes::<1>()[0] as u64 * backoff.as_millis() as u64 / 1024;
                             tokio::time::sleep(backoff + Duration::from_millis(jitter)).await;
                             backoff = (backoff * 2).min(inner.tuning.backoff_max);
                         }
@@ -751,10 +783,15 @@ impl Inner {
         if link.live().is_some() {
             return Ok(());
         }
-        let token = self.identity.access_token(&host.id).ok_or("This PC is not paired")?;
+        let token = self
+            .identity
+            .access_token(&host.id)
+            .ok_or("This PC is not paired")?;
         let mut last = UNREACHABLE.to_string();
         for a in host.addresses.clone() {
-            let Ok(ip) = a.parse::<IpAddr>() else { continue };
+            let Ok(ip) = a.parse::<IpAddr>() else {
+                continue;
+            };
             match self.connect_once(host, &ip, &token, &link).await {
                 Ok(_) => {
                     self.notify.emit("remote:hosts", Value::Null);
@@ -788,13 +825,16 @@ async fn conn_task(
     mut out_rx: mpsc::Receiver<Out>,
 ) {
     let (mut sink, mut stream) = ws.split();
-    if inner.is_attached(&link.host_id) && !send_app(&mut sink, &mut session, &App::Attach { on: true }).await {
+    if inner.is_attached(&link.host_id)
+        && !send_app(&mut sink, &mut session, &App::Attach { on: true }).await
+    {
         conn.close();
         return;
     }
     let mut ping = tokio::time::interval(inner.tuning.ping_interval);
     ping.tick().await;
-    let mut idle = tokio::time::interval(Duration::from_millis(500).min(inner.tuning.ping_interval));
+    let mut idle =
+        tokio::time::interval(Duration::from_millis(500).min(inner.tuning.ping_interval));
     loop {
         tokio::select! {
             msg = stream.next() => {
@@ -880,9 +920,13 @@ async fn delivery_loop(inner: Arc<Inner>) {
 }
 
 async fn deliver_pass(inner: &Arc<Inner>) {
-    let Ok(hosts) = inner.store.hosts() else { return };
+    let Ok(hosts) = inner.store.hosts() else {
+        return;
+    };
     for host in hosts {
-        let Ok(list) = inner.store.pending(&host.id) else { continue };
+        let Ok(list) = inner.store.pending(&host.id) else {
+            continue;
+        };
         if list.is_empty() {
             continue;
         }

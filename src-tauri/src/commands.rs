@@ -129,7 +129,10 @@ impl Dispatcher for Late {
 #[async_trait::async_trait]
 impl ExtBackend for Late {
     fn this_pc_name(&self) -> String {
-        self.0.get().map(|c| c.remote.device_name()).unwrap_or_default()
+        self.0
+            .get()
+            .map(|c| c.remote.device_name())
+            .unwrap_or_default()
     }
     async fn targets(&self) -> Vec<Value> {
         match self.0.get() {
@@ -320,9 +323,11 @@ impl Ctx {
                 let a: A = de(cmd, args)?;
                 // Looks at the disk for every row: off the async threads.
                 let core = core.clone();
-                ok(tokio::task::spawn_blocking(move || core.preview_rename(&a.ids, &a.options))
-                    .await
-                    .map_err(|_| "Internal error".to_string())??)
+                ok(
+                    tokio::task::spawn_blocking(move || core.preview_rename(&a.ids, &a.options))
+                        .await
+                        .map_err(|_| "Internal error".to_string())??,
+                )
             }
             "rename_items" => {
                 #[derive(Deserialize)]
@@ -598,7 +603,9 @@ impl Ctx {
     }
 
     fn app_handle(&self) -> R<&AppHandle> {
-        self.app.as_ref().ok_or_else(|| "Not available here".to_string())
+        self.app
+            .as_ref()
+            .ok_or_else(|| "Not available here".to_string())
     }
 
     /// Shows an item in the OS file manager, using the paths the backend
@@ -638,7 +645,8 @@ impl Ctx {
             let ctl = ctl.clone();
             let id = h.id.clone();
             async move {
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(3), ctl.probe(&id)).await;
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(3), ctl.probe(&id)).await;
             }
         });
         futures_util::future::join_all(probes).await;
@@ -654,7 +662,9 @@ impl Ctx {
         if target == "local" {
             self.dispatch(Caller::Local, "add_links_text", args).await
         } else {
-            self.remote.remote_invoke(target, "add_links_text", args).await
+            self.remote
+                .remote_invoke(target, "add_links_text", args)
+                .await
         }
     }
 }

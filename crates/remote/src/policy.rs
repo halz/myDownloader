@@ -61,14 +61,20 @@ mod tests {
     fn denied_wins_over_everything() {
         for c in REMOTE_DENIED {
             assert_eq!(check(Role::Full, c, |_| true), Err(MSG_NOT_ALLOWED), "{c}");
-            assert_eq!(check(Role::AddOnly, c, |_| true), Err(MSG_NOT_ALLOWED), "{c}");
+            assert_eq!(
+                check(Role::AddOnly, c, |_| true),
+                Err(MSG_NOT_ALLOWED),
+                "{c}"
+            );
         }
     }
 
     #[test]
     fn near_misses_are_not_the_denied_name_and_are_unknown() {
         let known = |c: &str| c == "list_packages";
-        for c in ["Login", " login", "login ", "login\0", "LOGIN", "lоgin", "logout\n"] {
+        for c in [
+            "Login", " login", "login ", "login\0", "LOGIN", "lоgin", "logout\n",
+        ] {
             assert!(check(Role::Full, c, known).is_err(), "{c:?}");
         }
     }
@@ -78,7 +84,10 @@ mod tests {
         let all = |_: &str| true;
         assert!(check(Role::AddOnly, "add_links_text", all).is_ok());
         assert!(check(Role::AddOnly, "get_host_info", all).is_ok());
-        assert_eq!(check(Role::AddOnly, "list_packages", all), Err(MSG_ADD_ONLY));
+        assert_eq!(
+            check(Role::AddOnly, "list_packages", all),
+            Err(MSG_ADD_ONLY)
+        );
         assert!(check(Role::Full, "list_packages", all).is_ok());
     }
 }

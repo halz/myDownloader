@@ -30,8 +30,19 @@ pub trait HostStore: Send + Sync {
     fn remove_device(&self, id: &str) -> StoreResult<bool>;
     fn touch_device(&self, id: &str, at: i64) -> StoreResult<()>;
     /// The result remembered for a request id, if newer than `not_before`.
-    fn request_result(&self, controller: &str, request_id: &str, not_before: i64) -> StoreResult<Option<Value>>;
-    fn put_request(&self, controller: &str, request_id: &str, result: &Value, at: i64) -> StoreResult<()>;
+    fn request_result(
+        &self,
+        controller: &str,
+        request_id: &str,
+        not_before: i64,
+    ) -> StoreResult<Option<Value>>;
+    fn put_request(
+        &self,
+        controller: &str,
+        request_id: &str,
+        result: &Value,
+        at: i64,
+    ) -> StoreResult<()>;
     fn prune_requests(&self, before: i64) -> StoreResult<()>;
 }
 

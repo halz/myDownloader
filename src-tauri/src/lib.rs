@@ -246,13 +246,11 @@ pub fn run() {
                 .state::<Ctx>()
                 .inner()
                 .clone();
-            invoke
-                .resolver
-                .respond_async(async move {
-                    ctx.dispatch(Caller::Local, &cmd, args)
-                        .await
-                        .map_err(tauri::ipc::InvokeError::from)
-                });
+            invoke.resolver.respond_async(async move {
+                ctx.dispatch(Caller::Local, &cmd, args)
+                    .await
+                    .map_err(tauri::ipc::InvokeError::from)
+            });
             true
         })
         .build(tauri::generate_context!())

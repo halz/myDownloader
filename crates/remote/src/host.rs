@@ -373,8 +373,10 @@ impl Inner {
             }
             st.status = s.clone();
         }
-        self.notify
-            .emit("remote:status", serde_json::to_value(&s).unwrap_or(Value::Null));
+        self.notify.emit(
+            "remote:status",
+            serde_json::to_value(&s).unwrap_or(Value::Null),
+        );
     }
 
     fn connected(&self) -> HashSet<String> {
@@ -566,7 +568,11 @@ fn refuse(code: u16) -> ErrorResponse {
 }
 
 fn bearer(req: &Request) -> Option<String> {
-    let v = req.headers().get(http::header::AUTHORIZATION)?.to_str().ok()?;
+    let v = req
+        .headers()
+        .get(http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?;
     let (scheme, tok) = v.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("bearer") || tok.is_empty() || tok.len() > 128 {
         return None;
@@ -701,12 +707,7 @@ async fn next_event(
     }
 }
 
-async fn run_conn(
-    inner: Arc<Inner>,
-    ws: WebSocketStream<TcpStream>,
-    auth: Auth,
-    slot: Slot,
-) {
+async fn run_conn(inner: Arc<Inner>, ws: WebSocketStream<TcpStream>, auth: Auth, slot: Slot) {
     let _slot = slot;
     let (mut sink, mut stream) = ws.split();
     let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<Ctl>();
@@ -798,7 +799,7 @@ async fn run_conn(
                         let plain = match s.open(body) {
                             Ok(Some(p)) => p,
                             Ok(None) => continue,
-                            Err(_) => continue,
+                            Err(_) => { close_code = Some(wire::CLOSE_BAD_MESSAGE); break 'conn }
                         };
                         let Some(app) = App::from_bytes(&plain) else {
                             close_code = Some(wire::CLOSE_BAD_MESSAGE);
@@ -970,7 +971,12 @@ impl Inner {
     /// KK message 1 → (`0x02` message, session). `None` for anything wrong:
     /// the controller is not listed, its token is not the one on record, or
     /// the handshake does not prove its static key.
-    fn session_handshake(&self, id: &str, hash: &[u8; 32], body: &[u8]) -> Option<(Vec<u8>, Session, String)> {
+    fn session_handshake(
+        &self,
+        id: &str,
+        hash: &[u8; 32],
+        body: &[u8],
+    ) -> Option<(Vec<u8>, Session, String)> {
         let dev = self.store.device(id).ok()??;
         if !ct_eq(&dev.token_hash, hash) {
             return None;
@@ -990,7 +996,11 @@ impl Inner {
         };
         let msg = wire::hs_write(&mut hs, &serde_json::to_vec(&reply).ok()?).ok()?;
         let st = hs.into_transport_mode().ok()?;
-        Some((wire::with_type(wire::T_HS2, &msg), Session::new(st), clean_name(&hello.name)))
+        Some((
+            wire::with_type(wire::T_HS2, &msg),
+            Session::new(st),
+            clean_name(&hello.name),
+        ))
     }
 
     /// `0x05` message 1 → (`0x06` message, state awaiting the confirmation).
@@ -1087,7 +1097,12 @@ impl Inner {
     }
 
     /// Every request, every time, against the current device list.
-    async fn handle_request(&self, device: &str, cmd: &str, mut args: Value) -> Result<Value, String> {
+    async fn handle_request(
+        &self,
+        device: &str,
+        cmd: &str,
+        mut args: Value,
+    ) -> Result<Value, String> {
         let dev = match self.store.device(device) {
             Ok(Some(d)) => d,
             _ => return Err(crate::MSG_NOT_ALLOWED.into()),
@@ -1095,7 +1110,11 @@ impl Inner {
         policy::check(dev.role, cmd, |c| self.dispatcher.knows(c)).map_err(str::to_string)?;
         let _ = self.store.touch_device(device, now());
         if cmd == ADD_LINKS_CMD {
-            if let Some(rid) = args.get("requestId").and_then(|v| v.as_str()).map(str::to_string) {
+            if let Some(rid) = args
+                .get("requestId")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            {
                 if rid.len() != 32 || !rid.bytes().all(|c| c.is_ascii_hexdigit()) {
                     return Err("Invalid request id".into());
                 }
@@ -1104,9 +1123,9 @@ impl Inner {
                 }
                 let _g = self.dedupe.lock().await;
                 let t = now();
-                if let Some(v) = self
-                    .store
-                    .request_result(device, &rid, t - self.tuning.request_memory)?
+                if let Some(v) =
+                    self.store
+                        .request_result(device, &rid, t - self.tuning.request_memory)?
                 {
                     return Ok(v);
                 }
@@ -1122,7 +1141,10 @@ impl Inner {
                 return r;
             }
         }
-        let r = self.dispatcher.call(Caller::Remote(dev.role), cmd, args).await;
+        let r = self
+            .dispatcher
+            .call(Caller::Remote(dev.role), cmd, args)
+            .await;
         if cmd == ADD_LINKS_CMD {
             if let Ok(v) = &r {
                 self.links_added(&dev.name, v);

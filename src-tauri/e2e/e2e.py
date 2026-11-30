@@ -2,7 +2,11 @@
 """End-to-end drive of the built myDownloader app (debug build with embedded UI)
 against the local mock Rapidgator, under Xvfb + openbox, via WebKitWebDriver.
 
-usage: e2e.py <mode> where mode = keyring | nokeyring | clip | api | pages
+usage: e2e.py <mode> where mode = keyring | nokeyring | clip | api | pages | remote
+(remote: two app instances (separate HOME and data directories, one WebKitWebDriver each) and the
+ mock Rapidgator; one is the host, the other the controller; they pair over the loopback test bind
+ (debug builds only, MYDOWNLOADER_REMOTE_TEST_LOOPBACK=1) with the keys in files instead of the
+ keychain (MYDOWNLOADER_REMOTE_SECRETS_FILE); no relay, no tailnet, nothing leaves localhost)
 (api: backend commands, outage hold, Japanese text, opener permissions; no keychain)
 (pages: link-list pages, page watches and AI renaming against the local mock page server and
  mock AI providers (mock_server example prints MOCK_PAGES= and MOCK_AI=); commands are driven
@@ -44,7 +48,7 @@ def spawn(cmd, **kw):
 env = dict(os.environ, DISPLAY=DISPLAY, HOME=HOME, TAURI_WEBVIEW_AUTOMATION="true",
            PATH=BASE + "/bin:" + os.environ["PATH"], WEBKIT_DISABLE_COMPOSITING_MODE="1")
 env.pop("XDG_DATA_HOME", None)
-if MODE in ("nokeyring", "clip", "api", "pages"):
+if MODE in ("nokeyring", "clip", "api", "pages", "remote"):
     env.pop("DBUS_SESSION_BUS_ADDRESS", None)
 
 # fake xdg-open (records what the opener plugin asks for) and an app wrapper capturing stderr
@@ -67,6 +71,16 @@ print("mock api:", api, "pages:", pages_root, "ai:", ai_root)
 env["MYDOWNLOADER_API_BASE"] = api
 env["MYDOWNLOADER_AI_ANTHROPIC_BASE"] = ai_root
 manifest = {m["id"]: m for m in json.load(open(BASE + "/mock/manifest.json"))}
+if MODE == "remote":
+    # Two instances: each driver process hands its own environment to its app.
+    HOME2 = BASE + "/home2"; os.makedirs(HOME2)
+    DATA2 = HOME2 + "/.local/share/io.github.halz.mydownloader"
+    APPLOG2 = BASE + "/app2-stderr.log"
+    open(BASE + "/bin/app2", "w").write(f"#!/bin/sh\nexec {APP} \"$@\" 2>> {APPLOG2}\n")
+    os.chmod(BASE + "/bin/app2", 0o755)
+    env.update(MYDOWNLOADER_REMOTE_TEST_LOOPBACK="1", MYDOWNLOADER_REMOTE_SECRETS_FILE=BASE + "/secrets-host.json")
+    env2 = dict(env, HOME=HOME2, MYDOWNLOADER_REMOTE_SECRETS_FILE=BASE + "/secrets-ctl.json")
+    spawn(["WebKitWebDriver", "--port=4445"], env=env2, stdout=open(BASE + "/driver2.log", "w"), stderr=subprocess.STDOUT)
 spawn(["WebKitWebDriver", "--port=4444"], env=env, stdout=open(BASE + "/driver.log", "w"), stderr=subprocess.STDOUT)
 time.sleep(1)
 
@@ -108,9 +122,12 @@ def set_clip(text):
     p.stdin.write(text.encode()); p.stdin.close()
 
 class App:
+    def __init__(self, port=4444, wrapper="app"):
+        self.port, self.wrapper = port, wrapper
+
     def start(self):
-        self.w = WD()
-        self.w.start(BASE + "/bin/app")
+        self.w = WD(self.port)
+        self.w.start(BASE + "/bin/" + self.wrapper)
         w = self.w
         try:
             w.wait(lambda: w.js("return !!window.__TAURI_INTERNALS__ && !!document.querySelector('nav')"), 30, "UI")
@@ -578,8 +595,198 @@ def run_pages_mode(a, w):
     ok(key not in open(APPLOG).read(), "the AI key is not in the app's stderr log")
     print("page-side IPC errors:", a.errs())
 
+def run_remote_mode():
+    from http.client import HTTPConnection
+    host_app, ctl_app = App(4444, "app"), App(4445, "app2")
+    hw = host_app.start(); cw = ctl_app.start()
+    ok(hw.js("return location.protocol") == "tauri:", "two instances are running with the embedded UI")
+    ok(DATA != DATA2 and os.path.isdir(DATA) and os.path.isdir(DATA2), "each instance has its own data directory")
+    hw.invoke("login", email="test@example.com", password="secret", code=None, remember=False)
+    ok(hw.invoke("get_account")["loggedIn"], "the host is signed in to the (mock) Rapidgator account")
+    ok(not cw.invoke("get_account")["loggedIn"], "the controller is not: it only operates the host")
+
+    for w_, n in ((hw, "host"), (cw, "controller")):
+        info = w_.invoke("get_app_info")
+        ok(info == {"version": "0.3.0", "platform": "desktop", "canDownload": True}, f"{n}: get_app_info {info}")
+        cfg = w_.invoke("get_remote_config")
+        ok(cfg["enabled"] is False and cfg["listenPort"] == 47822 and cfg["extensionPort"] == 47821
+           and not cfg["extensionEnabled"] and len(cfg["deviceId"]) == 26, f"{n}: remote control is off by default, device id {cfg['deviceId']}")
+        ok(w_.invoke("get_remote_status")["state"] == "off", f"{n}: status off")
+    try:
+        hw.invoke("start_pairing", role="full"); ok(False, "start_pairing must fail while off")
+    except RuntimeError as e:
+        ok("off" in str(e), f"start_pairing while off: {e}")
+    hcfg = hw.invoke("get_remote_config"); ccfg = cw.invoke("get_remote_config")
+    ok(hcfg["deviceId"] != ccfg["deviceId"], "the two instances have different device keys")
+    try:
+        bad = dict(hcfg, listenPort=80); hw.invoke("set_remote_config", config=bad); ok(False, "port 80 must be refused")
+    except RuntimeError as e:
+        ok("1024" in str(e), f"out-of-range port refused: {e}")
+    try:
+        bad = dict(hcfg, extensionPort=hcfg["listenPort"]); hw.invoke("set_remote_config", config=bad); ok(False, "equal ports must be refused")
+    except RuntimeError as e:
+        ok("differ" in str(e), f"equal ports refused: {e}")
+
+    HP, CP, CE = 47931, 47933, 47934
+    hw.invoke("set_remote_config", config=dict(hcfg, enabled=True, listenPort=HP, extensionPort=47932, deviceName="E2E Host"))
+    cw.invoke("set_remote_config", config=dict(ccfg, enabled=True, listenPort=CP, extensionPort=CE, extensionEnabled=True, deviceName="E2E Controller"))
+    hw.wait(lambda: hw.invoke("get_remote_status")["state"] == "listening", 15, "host listening")
+    st = hw.invoke("get_remote_status")
+    ok(st["addresses"] == ["127.0.0.1"] and st["port"] == HP, f"host listens on the test address only: {st}")
+
+    # ---- pairing through the commands
+    offer = hw.invoke("start_pairing", role="full")
+    ok(offer["code"].startswith("mydl1:") and offer["role"] == "full", "start_pairing made an offer")
+    info = cw.invoke("inspect_pairing_code", code=offer["code"])
+    ok(info["hostName"] == "E2E Host" and info["port"] == HP and "token" not in info and "psk" not in info, f"inspect_pairing_code: {info}")
+    ok(hw.invoke("list_devices") == [], "inspecting a code pairs nothing")
+    rh = cw.invoke("pair_with_host", code=offer["code"], name="E2E Controller")
+    host_id = rh["id"]
+    ok(rh["name"] == "E2E Host" and rh["role"] == "full", f"pair_with_host: {rh}")
+    devs = hw.invoke("list_devices")
+    ok(len(devs) == 1 and devs[0]["name"] == "E2E Controller" and devs[0]["role"] == "full", f"the host lists the controller: {devs}")
+    try:
+        cw.invoke("pair_with_host", code=offer["code"], name="again"); ok(False, "a used code must be refused")
+    except RuntimeError as e:
+        ok("already used" in str(e) or "expired" in str(e), f"a used offer is refused: {e}")
+
+    # ---- add links on the host from the controller, with remote_invoke
+    cw.invoke("remote_attach", hostId=host_id)
+    text = "\n".join(f"https://rapidgator.net/file/{m['id']}/{m['name']}.html" for m in manifest.values())
+    text += "\nhttps://rapidgator.net/file/55555555555555555555555555555555/gone.rar.html"
+    dest = BASE + "/dest/remote"
+    r = cw.invoke("remote_invoke", hostId=host_id, cmd="add_links_text",
+                  args={"text": text, "destDir": dest, "packageName": "E2E remote", "sourceUrl": None})
+    ok(r == {"queued": 4, "skipped": 1, "deferred": False}, f"add_links_text on the host through the relay-less session: {r}")
+    ok(packages(cw) == [], "the controller itself downloads nothing")
+    hp = packages(hw)
+    ok(len(hp) == 1 and hp[0]["name"] == "E2E remote" and len(hp[0]["items"]) == 4, "the host has one package with the 4 online files")
+    rl = cw.invoke("remote_invoke", hostId=host_id, cmd="list_packages", args={})
+    ok([i["name"] for i in rl[0]["items"]] == [i["name"] for i in hp[0]["items"]], "list_packages through the session is the host's list")
+    gi = cw.invoke("remote_invoke", hostId=host_id, cmd="get_host_info", args=None)
+    ok(gi["name"] == "E2E Host" and gi["defaultDestDir"].endswith("Downloads"), f"get_host_info: {gi}")
+
+    # ---- pause an item remotely
+    big = "big-archive.bin"
+    hw.wait(lambda: item(hw, big)["state"] == "downloading" and item(hw, big)["downloaded"] > 0, 30, "big file downloading on the host")
+    bid = item(hw, big)["id"]
+    cw.invoke("remote_invoke", hostId=host_id, cmd="pause_items", args={"ids": [bid]})
+    hw.wait(lambda: item(hw, big)["state"] == "paused", 15, "paused on the host")
+    p1 = item(hw, big)["downloaded"]; time.sleep(1.5); p2 = item(hw, big)["downloaded"]
+    ok(p1 > 0 and p1 == p2, f"remotely paused: the host's byte counter is frozen at {p1}")
+    rl = cw.invoke("remote_invoke", hostId=host_id, cmd="list_packages", args={})
+    ok(next(i for i in rl[0]["items"] if i["name"] == big)["state"] == "paused", "the controller sees it paused")
+    cw.invoke("remote_invoke", hostId=host_id, cmd="start_items", args={"ids": [bid]})
+    hw.wait(lambda: item(hw, big)["state"] in ("downloading", "resolving", "queued"), 15, "resumed remotely")
+
+    # ---- what a remote device may never do
+    for cmd, args in (("login", {"email": "a@b.c", "password": "x", "code": None, "remember": False}),
+                      ("set_ai_key", {"provider": "anthropic", "key": "E2E-SECRET-KEY"}),
+                      ("get_remote_config", {}), ("start_pairing", {"role": "full"}), ("remote_invoke", {"hostId": host_id, "cmd": "list_packages", "args": {}})):
+        try:
+            cw.invoke("remote_invoke", hostId=host_id, cmd=cmd, args=args); ok(False, f"{cmd} must be refused")
+        except RuntimeError as e:
+            ok("not allowed from a remote device" in str(e), f"{cmd} refused: {e}")
+    ok(hw.invoke("get_ai_key_status") == {"anthropic": False, "openaiCompatible": False}, "the refused set_ai_key stored nothing on the host")
+
+    # ---- role change and revocation
+    did = devs[0]["id"]
+    hw.invoke("update_device", id=did, name="E2E Controller", role="addOnly")
+    time.sleep(1)
+    try:
+        cw.invoke("remote_invoke", hostId=host_id, cmd="list_packages", args={}); ok(False, "addOnly must not list packages")
+    except RuntimeError as e:
+        ok("only add links" in str(e), f"after the role change: {e}")
+    ok(cw.invoke("list_hosts")[0]["role"] == "addOnly", "the controller learned its new role")
+    hw.invoke("update_device", id=did, name="E2E Controller", role="full")
+    time.sleep(1)
+    cw.invoke("remote_invoke", hostId=host_id, cmd="list_packages", args={})
+    ok(True, "full again")
+
+    # ---- browser extension endpoint on the controller; links go to the host
+    ec = cw.invoke("start_extension_pairing")
+    ok(len(ec["code"]) == 8, "extension pairing code has 8 characters")
+    def req(method, path, headers, body=None, port=CE, host=None):
+        c = HTTPConnection("127.0.0.1", port, timeout=10)
+        h = {"Host": host or f"127.0.0.1:{port}", **headers}
+        c.putrequest(method, path, skip_host=True); 
+        for k, v in h.items(): c.putheader(k, v)
+        data = json.dumps(body).encode() if body is not None else None
+        if data is not None: c.putheader("Content-Length", str(len(data)))
+        c.endheaders(data); r = c.getresponse(); b = r.read().decode()
+        return r.status, b
+    EXT = "chrome-extension://e2eextensionid"
+    J = {"Content-Type": "application/json"}
+    st, b = req("POST", "/v1/pair", {**J, "Origin": "https://evil.example"}, {"code": ec["code"], "name": "Chrome"})
+    ok(st == 403, "extension pairing from a web origin is refused")
+    st, b = req("POST", "/v1/pair", {**J, "Origin": EXT}, {"code": ec["code"], "name": "Chrome"}, host="evil.example")
+    ok(st == 403, "extension pairing with a wrong Host is refused")
+    st, b = req("POST", "/v1/pair", {**J, "Origin": EXT}, {"code": ec["code"], "name": "Chrome"})
+    ok(st == 200, "extension paired with the code")
+    tok = json.loads(b)["token"]
+    A = {**J, "Origin": EXT, "Authorization": "Bearer " + tok}
+    st, b = req("POST", "/v1/pair", {**J, "Origin": EXT}, {"code": ec["code"], "name": "Chrome"})
+    ok(st == 403, "the code works once")
+    st, b = req("GET", "/v1/targets", {**A, "Origin": "moz-extension://other"})
+    ok(st == 403, "the token is bound to the origin it was paired from")
+    st, b = req("GET", "/v1/targets", A)
+    tg = json.loads(b)
+    ok(st == 200 and tg[0]["id"] == "local" and tg[1]["id"] == host_id and tg[1]["online"], f"targets: {tg}")
+    n0 = sum(len(p["items"]) for p in packages(hw))
+    st, b = req("POST", "/v1/links", A, {"target": host_id, "text": "https://rapidgator.net/file/44444444444444444444444444444444/notes.txt.html", "sourceUrl": "https://example.com/post"})
+    res = json.loads(b)
+    ok(st == 200 and res["queued"] + res["skipped"] == 1, f"extension -> controller -> host links: {res}")
+    exts = cw.invoke("list_extensions")
+    ok(len(exts) == 1 and exts[0]["origin"] == EXT and exts[0]["name"] == "Chrome", f"list_extensions: {exts}")
+    cw.invoke("revoke_extension", id=exts[0]["id"])
+    st, b = req("GET", "/v1/targets", A)
+    ok(st == 403, "a revoked extension is refused at once")
+
+    # ---- links for a host that is not reachable are kept and added when it is back
+    hcfg = hw.invoke("get_remote_config")
+    hw.invoke("set_remote_config", config=dict(hcfg, enabled=False))
+    ok(hw.invoke("get_remote_status")["state"] == "off", "host stopped listening")
+    new_id = "66666666666666666666666666666667"
+    http("POST", f"{api.rsplit('/api/v2', 1)[0]}/ctl/addfile/{new_id}/Kept%20Tale.txt", b"kept-link-bytes" * 100)
+    link2 = f"https://rapidgator.net/file/{new_id}/Kept%20Tale.txt.html"
+    r = cw.invoke("remote_invoke", hostId=host_id, cmd="add_links_text",
+                  args={"text": link2, "destDir": BASE + "/dest/kept", "packageName": "kept", "sourceUrl": None})
+    ok(r == {"queued": 0, "skipped": 0, "deferred": True}, f"deferred while the host is away: {r}")
+    ok(cw.invoke("list_hosts")[0]["pendingLinks"] == 1, "one kept request on the controller")
+    hw.invoke("set_remote_config", config=dict(hcfg, enabled=True))
+    hw.wait(lambda: any(p["name"] == "kept" for p in packages(hw)), 40, "the kept links arrive when the host is back")
+    cw.wait(lambda: cw.invoke("list_hosts")[0]["pendingLinks"] == 0, 15, "the kept request is cleared")
+    ok(sum(1 for p in packages(hw) if p["name"] == "kept") == 1, "added exactly once")
+    hw.wait(lambda: item(hw, "Kept Tale.txt")["state"] == "completed", 30, "the kept link was downloaded by the host")
+
+    # ---- revocation
+    hw.invoke("revoke_device", id=did)
+    time.sleep(1)
+    try:
+        cw.invoke("remote_invoke", hostId=host_id, cmd="list_packages", args={}); ok(False, "revoked controller must fail")
+    except RuntimeError as e:
+        ok(True, f"revoked controller refused: {str(e)[:80]}")
+    ok(hw.invoke("list_devices") == [], "the host's device list is empty")
+    cw.invoke("forget_host", hostId=host_id)
+    ok(cw.invoke("list_hosts") == [], "the controller forgot the host")
+
+    # ---- nothing secret on disk or in logs
+    secrets = json.load(open(BASE + "/secrets-ctl.json"))
+    ok(secrets["privateKey"] and secrets["accessTokens"] == {}, "the controller's key file holds its key; the forgotten host's token is gone")
+    code_body = offer["code"][len("mydl1:"):]
+    psk_token = json.loads(__import__("base64").urlsafe_b64decode(code_body + "=" * (-len(code_body) % 4)))
+    needles = [offer["code"], psk_token["psk"], psk_token["token"], tok, secrets["privateKey"], json.load(open(BASE + "/secrets-host.json"))["privateKey"]]
+    for needle in needles:
+        hits = subprocess.run(["grep", "-rIlF", "-e", needle, DATA, DATA2, BASE + "/app-stderr.log", BASE + "/app2-stderr.log"],
+                              capture_output=True, text=True).stdout.strip()
+        ok(hits == "", f"secret {needle[:6]}... appears in no data directory or app log")
+    print("host IPC errors:", host_app.errs(), "controller IPC errors:", ctl_app.errs())
+
 # ===================================================================== run
 try:
+    if MODE == "remote":
+        run_remote_mode()
+        print("REMOTE PASS", sum(1 for r in results if r[0]), "checks"); raise SystemExit(0)
     a = App(); w = a.start()
     if MODE == "clip":
         login(w, "secret"); w.wait(lambda: not w.find_all(css="[role=dialog]"), 15, "login closed")
@@ -786,6 +993,8 @@ try:
 finally:
     err = open(APPLOG).read() if os.path.exists(APPLOG) else ""
     open(OUT + "/app-stderr.log", "w").write(err)
+    if MODE == "remote" and os.path.exists(BASE + "/app2-stderr.log"):
+        open(OUT + "/app2-stderr.log", "w").write(open(BASE + "/app2-stderr.log").read())
     for p in procs:
         try: p.terminate()
         except Exception: pass

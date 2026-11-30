@@ -63,7 +63,9 @@ pub fn device_id(public: &[u8]) -> String {
 }
 
 pub fn is_device_id(s: &str) -> bool {
-    s.len() == 26 && s.bytes().all(|c| c.is_ascii_lowercase() || (b'2'..=b'7').contains(&c))
+    s.len() == 26
+        && s.bytes()
+            .all(|c| c.is_ascii_lowercase() || (b'2'..=b'7').contains(&c))
 }
 
 #[cfg(test)]

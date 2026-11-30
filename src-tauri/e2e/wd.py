@@ -32,10 +32,10 @@ class WD:
     def ajs(self, script, *args):
         return self._req("POST", self.s("/execute/async"), {"script": script, "args": list(args)})
 
-    def invoke(self, cmd, **a):
+    def invoke(self, _command, **a):
         """Call a real Tauri command from the page."""
         r = self.ajs("const [c,a,done]=[arguments[0],arguments[1],arguments[arguments.length-1]];"
-                     "window.__TAURI_INTERNALS__.invoke(c,a).then(v=>done({ok:v}),e=>done({err:String(e)}));", cmd, a)
+                     "window.__TAURI_INTERNALS__.invoke(c,a).then(v=>done({ok:v}),e=>done({err:String(e)}));", _command, a)
         if "err" in r:
             raise RuntimeError(r["err"])
         return r["ok"]

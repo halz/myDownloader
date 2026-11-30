@@ -66,13 +66,19 @@ impl Identity {
     }
 
     pub fn access_token(&self, host_id: &str) -> Option<String> {
-        self.secrets.lock().unwrap().access_tokens.get(host_id).cloned()
+        self.secrets
+            .lock()
+            .unwrap()
+            .access_tokens
+            .get(host_id)
+            .cloned()
     }
 
     pub fn set_access_token(&self, host_id: &str, token: &str) -> Result<(), String> {
         let mut s = self.secrets.lock().unwrap();
         let mut next = s.clone();
-        next.access_tokens.insert(host_id.to_string(), token.to_string());
+        next.access_tokens
+            .insert(host_id.to_string(), token.to_string());
         self.store.save(&next)?;
         *s = next;
         Ok(())
