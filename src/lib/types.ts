@@ -784,7 +784,8 @@ export interface RemoteHost {
    * Why the last attempt to deliver the kept requests failed, or why some
    * were dropped (the PC refused this device, a request expired after 7
    * days, or the PC kept failing it); null when there is nothing to report.
-   * Cleared when a delivery succeeds or the user dismisses it.
+   * It reports lost links, so it stays until the user dismisses it
+   * (`dismiss_pending_error`); a later successful delivery does not clear it.
    */
   pendingError: string | null;
 }

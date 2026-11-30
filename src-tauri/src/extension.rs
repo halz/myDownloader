@@ -205,17 +205,23 @@ impl Extension {
             }
             delay
         };
-        // Wrong: one at a time, each held back.
-        if self
+        // Wrong: one at a time, each held back. The counter is given back by
+        // a guard, so a client that disconnects while held (the handler is
+        // dropped mid-sleep) does not leave a slot taken for good.
+        struct Slot<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for Slot<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let before = self
             .waiting
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            < MAX_WAITING_WRONG
-        {
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _slot = Slot(&self.waiting);
+        if before < MAX_WAITING_WRONG {
             let _one = self.gate.lock().await;
             tokio::time::sleep(delay).await;
         }
-        self.waiting
-            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         false
     }
 

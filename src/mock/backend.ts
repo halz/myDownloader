@@ -1346,7 +1346,6 @@ async function addLinksText(a: Commands['add_links_text']['args']): Promise<AddL
 
 function flushQueued(h: PairedPc) {
   const jobs = h.queued.splice(0);
-  h.pendingError = null; // a delivery clears the notice
   for (const j of jobs) void runOnPc(h, 'add_links_text', j.args).catch(() => {});
   emit('remote:hosts', null);
 }

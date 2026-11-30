@@ -1056,7 +1056,6 @@ async fn deliver_pass(inner: &Arc<Inner>) {
         // What was dropped in this pass (the user is told) and whether
         // anything was delivered.
         let mut dropped: Vec<String> = vec![];
-        let mut delivered = false;
         // Expired: dropped, and the user is told.
         let mut expired = 0usize;
         let mut live: Vec<PendingRecord> = vec![];
@@ -1113,7 +1112,6 @@ async fn deliver_pass(inner: &Arc<Inner>) {
                             Ok(_) => {
                                 let _ = inner.store.remove_pending(&host.id, &p.request_id);
                                 inner.retries.lock().unwrap().remove(&key);
-                                delivered = true;
                                 changed = true;
                             }
                             // The PC answered with an error: kept, tried
@@ -1164,13 +1162,11 @@ async fn deliver_pass(inner: &Arc<Inner>) {
                 Err(_) => {}
             }
         }
-        // What was dropped is told after what was delivered, so a delivery
-        // in the same pass does not wipe the reason; with nothing dropped, a
-        // delivery clears the error.
+        // `pendingError` only ever reports links that were dropped, so it
+        // stays until the user dismisses it: a later successful delivery
+        // must not hide that something was lost.
         if !dropped.is_empty() {
             inner.set_pending_error(&host.id, Some(dropped.join("; ")));
-        } else if delivered {
-            inner.set_pending_error(&host.id, None);
         }
         if changed {
             inner.notify.emit("remote:hosts", Value::Null);

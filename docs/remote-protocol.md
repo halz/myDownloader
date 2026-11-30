@@ -225,10 +225,7 @@ closes the socket. Such events are logged as counts only.
 - When the host answers a kept request with an error, the request stays and
   is tried again after 1 min, then 2 min, doubling up to 1 h. After the
   fifth failed delivery it is dropped and `RemoteHost.pendingError` is set
-  to the host's error text. A delivery that succeeds clears the error, unless
-  something was dropped in the same pass: the reason of a drop is set after
-  the deliveries and stays until the next clean pass or until it is
-  dismissed.
+  to the host's error text.
 - A kept request older than 7 days is dropped, and `pendingError` says how
   many links were dropped ("N links could not be delivered within 7 days and were dropped").
 - When the host refuses this device (the upgrade is answered with 401), the
@@ -236,9 +233,9 @@ closes the socket. Such events are logged as counts only.
   accepts this device.
 - Kept rows whose args cannot be read are deleted and not counted.
 - `RemoteHost.pendingLinks` is the number kept for that host.
-  `pendingError` stays until a delivery succeeds or the user dismisses it
-  (`dismiss_pending_error`); every change of it is announced with
-  `remote:hosts`.
+  `pendingError` only reports links that were dropped, so it stays until the
+  user dismisses it (`dismiss_pending_error`); a later successful delivery
+  does not clear it. Every change of it is announced with `remote:hosts`.
 - **Request ids on the host.** At most 1000 per controller (the oldest are
   forgotten first), held under a lock per controller, and deleted when the
   controller is revoked, also when a request of it finishes afterwards.

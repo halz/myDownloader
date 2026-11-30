@@ -922,7 +922,7 @@ async fn a_delivery_in_the_same_pass_does_not_wipe_the_reason_something_was_drop
         c.ctl.list_hosts().unwrap()[0].pending_error.as_deref(),
         Some("host says no")
     );
-    // A later clean delivery does clear it.
+    // A later clean delivery does not hide it: only dismissing clears it.
     c.ctl
         .invoke(
             &h.id(),
@@ -945,10 +945,13 @@ async fn a_delivery_in_the_same_pass_does_not_wipe_the_reason_something_was_drop
         c.ctl.list_hosts().unwrap()[0].pending_links == 0
     })
     .await;
-    wait_until("cleared", || {
-        c.ctl.list_hosts().unwrap()[0].pending_error.is_none()
-    })
-    .await;
+    assert_eq!(
+        c.ctl.list_hosts().unwrap()[0].pending_error.as_deref(),
+        Some("host says no"),
+        "a later delivery keeps the notice of what was dropped"
+    );
+    c.ctl.dismiss_pending_error(&h.id());
+    assert_eq!(c.ctl.list_hosts().unwrap()[0].pending_error, None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
