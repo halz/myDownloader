@@ -78,6 +78,8 @@ pub const COMMANDS: &[&str] = &[
     "list_hosts",
     "pair_with_host",
     "forget_host",
+    "inspect_pairing_code",
+    "remote_attach",
     "remote_invoke",
     "add_links_text",
     "get_host_info",
@@ -194,7 +196,7 @@ impl Ctx {
     /// requests.
     pub async fn dispatch(&self, caller: Caller, cmd: &str, args: Value) -> R<Value> {
         if let Caller::Remote(role) = caller {
-            let _ = role;
+            policy::check(role, cmd, is_command).map_err(str::to_string)?;
         }
         let ctx = self.clone();
         let cmd = cmd.to_string();
@@ -525,6 +527,23 @@ impl Ctx {
                 }
                 let a: A = de(cmd, args)?;
                 ok(self.remote.forget_host(&a.host_id)?)
+            }
+            "inspect_pairing_code" => {
+                #[derive(Deserialize)]
+                struct A {
+                    code: String,
+                }
+                let a: A = de(cmd, args)?;
+                ok(self.remote.inspect_pairing_code(&a.code)?)
+            }
+            "remote_attach" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct A {
+                    host_id: Option<String>,
+                }
+                let a: A = de(cmd, args)?;
+                ok(self.remote.attach(a.host_id.as_deref()).await?)
             }
             "remote_invoke" => {
                 #[derive(Deserialize)]

@@ -336,10 +336,11 @@ impl Host {
 
     // ----------------------------------------------------------- events
 
-    /// Offers one event of this PC to the attached sessions. `remote:*` and
-    /// `share:*` are never forwarded.
+    /// Offers one event of this PC to the attached sessions. `remote:*`,
+    /// `share:*` and `clipboard:links` (this PC's clipboard) are never
+    /// forwarded.
     pub fn publish_event(&self, name: &str, payload: &Value) {
-        if name.starts_with("remote:") || name.starts_with("share:") {
+        if name.starts_with("remote:") || name.starts_with("share:") || name == "clipboard:links" {
             return;
         }
         let _ = self.inner.events.send((name.to_string(), payload.clone()));
@@ -797,7 +798,7 @@ async fn run_conn(
                         let plain = match s.open(body) {
                             Ok(Some(p)) => p,
                             Ok(None) => continue,
-                            Err(_) => { close_code = Some(wire::CLOSE_BAD_MESSAGE); break 'conn }
+                            Err(_) => continue,
                         };
                         let Some(app) = App::from_bytes(&plain) else {
                             close_code = Some(wire::CLOSE_BAD_MESSAGE);
@@ -822,8 +823,11 @@ async fn run_conn(
                                 }
                             }
                             App::Attach { on } => {
-                                attached = on;
-                                ev_rx = on.then(|| inner.events.subscribe());
+                                // Events are for a controller that may do
+                                // everything; an add-only one gets none.
+                                let full = matches!(inner.store.device(id), Ok(Some(d)) if d.role == Role::Full);
+                                attached = on && full;
+                                ev_rx = attached.then(|| inner.events.subscribe());
                             }
                             App::Ping if !send_app(&mut sink, s, &App::Pong).await => break 'conn,
                             // A controller sends nothing else.

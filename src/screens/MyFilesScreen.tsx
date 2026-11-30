@@ -8,8 +8,6 @@ import { useT } from '../lib/i18n';
 import { derivePackageName } from '../lib/names';
 import { useApp } from '../lib/store';
 import { useUi } from '../lib/ui';
-import { RemoteUnavailable } from '../components/RemoteViews';
-import { useIsRemote } from '../lib/remote';
 import type { FolderListing, RemoteFile, SortColumn, SortDirection } from '../lib/types';
 
 interface Crumb {
@@ -17,15 +15,7 @@ interface Crumb {
   name: string;
 }
 
-/** Browsing the Rapidgator folders is a command a remote device may not call (`browse_folder`). */
 export function MyFilesScreen() {
-  const t = useT();
-  const remote = useIsRemote();
-  if (remote) return <RemoteUnavailable title={t('remote.files.title')} body={t('remote.files.body')} />;
-  return <LocalFilesScreen />;
-}
-
-function LocalFilesScreen() {
   const t = useT();
   const account = useApp((s) => s.account);
   const [path, setPath] = useState<Crumb[]>([{ id: null, name: '' }]);

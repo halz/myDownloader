@@ -204,6 +204,15 @@ export async function loadTargetData(): Promise<void> {
   ]);
 }
 
+/** Tells the backend which PC the screens operate, so only its events are forwarded (null: this PC). */
+async function attach(hostId: Target): Promise<void> {
+  try {
+    await invoke('remote_attach', { hostId });
+  } catch (e) {
+    toastError(e);
+  }
+}
+
 /**
  * Makes `id` (a host id, or null for this PC) the PC every screen shows and
  * operates. Pending answers of the previous target are dropped by the
@@ -212,6 +221,7 @@ export async function loadTargetData(): Promise<void> {
 export async function switchTarget(id: Target): Promise<void> {
   if (id === getTarget()) return;
   await setTarget(id);
+  await attach(id);
   useApp.getState().resetTarget();
   useUi.getState().closeAll();
   useRemote.setState({ target: id, epoch: targetEpoch() });
@@ -241,6 +251,24 @@ export async function sendLinks(dest: Target, args: { text: string; destDir: str
   } catch (e) {
     useUi.getState().toast('error', errorMessage(e));
     return false;
+  }
+}
+
+export interface CodeInfo {
+  hostName: string;
+  role: 'full' | 'addOnly';
+  expiresAt: number;
+}
+
+/** Reads a pasted code without using it: what it pairs with, or the text to show (malformed, expired). */
+export async function inspectCode(code: string): Promise<{ info: CodeInfo } | { error: string }> {
+  const clean = cleanPairingCode(code);
+  if (!looksLikePairingCode(clean)) return { error: tr('remote.pair.badCode') };
+  try {
+    const r = await invoke('inspect_pairing_code', { code: clean });
+    return { info: { hostName: r.hostName, role: r.role, expiresAt: r.expiresAt } };
+  } catch (e) {
+    return { error: errorMessage(e) };
   }
 }
 
@@ -323,6 +351,7 @@ export async function initApp(): Promise<() => void> {
 
   if (first !== null) {
     await setTarget(first);
+    await attach(first);
     useRemote.setState({ target: first, epoch: targetEpoch() });
   }
   await loadTargetData();

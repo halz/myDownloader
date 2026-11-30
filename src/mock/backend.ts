@@ -66,9 +66,12 @@ export function mockListen<K extends keyof Events>(name: K, cb: (p: Events[K]) =
 
 /** While a command runs on a paired PC's state, its events leave as `remote:event` of that PC. */
 let activeHost: string | null = null;
+/** The PC the screens operate (`remote_attach`); only its events are forwarded. */
+let attachedHost: string | null = null;
 
 function emit<K extends keyof Events>(name: K, payload: Events[K]) {
   if (activeHost && !name.startsWith('remote:') && name !== 'share:received') {
+    if (activeHost !== attachedHost) return; // only the attached PC's events are forwarded
     const ev = { hostId: activeHost, name, payload: structuredClone(payload) };
     listeners.get('remote:event')?.forEach((h) => h(ev));
     return;
@@ -1346,7 +1349,40 @@ function flushQueued(h: PairedPc) {
   emit('remote:hosts', null);
 }
 
+interface Offer {
+  host: string;
+  hostName: string;
+  addresses: string[];
+  port: number;
+  token: string;
+  role: DeviceRole;
+  exp: number;
+}
+/** Reads a mock offer; rejects garbage and expired codes with the PC's wording. Never returns more than needed. */
+function parseOffer(code: string): Offer {
+  let o: Partial<Offer> & { v?: number };
+  try {
+    if (!code.startsWith('mydl1:')) throw new Error('scheme');
+    o = JSON.parse(new TextDecoder().decode(fromB64url(code.slice(6))));
+  } catch {
+    throw 'The pairing code is not valid';
+  }
+  if (o.v !== 1 || !o.host || !o.token || !o.hostName || !Array.isArray(o.addresses) || o.addresses.length === 0 || (o.role !== 'full' && o.role !== 'addOnly'))
+    throw 'The pairing code is not valid';
+  if (typeof o.exp !== 'number' || o.exp <= now()) throw 'This pairing code has expired. Make a new one on the PC.';
+  return o as Offer;
+}
+
 const remoteImpl = {
+  inspect_pairing_code: ({ code }: { code: string }) => {
+    const o = parseOffer(code);
+    return { hostName: o.hostName, hostId: o.host, role: o.role, addresses: [...o.addresses], port: o.port ?? 0, expiresAt: o.exp };
+  },
+  remote_attach: ({ hostId }: { hostId: string | null }) => {
+    if (hostId !== null) pcById(hostId);
+    attachedHost = hostId;
+    return null;
+  },
   get_app_info: (): AppInfo => ({ version: '0.3.0', platform: android ? 'android' : 'desktop', canDownload: !android }),
   get_remote_config: (): RemoteConfig => ({ ...remoteCfg }),
   set_remote_config: ({ config }: { config: RemoteConfig }): RemoteConfig => {
@@ -1398,16 +1434,7 @@ const remoteImpl = {
   pair_with_host: async ({ code, name }: { code: string; name: string }): Promise<RemoteHost> => {
     await sleep(600);
     if (!name.trim()) throw 'The device name is empty';
-    let o: { v?: number; host?: string; hostName?: string; addresses?: string[]; port?: number; token?: string; role?: DeviceRole; exp?: number };
-    try {
-      if (!code.startsWith('mydl1:')) throw new Error('scheme');
-      o = JSON.parse(new TextDecoder().decode(fromB64url(code.slice(6))));
-    } catch {
-      throw 'The pairing code is not valid';
-    }
-    if (o.v !== 1 || !o.host || !o.token || !o.hostName || !Array.isArray(o.addresses) || o.addresses.length === 0 || (o.role !== 'full' && o.role !== 'addOnly'))
-      throw 'The pairing code is not valid';
-    if (typeof o.exp !== 'number' || o.exp <= now()) throw 'This pairing code has expired. Make a new one on the PC.';
+    const o = parseOffer(code);
     if (usedTokens.has(o.token)) throw 'This pairing code was already used. Make a new one on the PC.';
     if (/unreachable/i.test(o.hostName)) throw `Could not reach the PC at ${o.addresses[0]}:${o.port ?? 0}. Check that Tailscale is running on both devices.`;
     usedTokens.add(o.token);
@@ -1805,6 +1832,8 @@ declare global {
       linksArrived: (from: string, queued: number, skipped: number) => void;
       /** The open pairing offer, for tests that need its code. */
       offer: () => PairingOffer | null;
+      /** The PC whose events are forwarded now (`remote_attach`). */
+      attached: () => string | null;
       /** Ids of the paired PCs, in list order. */
       hostIds: () => string[];
       /** Forces an item's AI state (for tests). */
@@ -1861,6 +1890,7 @@ if (typeof window !== 'undefined') {
     linksArrived: (from, queued, skipped) => emit('remote:links-added', { from, queued, skipped }),
     offer: () => (offer ? { code: offer.code, role: offer.role, expiresAt: offer.expiresAt } : null),
     hostIds: () => pcs.map((h) => h.id),
+    attached: () => attachedHost,
     aiSet: (id, state, error = null) => {
       for (const p of packages) for (const it of p.items) if (it.id === id) ((it.aiState = state), (it.aiError = error));
       emit('downloads:changed', null);

@@ -73,6 +73,32 @@ impl std::fmt::Debug for ParsedOffer {
     }
 }
 
+/// What a code says, without its secrets (`inspect_pairing_code`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfferInfo {
+    pub host_name: String,
+    pub host_id: String,
+    pub role: Role,
+    pub addresses: Vec<String>,
+    pub port: u16,
+    pub expires_at: i64,
+}
+
+/// Reads an offer for display: the same checks as pairing, nothing is
+/// contacted and the token and PSK are not part of the answer.
+pub fn inspect(text: &str, now: i64, tuning: &Tuning) -> Result<OfferInfo, String> {
+    let p = parse(text, now, tuning)?;
+    Ok(OfferInfo {
+        host_name: p.host_name.clone(),
+        host_id: p.host_id.clone(),
+        role: p.role,
+        addresses: p.addresses.iter().map(|a| a.to_string()).collect(),
+        port: p.port,
+        expires_at: p.exp,
+    })
+}
+
 const BAD: &str = "This pairing code is not valid";
 
 /// Parses and checks an offer: scheme and version, shape, expiry, that every

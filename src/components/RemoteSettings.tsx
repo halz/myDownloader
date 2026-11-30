@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ConfirmDialog, Icon, Spinner } from './common';
 import { PairingDialog } from './PairingDialog';
+import { PairActions, usePairFlow } from './PairFlow';
 import { Group, Row, WideRow } from './SettingsParts';
 import { HostBadges } from './TargetSwitcher';
-import { pairWithHost, refreshHosts, switchTarget } from '../lib/actions';
+import { refreshHosts, switchTarget } from '../lib/actions';
 import { formatDate } from '../lib/format';
 import { useT } from '../lib/i18n';
 import { invoke, listen, errorMessage } from '../lib/ipc';
@@ -371,21 +372,10 @@ function HostsGroup({ cfg }: { cfg: RemoteConfig }) {
   const toast = useUi((s) => s.toast);
   const hosts = useRemote((s) => s.hosts);
   const [forgetting, setForgetting] = useState<string | null>(null);
-  const [code, setCode] = useState('');
-  const [name, setName] = useState(cfg.deviceName);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const time = useTimeLabel();
+  const f = usePairFlow(cfg.deviceName);
+  const { code, setCode, name, setName, error } = f;
   const forget = hosts?.find((h) => h.id === forgetting) ?? null;
-
-  const add = async () => {
-    setBusy(true);
-    setError(null);
-    const err = await pairWithHost(code, name);
-    setBusy(false);
-    if (err) setError(err);
-    else setCode(''); // the code is a secret: do not keep it
-  };
 
   return (
     <Group title={t('remote.hosts.group')} id="remote-hosts">
@@ -430,12 +420,7 @@ function HostsGroup({ cfg }: { cfg: RemoteConfig }) {
             {error}
           </div>
         )}
-        <div className="flex justify-end">
-          <button className="btn btn-primary" disabled={busy || !code.trim() || !deviceNameValid(name)} onClick={() => void add()} data-testid="host-add">
-            {busy ? <Spinner /> : <Icon name="plus" size={14} />}
-            {t('remote.addPc')}
-          </button>
-        </div>
+        <PairActions f={f} nameOk={deviceNameValid(name)} testPrefix="host" />
       </div>
       {forget && (
         <ConfirmDialog

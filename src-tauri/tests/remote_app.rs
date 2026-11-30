@@ -191,7 +191,8 @@ async fn a_real_command_runs_on_the_host_through_a_remote_session() {
     assert_eq!(info["name"], json!("Desk PC"));
     assert_eq!(info["defaultDestDir"], json!(host.env.dest_str()));
 
-    // Events of the host reach the screen that operates it.
+    // Events of the host reach the screen that operates it, once attached.
+    ctl.cmd("remote_attach", json!({"hostId": host_id})).await.unwrap();
     host.env.mock.state.add_file("9003", "Moon Garden 第03巻.zip", payload(3000, 3));
     host.cmd("add_package", json!({"name": "x", "destDir": host.env.dest_str(), "password": null,
         "links": [{"url": link("9003", "c"), "fileId": "9003", "name": "Moon Garden 第03巻.zip", "size": 3000}],
@@ -247,6 +248,54 @@ async fn the_dispatcher_refuses_remote_callers_a_second_time() {
     // Nothing was changed by the refused calls.
     assert!(host.env.core.get_account().logged_in);
     assert_eq!(host.env.core.get_ai_key_status(), AiKeyStatus { anthropic: false, openai_compatible: false });
+}
+
+#[tokio::test]
+async fn my_files_may_be_browsed_remotely_but_not_by_an_add_only_controller() {
+    let host = app(true).await;
+    let r = host.ctx.dispatch(Caller::Remote(Role::Full), "browse_folder",
+        json!({"folderId": null, "page": 1, "sortColumn": "name", "sortDirection": "asc"})).await;
+    // (whatever the engine answers, it was not refused as a remote call)
+    if let Err(e) = r {
+        assert_ne!(e, MSG_NOT_ALLOWED);
+        assert_ne!(e, MSG_ADD_ONLY);
+    }
+    let e = host.ctx.dispatch(Caller::Remote(Role::AddOnly), "browse_folder", json!({})).await.unwrap_err();
+    assert_eq!(e, MSG_ADD_ONLY);
+}
+
+#[tokio::test]
+async fn inspect_pairing_code_and_remote_attach_work_without_secrets() {
+    let host = app(true).await;
+    let ctl = app(false).await;
+    host.turn_on(false).await;
+    let offer = host.cmd("start_pairing", json!({"role": "addOnly"})).await.unwrap();
+    // Controller side, even before it is switched on: nothing is contacted.
+    let info = ctl.cmd("inspect_pairing_code", json!({"code": offer["code"]})).await.unwrap();
+    assert_eq!(info["hostName"], json!("Desk PC"));
+    assert_eq!(info["role"], json!("addOnly"));
+    assert_eq!(info["addresses"], json!(["127.0.0.1"]));
+    assert_eq!(info["expiresAt"], offer["expiresAt"]);
+    assert_eq!(info["hostId"].as_str().unwrap().len(), 26);
+    let shown = info.to_string();
+    let raw = String::from_utf8(
+        mydownloader_remote::util::unb64(offer["code"].as_str().unwrap().strip_prefix("mydl1:").unwrap()).unwrap(),
+    )
+    .unwrap();
+    let j: Value = serde_json::from_str(&raw).unwrap();
+    assert!(!shown.contains(j["token"].as_str().unwrap()) && !shown.contains(j["psk"].as_str().unwrap()));
+    assert!(!info.as_object().unwrap().contains_key("token") && !info.as_object().unwrap().contains_key("psk"));
+    assert!(host.cmd("list_devices", json!({})).await.unwrap().as_array().unwrap().is_empty());
+    assert!(ctl.cmd("inspect_pairing_code", json!({"code": "mydl1:garbage"})).await.is_err());
+    // Both are local-only.
+    for cmd in ["inspect_pairing_code", "remote_attach"] {
+        let e = host.ctx.dispatch(Caller::Remote(Role::Full), cmd, json!({})).await.unwrap_err();
+        assert_eq!(e, MSG_NOT_ALLOWED, "{cmd}");
+    }
+    // Attach: unknown host is an error, null is fine.
+    ctl.turn_on(false).await;
+    assert!(ctl.cmd("remote_attach", json!({"hostId": "nobody"})).await.is_err());
+    ctl.cmd("remote_attach", json!({"hostId": null})).await.unwrap();
 }
 
 #[tokio::test]
@@ -504,8 +553,15 @@ async fn a_pairing_code_works_once_and_five_wrong_ones_end_it() {
         let h = hdrs(port, CHROME, None);
         async move { http(port, "POST", "/v1/pair", &h, Some(json!({"code": code, "name": "Chrome"}).to_string().as_bytes())).await }
     };
-    // Once.
+    // A web page cannot pair, even with the right code; the code survives.
     let code = a.cmd("start_extension_pairing", json!({})).await.unwrap()["code"].as_str().unwrap().to_string();
+    for o in ["https://example.com", "null", "http://localhost:1"] {
+        let r = http(port, "POST", "/v1/pair", &hdrs(port, o, None),
+            Some(json!({"code": code, "name": "Web"}).to_string().as_bytes())).await;
+        assert_eq!(r.status, 403, "{o}");
+    }
+    assert!(a.cmd("list_extensions", json!({})).await.unwrap().as_array().unwrap().is_empty());
+    // Once.
     assert_eq!(pair(code.clone()).await.status, 200);
     assert_eq!(pair(code.clone()).await.status, 403, "used");
     assert_eq!(a.cmd("list_extensions", json!({})).await.unwrap().as_array().unwrap().len(), 1);

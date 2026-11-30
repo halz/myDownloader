@@ -42,6 +42,7 @@ pub struct RemoteApp {
     parts: Result<Parts, String>,
     cfg: Mutex<RemoteConfigRow>,
     pub ext: Arc<Extension>,
+    tuning: Tuning,
     /// Applying a config is one step at a time.
     apply_lock: tokio::sync::Mutex<()>,
 }
@@ -94,6 +95,7 @@ impl RemoteApp {
         } else {
             cfg.device_name.clone()
         };
+        let tuning_copy = tuning.clone();
         let parts = Identity::load_or_create(secrets).map(|identity| {
             let identity = Arc::new(identity);
             let host = Host::new(
@@ -121,6 +123,7 @@ impl RemoteApp {
         });
         Arc::new(RemoteApp {
             ext: Extension::new(db.clone(), ext_backend),
+            tuning: tuning_copy,
             db,
             parts,
             cfg: Mutex::new(cfg),
@@ -288,6 +291,16 @@ impl RemoteApp {
 
     pub fn forget_host(&self, id: &str) -> R<()> {
         self.parts()?.controller.forget_host(id)
+    }
+
+    /// Reads a pairing code for display; nothing is contacted.
+    pub fn inspect_pairing_code(&self, code: &str) -> R<mydownloader_remote::offer::OfferInfo> {
+        mydownloader_remote::offer::inspect(code, mydownloader_remote::util::now(), &self.tuning)
+    }
+
+    /// Which host this device's screens operate (`None`: this PC).
+    pub async fn attach(&self, host_id: Option<&str>) -> R<()> {
+        self.parts()?.controller.attach(host_id).await
     }
 
     pub async fn remote_invoke(&self, host_id: &str, cmd: &str, args: Value) -> R<Value> {

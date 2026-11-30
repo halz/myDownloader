@@ -1,8 +1,8 @@
-import { useEffect, useState } from 'react';
-import { Icon, Spinner } from './common';
+import { useEffect } from 'react';
+import { Icon } from './common';
 import { HostBadges } from './TargetSwitcher';
 import { SendButton, SimpleAddFields, useSimpleAdd } from './SimpleAdd';
-import { pairWithHost } from '../lib/actions';
+import { PairActions, usePairFlow } from './PairFlow';
 import { invoke } from '../lib/ipc';
 import { useT } from '../lib/i18n';
 import { useTargetHost } from '../lib/remote';
@@ -96,23 +96,14 @@ export function RemoteUnavailable({ title, body }: { title: string; body: string
 /** Android, no PC paired yet: pair by scanning a QR code (later) or by pasting the code. */
 export function FirstRun() {
   const t = useT();
-  const [code, setCode] = useState('');
-  const [name, setName] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const f = usePairFlow();
+  const { code, setCode, name, setName, error } = f;
   useEffect(() => {
     invoke('get_remote_config')
       .then((c) => setName((n) => n || c.deviceName))
       .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  const go = async () => {
-    setBusy(true);
-    setError(null);
-    const err = await pairWithHost(code, name);
-    setBusy(false);
-    if (err) setError(err);
-    else setCode('');
-  };
   return (
     <div className="scroll-thin h-full overflow-auto p-4" data-testid="first-run">
       <div className="mx-auto max-w-[520px]">
@@ -141,10 +132,9 @@ export function FirstRun() {
             {error}
           </div>
         )}
-        <button className="btn btn-primary mt-4 w-full" disabled={busy || !code.trim() || !name.trim()} onClick={() => void go()} data-testid="first-pair">
-          {busy ? <Spinner /> : <Icon name="check" size={16} />}
-          {t('remote.pair.submit')}
-        </button>
+        <div className="mt-4">
+          <PairActions f={f} nameOk={!!name.trim()} testPrefix="first" full />
+        </div>
         <div className="mt-4 rounded-md bg-surface2 p-3 text-[12px] text-muted">{t('remote.first.tailscale')}</div>
       </div>
     </div>

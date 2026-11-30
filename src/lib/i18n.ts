@@ -444,8 +444,6 @@ export const ja = {
   'remote.denied.aiKey': 'API キーは各 PC で入力します。この端末からは入力も削除もできません。',
   'remote.denied.aiTest': '接続テストは、その PC の API キーを使うため、その PC で行います。',
   'remote.denied.logDir': 'ログのフォルダは、その PC の画面でだけ開けます。',
-  'remote.files.title': 'マイファイルはその PC でだけ使えます',
-  'remote.files.body': 'Rapidgator のフォルダの閲覧は、遠隔の端末からは許可されていません。リンクを追加するには、ダウンロード画面から送ってください。',
   'remote.languageNote': '表示言語はこの端末の設定です。操作中の PC の設定は変わりません。',
   'remote.settingsOnRemote': '遠隔操作の設定 (この PC を操作できる端末、操作する PC、ブラウザ拡張) は、各 PC の画面でだけ変更できます。',
   'remote.openThisPc': 'この PC の設定を開く',
@@ -555,6 +553,9 @@ export const ja = {
   'remote.appVersion': 'バージョン',
   'remote.m.files': '{n} ファイル',
   'remote.noTarget': 'PC が選ばれていません',
+  'remote.pair.check': 'コードを確認',
+  'remote.pair.confirmLine': '{name} と「{role}」の権限でペアリングします（有効期限 {date}）',
+  'remote.pair.back': 'やめる',
   // <<< feature strings
 } as const;
 
@@ -1002,8 +1003,6 @@ export const en: Record<Key, string> = {
   'remote.denied.aiKey': 'API keys are entered on each PC. They cannot be entered or removed from this device.',
   'remote.denied.aiTest': 'The connection test uses that PC\'s API key, so it runs on that PC.',
   'remote.denied.logDir': 'The log folder can only be opened on that PC\'s own screen.',
-  'remote.files.title': 'My Files works on that PC only',
-  'remote.files.body': 'Browsing Rapidgator folders is not allowed from a remote device. To add links, send them from the Downloads screen.',
   'remote.languageNote': 'The display language is a setting of this device. The PC being operated is not changed.',
   'remote.settingsOnRemote': 'Remote control settings (devices that may operate this PC, PCs to operate, browser extension) can only be changed on each PC\'s own screen.',
   'remote.openThisPc': 'Open this PC\'s settings',
@@ -1113,6 +1112,9 @@ export const en: Record<Key, string> = {
   'remote.appVersion': 'Version',
   'remote.m.files': '{n} files',
   'remote.noTarget': 'No PC selected',
+  'remote.pair.check': 'Check the code',
+  'remote.pair.confirmLine': 'This pairs with {name} with the role "{role}" (expires {date})',
+  'remote.pair.back': 'Back',
   // <<< feature strings
 };
 

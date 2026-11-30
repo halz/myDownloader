@@ -8,7 +8,7 @@ use crate::store::{ControllerStore, HostRecord, PendingRecord};
 use crate::util::{now, rand_bytes};
 use crate::wire::{self, App, Hello1, Hello2, PairReply, PairRequest, Session};
 use crate::{
-    clean_name, DeviceKind, Notifier, RemoteHost, Role, Tuning, ADD_LINKS_CMD, MSG_NOT_ALLOWED,
+    clean_name, DeviceKind, Notifier, RemoteHost, Tuning, ADD_LINKS_CMD, MSG_NOT_ALLOWED,
 };
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
@@ -58,6 +58,8 @@ struct Inner {
     links: Mutex<HashMap<String, Arc<Link>>>,
     wake: Notify,
     delivery: Mutex<Option<JoinHandle<()>>>,
+    /// The host this device's screens operate (`remote_attach`).
+    attached: Mutex<Option<String>>,
 }
 
 struct Link {
@@ -110,7 +112,7 @@ impl Conn {
     }
 
     fn close(&self) {
-        let _ = self.closed.send(true);
+        self.closed.send_replace(true);
         if let Some(t) = self.task.lock().unwrap().take() {
             t.abort();
         }
@@ -211,6 +213,7 @@ impl Controller {
                 links: Mutex::new(HashMap::new()),
                 wake: Notify::new(),
                 delivery: Mutex::new(None),
+                attached: Mutex::new(None),
             }),
         }
     }
@@ -281,6 +284,12 @@ impl Controller {
         let i = &self.inner;
         i.store.remove_host(id)?;
         i.identity.remove_access_token(id)?;
+        {
+            let mut a = i.attached.lock().unwrap();
+            if a.as_deref() == Some(id) {
+                *a = None;
+            }
+        }
         if let Some(l) = i.links.lock().unwrap().remove(id) {
             if let Some(m) = l.maintainer.lock().unwrap().take() {
                 m.abort();
@@ -357,6 +366,38 @@ impl Controller {
         self.inner.ensure_conn(&host).await.is_ok()
     }
 
+    /// Which host this device's screens operate: its events are delivered
+    /// as `remote:event`, those of other hosts are not. Detaches the previous
+    /// one; `None` detaches all. A session is opened if needed; a host that
+    /// cannot be reached now is tried again with backoff while it stays
+    /// attached.
+    pub async fn attach(&self, host_id: Option<&str>) -> Result<(), String> {
+        let i = &self.inner;
+        let host = match host_id {
+            Some(id) => Some(i.store.host(id)?.ok_or("This PC is not paired")?),
+            None => None,
+        };
+        let previous = std::mem::replace(&mut *i.attached.lock().unwrap(), host_id.map(str::to_string));
+        if let Some(prev) = previous.filter(|p| Some(p.as_str()) != host_id) {
+            let link = i.links.lock().unwrap().get(&prev).cloned();
+            if let Some(c) = link.and_then(|l| l.live()) {
+                let _ = c.out.send(Out::App(App::Attach { on: false })).await;
+            }
+        }
+        if let Some(h) = host {
+            if !i.enabled.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let link = i.link(&h.id);
+            *link.last_invoke.lock().unwrap() = Instant::now();
+            i.ensure_maintainer(&link, &h);
+            if let Ok(c) = i.ensure_conn(&h).await {
+                let _ = c.out.send(Out::App(App::Attach { on: true })).await;
+            }
+        }
+        Ok(())
+    }
+
     /// Wakes the delivery of kept links (also done when one is added).
     pub fn deliver_now(&self) {
         self.inner.wake.notify_one();
@@ -375,6 +416,10 @@ impl Inner {
                 .lock()
                 .unwrap()
                 .is_some_and(|t| t.elapsed() < self.tuning.online_window)
+    }
+
+    fn is_attached(&self, host_id: &str) -> bool {
+        self.attached.lock().unwrap().as_deref() == Some(host_id)
     }
 
     fn link(&self, host_id: &str) -> Arc<Link> {
@@ -646,7 +691,6 @@ impl Inner {
         });
         *link.last_ok.lock().unwrap() = Some(Instant::now());
         *link.conn.lock().unwrap() = Some(conn.clone());
-        let attach = rec.role == Role::Full;
         let task = tokio::spawn(conn_task(
             self.clone(),
             ws,
@@ -654,16 +698,15 @@ impl Inner {
             link.clone(),
             conn.clone(),
             out_rx,
-            attach,
         ));
         *conn.task.lock().unwrap() = Some(task);
         Ok(conn)
     }
 
-    /// While a screen operates a host (a request in the last 10 minutes), the
-    /// connection is kept up, with backoff 1 s → 60 s and jitter.
+    /// While a screen operates a host (it is attached), the connection is
+    /// kept up, with backoff 1 s → 60 s and jitter.
     fn ensure_maintainer(self: &Arc<Self>, link: &Arc<Link>, host: &HostRecord) {
-        if host.role != Role::Full {
+        if !self.is_attached(&host.id) {
             return;
         }
         let mut m = link.maintainer.lock().unwrap();
@@ -674,9 +717,7 @@ impl Inner {
         *m = Some(tokio::spawn(async move {
             let mut backoff = inner.tuning.backoff_min;
             loop {
-                if !inner.enabled.load(Ordering::SeqCst)
-                    || link2.last_invoke.lock().unwrap().elapsed() > inner.tuning.idle_timeout
-                {
+                if !inner.enabled.load(Ordering::SeqCst) || !inner.is_attached(&id) {
                     return;
                 }
                 let live = link2.live();
@@ -745,10 +786,9 @@ async fn conn_task(
     link: Arc<Link>,
     conn: Arc<Conn>,
     mut out_rx: mpsc::Receiver<Out>,
-    attach: bool,
 ) {
     let (mut sink, mut stream) = ws.split();
-    if attach && !send_app(&mut sink, &mut session, &App::Attach { on: true }).await {
+    if inner.is_attached(&link.host_id) && !send_app(&mut sink, &mut session, &App::Attach { on: true }).await {
         conn.close();
         return;
     }
@@ -781,7 +821,12 @@ async fn conn_task(
                                 }
                             }
                             Some(App::Evt { name, payload }) => {
-                                if !name.starts_with("remote:") && !name.starts_with("share:") {
+                                // Only the host the screens operate.
+                                if inner.is_attached(&link.host_id)
+                                    && !name.starts_with("remote:")
+                                    && !name.starts_with("share:")
+                                    && name != "clipboard:links"
+                                {
                                     inner.notify.emit("remote:event", json!({ "hostId": link.host_id, "name": name, "payload": payload }));
                                 }
                             }
@@ -806,14 +851,15 @@ async fn conn_task(
                 }
             }
             _ = ping.tick() => {
-                if attach && !send_app(&mut sink, &mut session, &App::Ping).await { break }
+                if inner.is_attached(&link.host_id) && !send_app(&mut sink, &mut session, &App::Ping).await { break }
             }
             _ = idle.tick() => {
-                if link.last_invoke.lock().unwrap().elapsed() > inner.tuning.idle_timeout { break }
+                if !inner.is_attached(&link.host_id)
+                    && link.last_invoke.lock().unwrap().elapsed() > inner.tuning.idle_timeout { break }
             }
         }
     }
-    let _ = conn.closed.send(true);
+    conn.closed.send_replace(true);
     fail_all(&conn.pending);
     let _ = sink.close().await;
     inner.notify.emit("remote:hosts", Value::Null);

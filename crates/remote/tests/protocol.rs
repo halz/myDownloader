@@ -306,6 +306,8 @@ async fn a_revoked_controller_is_refused_at_the_socket_and_its_session_closed() 
     assert!(is_closed(&mut ws).await);
     // The token opens nothing any more.
     assert_eq!(raw_connect(h.port, Some(&token), None).await.err(), Some(401));
+    // (the controller notices the closed session a moment later)
+    wait_until("the controller to see the close", || !c.ctl.list_hosts().unwrap()[0].online).await;
     let e = c.ctl.invoke(&h.id(), "list_packages", json!({})).await.unwrap_err();
     assert!(e.contains("no longer accepts"), "{e}");
     assert_eq!(h.disp.total(), before);
@@ -342,6 +344,7 @@ async fn a_role_change_closes_the_session_and_the_next_one_has_the_new_role() {
     raw_send(&mut ws, &mut s, json!({"t":"ping"})).await;
     assert!(is_closed(&mut ws).await);
     // The controller's own session was dropped and the next gets the new role.
+    wait_until("the controller to see the close", || !c.ctl.list_hosts().unwrap()[0].online).await;
     let e = c.ctl.invoke(&h.id(), "list_packages", json!({})).await.unwrap_err();
     assert_eq!(e, MSG_ADD_ONLY);
     c.ctl.invoke(&h.id(), "get_host_info", json!({})).await.unwrap();
@@ -614,6 +617,7 @@ async fn presence_follows_the_host_and_an_attached_screen_reconnects() {
     assert!(c.ctl.list_hosts().unwrap()[0].online);
 
     // Events arrive while a screen operates the host.
+    c.ctl.attach(Some(&h.id())).await.unwrap();
     for _ in 0..40 {
         h.host.publish_event("downloads:changed", &Value::Null);
         if !c.notes.named("remote:event").is_empty() {
@@ -649,7 +653,7 @@ async fn progress_is_merged_to_one_event_a_second_and_local_events_are_not_forwa
     let h = start_host().await;
     let c = new_controller().await;
     pair(&h, &c, Role::Full).await;
-    c.ctl.invoke(&h.id(), "list_packages", json!({})).await.unwrap();
+    c.ctl.attach(Some(&h.id())).await.unwrap();
     // Wait for the attach to arrive.
     for _ in 0..40 {
         h.host.publish_event("downloads:changed", &Value::Null);
@@ -814,4 +818,100 @@ async fn a_pairing_request_whose_device_id_is_not_its_key_is_refused() {
     assert!(recv_bin(&mut ws).await.is_none(), "no answer");
     assert!(is_closed(&mut ws).await);
     assert!(h.host.list_devices().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn only_the_attached_hosts_events_are_delivered_and_detaching_stops_them() {
+    let h1 = start_host().await;
+    let h2 = start_host().await;
+    let c = new_controller().await;
+    pair(&h1, &c, Role::Full).await;
+    pair(&h2, &c, Role::Full).await;
+    // Nothing attached: nothing delivered, even with sessions open.
+    c.ctl.invoke(&h1.id(), "list_packages", json!({})).await.unwrap();
+    c.ctl.invoke(&h2.id(), "list_packages", json!({})).await.unwrap();
+    for _ in 0..5 {
+        h1.host.publish_event("downloads:changed", &Value::Null);
+        h2.host.publish_event("downloads:changed", &Value::Null);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(c.notes.named("remote:event").is_empty());
+
+    async fn events_from(c: &C, a: &H, b: &H) -> Vec<String> {
+        c.notes.0.lock().unwrap().clear();
+        for _ in 0..30 {
+            a.host.publish_event("downloads:changed", &json!({"from": "a"}));
+            b.host.publish_event("downloads:changed", &json!({"from": "b"}));
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        let mut ids: Vec<String> = c
+            .notes
+            .named("remote:event")
+            .iter()
+            .map(|e| e["hostId"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+    c.ctl.attach(Some(&h1.id())).await.unwrap();
+    assert_eq!(events_from(&c, &h1, &h2).await, vec![h1.id()]);
+    // Switching detaches the previous host.
+    c.ctl.attach(Some(&h2.id())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(events_from(&c, &h1, &h2).await, vec![h2.id()]);
+    // None: this PC; nothing is delivered.
+    c.ctl.attach(None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(events_from(&c, &h1, &h2).await.is_empty());
+    assert!(c.ctl.attach(Some("nobody")).await.is_err());
+}
+
+#[tokio::test]
+async fn an_add_only_controller_gets_no_events_and_the_clipboard_is_never_forwarded() {
+    let h = start_host().await;
+    let c = new_controller().await;
+    pair(&h, &c, Role::AddOnly).await;
+    let (mut ws, mut s) = raw_session(&c, &h, &h.id()).await;
+    raw_send(&mut ws, &mut s, json!({"t":"attach","on":true})).await;
+    raw_send(&mut ws, &mut s, json!({"t":"ping"})).await;
+    assert_eq!(raw_recv(&mut ws, &mut s).await.unwrap()["t"], json!("pong"));
+    h.host.publish_event("downloads:changed", &Value::Null);
+    h.host.publish_event("downloads:package-completed", &json!({"name":"secret title"}));
+    raw_send(&mut ws, &mut s, json!({"t":"ping"})).await;
+    assert_eq!(raw_recv(&mut ws, &mut s).await.unwrap()["t"], json!("pong"), "no event came first");
+
+    // A full controller gets events but never the host's clipboard.
+    let f = new_controller().await;
+    pair(&h, &f, Role::Full).await;
+    let (mut ws, mut s) = raw_session(&f, &h, &h.id()).await;
+    raw_send(&mut ws, &mut s, json!({"t":"attach","on":true})).await;
+    raw_send(&mut ws, &mut s, json!({"t":"ping"})).await;
+    assert_eq!(raw_recv(&mut ws, &mut s).await.unwrap()["t"], json!("pong"));
+    h.host.publish_event("clipboard:links", &json!({"text":"private"}));
+    h.host.publish_event("downloads:changed", &Value::Null);
+    let e = raw_recv(&mut ws, &mut s).await.unwrap();
+    assert_eq!(e["name"], json!("downloads:changed"));
+}
+
+#[tokio::test]
+async fn inspecting_a_code_shows_what_it_pairs_with_and_nothing_secret() {
+    let h = start_host().await;
+    let offer = offer_of(&h, Role::AddOnly);
+    let j = code_json(&offer.code);
+    let info = mydownloader_remote::offer::inspect(&offer.code, mydownloader_remote::util::now(), &tuning()).unwrap();
+    assert_eq!(info.host_id, h.id());
+    assert_eq!(info.host_name, "Desk");
+    assert_eq!(info.role, Role::AddOnly);
+    assert_eq!(info.addresses, vec!["127.0.0.1".to_string()]);
+    assert_eq!(info.port, h.port);
+    assert_eq!(info.expires_at, offer.expires_at);
+    let shown = serde_json::to_string(&info).unwrap();
+    assert!(!shown.contains(j["token"].as_str().unwrap()) && !shown.contains(j["psk"].as_str().unwrap()));
+    // Reading a code is not using it.
+    assert!(h.host.pairing_open());
+    assert!(mydownloader_remote::offer::inspect("junk", 0, &tuning()).is_err());
+    assert!(mydownloader_remote::offer::inspect(&offer.code, mydownloader_remote::util::now() + 100_000, &tuning())
+        .unwrap_err()
+        .contains("expired"));
 }
