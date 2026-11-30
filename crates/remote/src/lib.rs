@@ -124,6 +124,11 @@ pub struct Tuning {
     /// request is sent on it, with `stale_ping_timeout` to answer.
     pub stale_after: Duration,
     pub stale_ping_timeout: Duration,
+    /// Controller: while a request is outstanding on a connection and nothing
+    /// has arrived for `busy_ping_after`, the connection is pinged; no pong
+    /// within `busy_pong_deadline` fails the request and drops the connection.
+    pub busy_ping_after: Duration,
+    pub busy_pong_deadline: Duration,
     /// Kept requests the host answers with an error: first retry after
     /// `retry_base`, doubling up to `retry_max`; dropped after
     /// `max_failed_deliveries` failures.
@@ -163,6 +168,8 @@ impl Default for Tuning {
             pong_deadline: Duration::from_secs(15),
             stale_after: Duration::from_secs(30),
             stale_ping_timeout: Duration::from_secs(5),
+            busy_ping_after: Duration::from_secs(10),
+            busy_pong_deadline: Duration::from_secs(5),
             retry_base: Duration::from_secs(60),
             retry_max: Duration::from_secs(3600),
             max_failed_deliveries: 5,

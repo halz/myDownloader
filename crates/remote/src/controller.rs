@@ -116,9 +116,9 @@ impl Conn {
             Ok(Ok(r)) => r,
             Ok(Err(_)) => Err(ReqErr::Lost(LOST.into())),
             Err(_) => {
+                // Only this request fails; whether the connection is dead is for
+                // the liveness check to say (it fails the others if it is).
                 self.pending.lock().unwrap().remove(&id);
-                // A connection that does not answer is not used again.
-                self.close();
                 Err(ReqErr::Lost("The PC did not answer in time".into()))
             }
         }
@@ -335,6 +335,7 @@ impl Controller {
         i.store.remove_host(id)?;
         i.identity.remove_access_token(id)?;
         i.pending_error.lock().unwrap().remove(id);
+        i.retries.lock().unwrap().retain(|(h, _), _| h != id);
         {
             let mut a = i.attached.lock().unwrap();
             if a.as_deref() == Some(id) {
@@ -450,6 +451,12 @@ impl Controller {
             }
         }
         Ok(())
+    }
+
+    /// Failed deliveries being waited out (a test hook).
+    #[doc(hidden)]
+    pub fn retries_waiting(&self) -> usize {
+        self.inner.retries.lock().unwrap().len()
     }
 
     /// Clears what `RemoteHost.pending_error` says for a host.
@@ -919,7 +926,7 @@ async fn conn_task(
     let mut idle =
         tokio::time::interval(Duration::from_millis(500).min(inner.tuning.ping_interval));
     // When a session ping was sent and not yet answered.
-    let mut ping_sent: Option<Instant> = None;
+    let mut ping_sent: Option<(Instant, Duration)> = None;
     loop {
         tokio::select! {
             msg = stream.next() => {
@@ -980,7 +987,7 @@ async fn conn_task(
                 match out {
                     Some(Out::App(app)) => {
                         if matches!(app, App::Ping) && ping_sent.is_none() {
-                            ping_sent = Some(Instant::now());
+                            ping_sent = Some((Instant::now(), inner.tuning.pong_deadline));
                         }
                         if !send_app(&mut sink, &mut session, &app, limit).await { break }
                     }
@@ -990,14 +997,25 @@ async fn conn_task(
             _ = ping.tick() => {
                 if inner.is_attached(&link.host_id) {
                     if ping_sent.is_none() {
-                        ping_sent = Some(Instant::now());
+                        ping_sent = Some((Instant::now(), inner.tuning.pong_deadline));
                     }
                     if !send_app(&mut sink, &mut session, &App::Ping, limit).await { break }
                 }
             }
             _ = idle.tick() => {
                 // No pong in time: the connection is dead, whatever TCP says.
-                if ping_sent.is_some_and(|t| t.elapsed() > inner.tuning.pong_deadline) { break }
+                if ping_sent.is_some_and(|(t, limit)| t.elapsed() > limit) { break }
+                // A request is waiting and nothing has come for a while: is
+                // the PC still there? No pong in time fails the waiting
+                // requests (`add_links_text` is kept and sent again, safe
+                // through its request id) and drops the connection.
+                if ping_sent.is_none()
+                    && !conn.pending.lock().unwrap().is_empty()
+                    && conn.last_rx.lock().unwrap().elapsed() >= inner.tuning.busy_ping_after
+                {
+                    ping_sent = Some((Instant::now(), inner.tuning.busy_pong_deadline));
+                    if !send_app(&mut sink, &mut session, &App::Ping, limit).await { break }
+                }
                 if !inner.is_attached(&link.host_id)
                     && link.last_invoke.lock().unwrap().elapsed() > inner.tuning.idle_timeout { break }
             }
@@ -1035,6 +1053,10 @@ async fn deliver_pass(inner: &Arc<Inner>) {
             continue;
         }
         let mut changed = false;
+        // What was dropped in this pass (the user is told) and whether
+        // anything was delivered.
+        let mut dropped: Vec<String> = vec![];
+        let mut delivered = false;
         // Expired: dropped, and the user is told.
         let mut expired = 0usize;
         let mut live: Vec<PendingRecord> = vec![];
@@ -1059,12 +1081,11 @@ async fn deliver_pass(inner: &Arc<Inner>) {
             }
         }
         if expired > 0 {
-            inner.set_pending_error(
-                &host.id,
-                Some(format!(
-                    "{expired} 件のリンクを 7 日以内に届けられなかったため破棄しました"
-                )),
-            );
+            dropped.push(if expired == 1 {
+                "1 link could not be delivered within 7 days and was dropped".to_string()
+            } else {
+                format!("{expired} links could not be delivered within 7 days and were dropped")
+            });
         }
         // Those whose retry time has come.
         let due: Vec<PendingRecord> = live
@@ -1092,7 +1113,7 @@ async fn deliver_pass(inner: &Arc<Inner>) {
                             Ok(_) => {
                                 let _ = inner.store.remove_pending(&host.id, &p.request_id);
                                 inner.retries.lock().unwrap().remove(&key);
-                                inner.set_pending_error(&host.id, None);
+                                delivered = true;
                                 changed = true;
                             }
                             // The PC answered with an error: kept, tried
@@ -1117,7 +1138,7 @@ async fn deliver_pass(inner: &Arc<Inner>) {
                                 if failures >= inner.tuning.max_failed_deliveries {
                                     let _ = inner.store.remove_pending(&host.id, &p.request_id);
                                     inner.retries.lock().unwrap().remove(&key);
-                                    inner.set_pending_error(&host.id, Some(e));
+                                    dropped.push(e);
                                     changed = true;
                                 }
                             }
@@ -1137,11 +1158,19 @@ async fn deliver_pass(inner: &Arc<Inner>) {
                             .unwrap()
                             .remove(&(host.id.clone(), p.request_id.clone()));
                     }
-                    inner.set_pending_error(&host.id, Some(REMOVED.to_string()));
+                    dropped.push(REMOVED.to_string());
                     changed = true;
                 }
                 Err(_) => {}
             }
+        }
+        // What was dropped is told after what was delivered, so a delivery
+        // in the same pass does not wipe the reason; with nothing dropped, a
+        // delivery clears the error.
+        if !dropped.is_empty() {
+            inner.set_pending_error(&host.id, Some(dropped.join("; ")));
+        } else if delivered {
+            inner.set_pending_error(&host.id, None);
         }
         if changed {
             inner.notify.emit("remote:hosts", Value::Null);

@@ -15,16 +15,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::task::JoinHandle;
 
 const MAX_BODY: usize = 64 * 1024;
 const CODE_TTL_SECS: i64 = 600;
-/// Guesses at a code: one a second, and after this many wrong ones one every
-/// ten seconds. The code itself stays valid for its ten minutes.
-const FREE_WRONG_ATTEMPTS: u32 = 5;
-const ATTEMPT_GAP: Duration = Duration::from_secs(1);
-const SLOW_ATTEMPT_GAP: Duration = Duration::from_secs(10);
+/// A wrong answer is held back this long; wrong answers go one at a time.
+const WRONG_DELAY: Duration = Duration::from_secs(1);
+const MAX_WAITING_WRONG: usize = 8;
 const MAX_CLIENTS: usize = 16;
 const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
@@ -55,9 +53,6 @@ pub struct ExtensionClient {
 struct Code {
     value: String,
     exp: i64,
-    /// Wrong attempts so far.
-    wrong: u32,
-    last_attempt: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -65,14 +60,16 @@ struct State_ {
     task: Option<JoinHandle<()>>,
     port: u16,
     code: Option<Code>,
-    /// The gaps between attempts (normal, after five wrong ones).
-    gaps: Option<(Duration, Duration)>,
+    wrong_delay: Option<Duration>,
 }
 
 pub struct Extension {
     db: RemoteDb,
     backend: Arc<dyn ExtBackend>,
     st: Mutex<State_>,
+    /// Wrong answers are handled one at a time.
+    gate: tokio::sync::Mutex<()>,
+    waiting: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Clone)]
@@ -87,6 +84,8 @@ impl Extension {
             db,
             backend,
             st: Mutex::new(State_::default()),
+            gate: tokio::sync::Mutex::new(()),
+            waiting: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -140,8 +139,6 @@ impl Extension {
         st.code = Some(Code {
             value: value.clone(),
             exp,
-            wrong: 0,
-            last_attempt: None,
         });
         Ok((value, exp))
     }
@@ -169,42 +166,56 @@ impl Extension {
         }
     }
 
-    /// For tests only (nothing in the app calls it): shorter gaps between
-    /// attempts at a code.
-    pub fn set_attempt_gaps(&self, normal: Duration, slow: Duration) {
-        self.st.lock().unwrap().gaps = Some((normal, slow));
+    /// For tests only (nothing in the app calls it): how long a wrong answer
+    /// is held back.
+    pub fn set_wrong_delay(&self, d: Duration) {
+        self.st.lock().unwrap().wrong_delay = Some(d);
     }
 
-    /// Takes the code if it is right. Attempts are rate-limited, not counted
-    /// out: a process that fires wrong codes cannot end the code (it only
-    /// slows itself down), and the code stays valid for its ten minutes.
-    fn take_code(&self, given: &str) -> bool {
+    /// Takes the code if it is right.
+    ///
+    /// Every attempt is checked, and the right code is accepted at once,
+    /// whatever came before: nothing anybody sends can end the code, block it
+    /// or make the owner wait. Wrong answers are held back one second each and
+    /// handled one at a time (at most [`MAX_WAITING_WRONG`] wait; the rest are
+    /// refused without waiting), which slows guessing down to speed of the
+    /// answer, not to the speed of the sender.
+    ///
+    /// Why that is enough: the code is 8 characters of a 32-letter alphabet,
+    /// 40 bits (about 1.1e12 codes). Even 10 000 guesses a second, which is
+    /// more than this endpoint can check, make 6e6 guesses in the 10 minutes
+    /// the code lives: a chance of about 5.5e-6 of hitting it. Only a process
+    /// on this PC can send them at all (loopback, and Host and Origin must
+    /// match an extension).
+    async fn take_code(&self, given: &str) -> bool {
         let given = given.trim().to_ascii_uppercase();
-        let mut st = self.st.lock().unwrap();
-        let (normal, slow) = st.gaps.unwrap_or((ATTEMPT_GAP, SLOW_ATTEMPT_GAP));
-        let Some(c) = st.code.as_mut() else {
-            return false;
+        let delay = {
+            let mut st = self.st.lock().unwrap();
+            let delay = st.wrong_delay.unwrap_or(WRONG_DELAY);
+            let Some(c) = st.code.as_ref() else {
+                return false;
+            };
+            if c.exp <= now() {
+                st.code = None;
+                return false;
+            }
+            if ct_eq(given.as_bytes(), c.value.as_bytes()) {
+                st.code = None;
+                return true;
+            }
+            delay
         };
-        if c.exp <= now() {
-            st.code = None;
-            return false;
+        // Wrong: one at a time, each held back.
+        if self
+            .waiting
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            < MAX_WAITING_WRONG
+        {
+            let _one = self.gate.lock().await;
+            tokio::time::sleep(delay).await;
         }
-        let gap = if c.wrong >= FREE_WRONG_ATTEMPTS {
-            slow
-        } else {
-            normal
-        };
-        // Too soon: refused without looking at the guess, and without
-        // restarting the wait.
-        if c.last_attempt.is_some_and(|t| t.elapsed() < gap) {
-            return false;
-        }
-        c.last_attempt = Some(Instant::now());
-        if ct_eq(given.as_bytes(), c.value.as_bytes()) {
-            st.code = None;
-            return true;
-        }
-        c.wrong += 1;
+        self.waiting
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         false
     }
 
@@ -320,7 +331,7 @@ async fn handle(State(s): State<Shared>, req: Request) -> Response {
         }
     }
     match (&parts.method, path.as_str()) {
-        (&Method::POST, "/v1/pair") => pair(&s, &origin, &bytes),
+        (&Method::POST, "/v1/pair") => pair(&s, &origin, &bytes).await,
         // POST, not GET: Chrome sends no Origin on an extension's GET, and
         // every request must carry the Origin the token was paired from.
         (&Method::POST, "/v1/targets") => targets(&s, client.expect("checked")).await,
@@ -329,7 +340,7 @@ async fn handle(State(s): State<Shared>, req: Request) -> Response {
     }
 }
 
-fn pair(s: &Shared, origin: &str, body: &[u8]) -> Response {
+async fn pair(s: &Shared, origin: &str, body: &[u8]) -> Response {
     #[derive(Deserialize)]
     struct B {
         code: String,
@@ -339,7 +350,7 @@ fn pair(s: &Shared, origin: &str, body: &[u8]) -> Response {
     let Ok(b) = serde_json::from_slice::<B>(body) else {
         return forbidden();
     };
-    if !s.ext.take_code(&b.code) {
+    if !s.ext.take_code(&b.code).await {
         return forbidden();
     }
     let db = &s.ext.db;

@@ -57,6 +57,12 @@ async fn sockets_that_never_upgrade_are_capped_per_address_and_cut_early() {
     tokio::time::sleep(Duration::from_millis(400)).await;
     let held = socks.iter().filter(|s| open_now(s)).count();
     assert!(held <= 8, "{held} silent sockets of one address were held");
+    // Newest wins within an address: the last ones are the ones held.
+    assert!(
+        open_now(socks.last().unwrap()),
+        "the newest connection was dropped"
+    );
+    assert!(!open_now(&socks[0]), "the oldest connection was kept");
     // The rest of them go at the (short) timeout.
     tokio::time::sleep(Duration::from_millis(2200)).await;
     assert_eq!(socks.iter().filter(|s| open_now(s)).count(), 0);
@@ -584,7 +590,7 @@ async fn kept_requests_that_expired_are_reported_when_dropped() {
     .await;
     assert_eq!(
         c.ctl.list_hosts().unwrap()[0].pending_error.as_deref(),
-        Some("2 件のリンクを 7 日以内に届けられなかったため破棄しました")
+        Some("2 links could not be delivered within 7 days and were dropped")
     );
 }
 
@@ -740,4 +746,363 @@ async fn an_address_in_the_tailnet_range_on_another_interface_is_not_used() {
     assert_eq!(st.state, ListenState::NoTailnet, "{st:?}");
     assert!(st.addresses.is_empty());
     assert!(host.start_pairing(Role::Full).is_err());
+}
+
+// ------------------------------------------------------------------- N1
+
+#[tokio::test(flavor = "multi_thread")]
+async fn four_addresses_holding_silent_sockets_cannot_lock_the_owner_out() {
+    let h = start_host_with(Tuning::default_for_pairing_tests(), loopback(), free_port()).await;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (s2, port) = (stop.clone(), h.port);
+    let attacker = tokio::spawn(async move {
+        let mut held: Vec<TcpStream> = vec![];
+        while !s2.load(Ordering::SeqCst) {
+            held.retain(open_now);
+            for a in ["127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"] {
+                for _ in 0..8 {
+                    if let Ok(Ok(s)) = tokio::time::timeout(Duration::from_millis(200), async {
+                        let sock = TcpSocket::new_v4().unwrap();
+                        sock.bind(format!("{a}:0").parse().unwrap()).unwrap();
+                        sock.connect(format!("127.0.0.1:{port}").parse().unwrap())
+                            .await
+                    })
+                    .await
+                    {
+                        held.push(s);
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Ten pairings from the owner's own address while the four addresses
+    // hold all 32 slots again and again: every one goes through.
+    let t0 = Instant::now();
+    for n in 0..10 {
+        let c = new_controller().await;
+        let r = tokio::time::timeout(Duration::from_secs(3), async {
+            let offer = h.host.start_pairing(Role::Full).unwrap();
+            c.ctl.pair_with_host(&offer.code, "Phone").await
+        })
+        .await;
+        assert!(matches!(r, Ok(Ok(_))), "pairing {n} failed: {r:?}");
+    }
+    assert!(t0.elapsed() < Duration::from_secs(20));
+    stop.store(true, Ordering::SeqCst);
+    attacker.await.unwrap();
+}
+
+trait PairingTuning {
+    fn default_for_pairing_tests() -> Tuning;
+}
+
+impl PairingTuning for Tuning {
+    /// The shipped limits for sockets before the upgrade.
+    fn default_for_pairing_tests() -> Tuning {
+        Tuning {
+            pre_upgrade_timeout: Tuning::default().pre_upgrade_timeout,
+            ..tuning()
+        }
+    }
+}
+
+// ------------------------------------------------------------------- N3
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_without_the_key_cannot_cut_the_owners_session_by_opening_sockets() {
+    let d = Arc::new(Slow {
+        started: Mutex::new(vec![]),
+        finished: AtomicUsize::new(0),
+    });
+    let h = start_host_with_dispatcher(tuning(), d.clone(), free_port()).await;
+    let c = new_controller().await;
+    pair(&h, &c, Role::Full).await;
+    let token = c.identity.access_token(&h.id()).unwrap();
+    c.ctl
+        .invoke(&h.id(), "get_host_info", json!({}))
+        .await
+        .unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (s2, port) = (stop.clone(), h.port);
+    let thief = tokio::spawn(async move {
+        let mut keep = std::collections::VecDeque::new();
+        while !s2.load(Ordering::SeqCst) {
+            for _ in 0..4 {
+                if let Ok(w) = raw_connect(port, Some(&token), None).await {
+                    keep.push_back(w);
+                }
+                while keep.len() > 4 {
+                    keep.pop_front();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+    // Long requests (1.2 s each, on the session the thief cannot get) across
+    // the churn: none is cut.
+    for n in 0..3 {
+        let r = c.ctl.invoke(&h.id(), "list_packages", json!({})).await;
+        assert!(r.is_ok(), "request {n} was cut: {r:?}");
+    }
+    stop.store(true, Ordering::SeqCst);
+    thief.await.unwrap();
+    assert_eq!(
+        d.started.lock().unwrap().len(),
+        4,
+        "the first call and three requests"
+    );
+}
+
+// ------------------------------------------------------------------- N2
+
+struct Selective {
+    calls: AtomicU32,
+}
+
+#[async_trait::async_trait]
+impl Dispatcher for Selective {
+    fn knows(&self, cmd: &str) -> bool {
+        KNOWN.contains(&cmd)
+    }
+    async fn call(&self, _c: Caller, _cmd: &str, args: Value) -> Result<Value, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if args["text"].as_str().is_some_and(|t| t.contains("bad")) {
+            Err("host says no".into())
+        } else {
+            Ok(json!({"queued": 1, "skipped": 0, "deferred": false}))
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delivery_in_the_same_pass_does_not_wipe_the_reason_something_was_dropped() {
+    let t = Tuning {
+        max_failed_deliveries: 1,
+        ..tuning()
+    };
+    let d = Arc::new(Selective {
+        calls: AtomicU32::new(0),
+    });
+    let h = start_host_with_dispatcher(t.clone(), d.clone(), free_port()).await;
+    let c = new_controller_with(t).await;
+    pair(&h, &c, Role::AddOnly).await;
+    h.host.configure(None).await;
+    let now = mydownloader_remote::util::now();
+    // The good one is older: it is delivered first, then the bad one is dropped.
+    for (rid, text, age) in [
+        (
+            "0000000000000000000000000000000a",
+            "https://rapidgator.net/file/bad",
+            10,
+        ),
+        (
+            "0000000000000000000000000000000b",
+            "https://rapidgator.net/file/good",
+            100,
+        ),
+    ] {
+        c.store
+            .add_pending(&PendingRecord {
+                host_id: h.id(),
+                request_id: rid.into(),
+                args: add_args(text),
+                made_at: now - age,
+            })
+            .unwrap();
+    }
+    h.host.configure(Some(h.port)).await;
+    wait_until("both gone", || {
+        c.ctl.list_hosts().unwrap()[0].pending_links == 0
+    })
+    .await;
+    assert_eq!(d.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        c.ctl.list_hosts().unwrap()[0].pending_error.as_deref(),
+        Some("host says no")
+    );
+    // A later clean delivery does clear it.
+    c.ctl
+        .invoke(
+            &h.id(),
+            "add_links_text",
+            add_args("https://rapidgator.net/file/good2"),
+        )
+        .await
+        .unwrap();
+    h.host.configure(None).await;
+    c.ctl
+        .invoke(
+            &h.id(),
+            "add_links_text",
+            add_args("https://rapidgator.net/file/good3"),
+        )
+        .await
+        .unwrap();
+    h.host.configure(Some(h.port)).await;
+    wait_until("delivered", || {
+        c.ctl.list_hosts().unwrap()[0].pending_links == 0
+    })
+    .await;
+    wait_until("cleared", || {
+        c.ctl.list_hosts().unwrap()[0].pending_error.is_none()
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_request_and_a_delivery_in_one_pass_keep_the_expiry_message() {
+    let d = Arc::new(Selective {
+        calls: AtomicU32::new(0),
+    });
+    let h = start_host_with_dispatcher(tuning(), d.clone(), free_port()).await;
+    let c = new_controller().await;
+    pair(&h, &c, Role::AddOnly).await;
+    h.host.configure(None).await;
+    let now = mydownloader_remote::util::now();
+    for (rid, text, age) in [
+        (
+            "0000000000000000000000000000000a",
+            "https://rapidgator.net/file/old",
+            8 * 86400,
+        ),
+        (
+            "0000000000000000000000000000000b",
+            "https://rapidgator.net/file/new",
+            10,
+        ),
+    ] {
+        c.store
+            .add_pending(&PendingRecord {
+                host_id: h.id(),
+                request_id: rid.into(),
+                args: add_args(text),
+                made_at: now - age,
+            })
+            .unwrap();
+    }
+    h.host.configure(Some(h.port)).await;
+    wait_until("delivered", || d.calls.load(Ordering::SeqCst) == 1).await;
+    wait_until("none kept", || {
+        c.ctl.list_hosts().unwrap()[0].pending_links == 0
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        c.ctl.list_hosts().unwrap()[0].pending_error.as_deref(),
+        Some("1 link could not be delivered within 7 days and was dropped")
+    );
+}
+
+// ------------------------------------------------------------------- M5, the rest
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_waiting_on_a_path_that_died_fails_in_seconds_and_links_are_kept() {
+    let t = Tuning {
+        busy_ping_after: Duration::from_millis(400),
+        busy_pong_deadline: Duration::from_millis(500),
+        handshake_timeout: Duration::from_secs(1),
+        request_timeout: Duration::from_secs(60),
+        long_request_timeout: Duration::from_secs(60),
+        stale_after: Duration::from_secs(600),
+        ..tuning()
+    };
+    let h = start_host_with(t.clone(), loopback(), free_port()).await;
+    let c = new_controller_with(t).await;
+    pair(&h, &c, Role::Full).await;
+    let (pport, frozen, _acc) = freezable_proxy(h.port).await;
+    let mut rec = c.store.host(&h.id()).unwrap().unwrap();
+    rec.port = pport;
+    c.store.update_host(&rec).unwrap();
+    c.ctl
+        .invoke(&h.id(), "list_packages", json!({}))
+        .await
+        .unwrap();
+    // The path dies right after: the connection is recent, not "quiet".
+    frozen.store(true, Ordering::SeqCst);
+    c.store.update_host(&rec).unwrap();
+    let t0 = Instant::now();
+    let r = tokio::time::timeout(
+        Duration::from_secs(15),
+        c.ctl.invoke(&h.id(), "list_packages", json!({})),
+    )
+    .await
+    .expect("not the 60 s request timeout");
+    assert!(r.is_err(), "{r:?}");
+    assert!(t0.elapsed() < Duration::from_secs(8), "{:?}", t0.elapsed());
+    // add_links_text in the same situation is kept.
+    frozen.store(false, Ordering::SeqCst);
+    c.ctl
+        .invoke(&h.id(), "list_packages", json!({}))
+        .await
+        .unwrap();
+    c.store.update_host(&rec).unwrap();
+    frozen.store(true, Ordering::SeqCst);
+    let r = tokio::time::timeout(
+        Duration::from_secs(15),
+        c.ctl.invoke(&h.id(), "add_links_text", add_args("x")),
+    )
+    .await
+    .expect("not the 60 s request timeout")
+    .unwrap();
+    assert_eq!(r["deferred"], json!(true));
+    assert_eq!(c.ctl.list_hosts().unwrap()[0].pending_links, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_times_out_does_not_fail_the_others_on_the_connection() {
+    let t = Tuning {
+        request_timeout: Duration::from_millis(500),
+        ..tuning()
+    };
+    let d = Arc::new(Slow {
+        started: Mutex::new(vec![]),
+        finished: AtomicUsize::new(0),
+    });
+    let h = start_host_with_dispatcher(t.clone(), d.clone(), free_port()).await;
+    let c = new_controller_with(t).await;
+    pair(&h, &c, Role::Full).await;
+    c.ctl.invoke(&h.id(), "get_host_info", json!({})).await.ok();
+    let id = h.id();
+    let (a, b) = tokio::join!(
+        c.ctl.invoke(&id, "list_packages", json!({})),
+        c.ctl.invoke(&id, "add_links_text", add_args("x")),
+    );
+    assert!(
+        a.unwrap_err().contains("in time"),
+        "the short request timed out"
+    );
+    let b = b.unwrap();
+    assert_eq!(
+        b["queued"],
+        json!(1),
+        "the other request was not failed: {b:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forgetting_a_host_forgets_the_failed_deliveries_being_waited_out() {
+    let d = Arc::new(Flaky {
+        fail_first: 100,
+        calls: AtomicU32::new(0),
+        message: "no",
+    });
+    // (the default retry times: after a failure the request waits a minute)
+    let h = start_host_with_dispatcher(tuning(), d.clone(), free_port()).await;
+    let c = new_controller().await;
+    pair(&h, &c, Role::AddOnly).await;
+    h.host.configure(None).await;
+    c.ctl
+        .invoke(
+            &h.id(),
+            "add_links_text",
+            add_args("https://rapidgator.net/file/x"),
+        )
+        .await
+        .unwrap();
+    h.host.configure(Some(h.port)).await;
+    wait_until("a failed delivery", || c.ctl.retries_waiting() == 1).await;
+    c.ctl.forget_host(&h.id()).unwrap();
+    assert_eq!(c.ctl.retries_waiting(), 0);
 }

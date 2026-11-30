@@ -73,6 +73,9 @@ impl Drop for Guard {
 }
 
 pub(crate) struct Inner {
+    /// One `add_links_text` at a time between looking at the list and adding
+    /// to it, so that two calls with the same link add it once.
+    pub(crate) links_lock: tokio::sync::Mutex<()>,
     pub(crate) engine: Arc<Engine>,
     pub(crate) session: Arc<Session>,
     pub(crate) db: Arc<Db>,
@@ -354,6 +357,7 @@ impl Core {
             log_dir: cfg.log_dir,
             pages: PageClient::new(std::time::Duration::from_secs(20), cfg.pages_allow_loopback),
             watch_lock: tokio::sync::Mutex::new(()),
+            links_lock: tokio::sync::Mutex::new(()),
             _guard: guard,
         });
         crate::watch::start(&inner, cfg.tuning.watch_tick);

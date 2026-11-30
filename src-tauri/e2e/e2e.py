@@ -768,7 +768,7 @@ def run_remote_mode():
                   args={"text": pages_root + "/anything", "destDir": None, "packageName": None, "sourceUrl": None})
         ok(False, "a page on the host's loopback must not be read for a remote controller")
     except RuntimeError as e:
-        ok("内部のアドレス" in str(e), f"a loopback page is refused with the one generic error: {e}")
+        ok("internal address" in str(e), f"a loopback page is refused with the one generic error: {e}")
     h0 = cw.invoke("list_hosts")[0]
     ok(h0["pendingError"] is None and h0["pendingLinks"] == 0, "no pending error after a clean delivery")
     ok(cw.invoke("dismiss_pending_error", hostId=host_id) is None, "dismiss_pending_error is a command")

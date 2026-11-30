@@ -96,6 +96,9 @@ pub struct WatchRow {
     pub last_modified: Option<String>,
     pub next_check_at: i64,
     pub added_links: u32,
+    /// Made or changed by a remote controller or the browser extension:
+    /// its pages are read at public addresses only, on every check.
+    pub restricted: bool,
 }
 
 /// A watch link held back because the same book exists.
@@ -151,7 +154,7 @@ fn item_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ItemRow> {
     })
 }
 
-const WATCH_COLS: &str = "id, url, title, interval_minutes, dest_dir, enabled, last_checked_at, last_added_at, last_error, etag, last_modified, next_check_at, added_links";
+const WATCH_COLS: &str = "id, url, title, interval_minutes, dest_dir, enabled, last_checked_at, last_added_at, last_error, etag, last_modified, next_check_at, added_links, restricted";
 
 fn watch_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WatchRow> {
     Ok(WatchRow {
@@ -168,6 +171,7 @@ fn watch_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WatchRow> {
         last_modified: r.get(10)?,
         next_check_at: r.get(11)?,
         added_links: r.get::<_, i64>(12)?.max(0) as u32,
+        restricted: r.get::<_, i64>(13)? != 0,
     })
 }
 
@@ -369,6 +373,17 @@ impl Db {
                     [],
                 )?;
             }
+        }
+        // Watches made or changed from outside (a remote controller, the
+        // extension) are read at public addresses only.
+        let has_restricted: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('watches') WHERE name='restricted'")?
+            .exists([])?;
+        if !has_restricted {
+            conn.execute(
+                "ALTER TABLE watches ADD COLUMN restricted INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
         }
         conn.execute("DELETE FROM watch_links WHERE status='existing'", [])?;
         Ok(Db {
@@ -952,13 +967,23 @@ impl Db {
         interval: u32,
         dest_dir: &str,
         next_check_at: i64,
+        restricted: bool,
     ) -> Result<i64> {
         self.with(|c| {
             c.execute(
-                "INSERT INTO watches(url,title,interval_minutes,dest_dir,next_check_at) VALUES(?1,?2,?3,?4,?5)",
-                params![url, title, interval, dest_dir, next_check_at],
+                "INSERT INTO watches(url,title,interval_minutes,dest_dir,next_check_at,restricted) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![url, title, interval, dest_dir, next_check_at, restricted as i64],
             )?;
             Ok(c.last_insert_rowid())
+        })
+    }
+
+    /// Marks a watch as one whose pages are read at public addresses only.
+    /// There is no way back except removing the watch.
+    pub fn set_watch_restricted(&self, id: i64) -> Result<()> {
+        self.with(|c| {
+            c.execute("UPDATE watches SET restricted=1 WHERE id=?1", [id])
+                .map(|_| ())
         })
     }
 

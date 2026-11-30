@@ -291,3 +291,21 @@ async fn a_link_that_is_in_the_list_already_is_not_added_a_second_time() {
         .unwrap();
     assert_eq!((r.queued, r.skipped), (1, 1));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_sends_at_once_of_the_same_link_add_it_once() {
+    let env = env_plain().await;
+    for round in 0..5 {
+        let id = format!("85{round:02}9");
+        add_file(&env, &id, &format!("Reed Songs 第0{round}巻.zip"));
+        let u = url(&id, "x.zip");
+        let (a, b) = tokio::join!(
+            env.core.add_links_text(&u, None, None, None),
+            env.core.add_links_text(&u, None, None, None)
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(a.queued + b.queued, 1, "round {round}: {a:?} {b:?}");
+        assert_eq!(a.skipped + b.skipped, 1, "round {round}: {a:?} {b:?}");
+        assert_eq!(env.items().iter().filter(|i| i.file_id == id).count(), 1);
+    }
+}

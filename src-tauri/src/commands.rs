@@ -272,8 +272,16 @@ impl Ctx {
                     download_existing: bool,
                 }
                 let a: A = de(cmd, args)?;
+                // From a remote controller the page is read, now and on every
+                // later check, at public addresses only.
                 ok(core
-                    .add_watch(&a.url, &a.dest_dir, a.interval_minutes, a.download_existing)
+                    .add_watch_for(
+                        &a.url,
+                        &a.dest_dir,
+                        a.interval_minutes,
+                        a.download_existing,
+                        caller != Caller::Local,
+                    )
                     .await?)
             }
             "update_watch" => {
@@ -287,7 +295,13 @@ impl Ctx {
                 }
                 let a: A = de(cmd, args)?;
                 ok(core
-                    .update_watch(a.id, &a.dest_dir, a.interval_minutes, a.enabled)
+                    .update_watch_for(
+                        a.id,
+                        &a.dest_dir,
+                        a.interval_minutes,
+                        a.enabled,
+                        caller != Caller::Local,
+                    )
                     .await?)
             }
             "remove_watch" => {

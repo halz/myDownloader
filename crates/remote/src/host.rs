@@ -73,8 +73,9 @@ struct State {
     conns: HashMap<u64, ConnEntry>,
     next_conn: u64,
     total_sockets: usize,
-    pre_total: usize,
-    pre_by_ip: HashMap<IpAddr, usize>,
+    /// Connections that have not finished the upgrade, by age.
+    pre: BTreeMap<u64, PreEntry>,
+    pre_seq: u64,
     /// Per controller: serializes its requests that carry a request id.
     dedupe: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
 }
@@ -139,22 +140,22 @@ impl Drop for Slot {
     }
 }
 
-/// Counts a connection that has not finished the upgrade.
+struct PreEntry {
+    ip: IpAddr,
+    /// Wakes the connection's task: it was evicted.
+    evict: Arc<Notify>,
+}
+
+/// A connection that has not finished the upgrade.
 struct PreSlot {
     inner: Arc<Inner>,
-    ip: IpAddr,
+    id: u64,
+    evict: Arc<Notify>,
 }
 
 impl Drop for PreSlot {
     fn drop(&mut self) {
-        let mut st = self.inner.st.lock().unwrap();
-        st.pre_total = st.pre_total.saturating_sub(1);
-        if let Some(c) = st.pre_by_ip.get_mut(&self.ip) {
-            *c = c.saturating_sub(1);
-            if *c == 0 {
-                st.pre_by_ip.remove(&self.ip);
-            }
-        }
+        self.inner.st.lock().unwrap().pre.remove(&self.id);
     }
 }
 
@@ -198,8 +199,8 @@ impl Host {
                     conns: HashMap::new(),
                     next_conn: 1,
                     total_sockets: 0,
-                    pre_total: 0,
-                    pre_by_ip: HashMap::new(),
+                    pre: BTreeMap::new(),
+                    pre_seq: 0,
                     dedupe: HashMap::new(),
                 }),
                 events,
@@ -479,20 +480,57 @@ impl Inner {
         })
     }
 
-    /// A connection that has not finished the upgrade; refused beyond the caps.
-    fn reserve_pre(self: &Arc<Self>, ip: IpAddr) -> Option<PreSlot> {
+    /// A connection that has not finished the upgrade is always taken in;
+    /// when a cap is full an older one is evicted instead, so connections
+    /// that never send anything cannot keep the owner out:
+    /// - one source address holds at most 8: its oldest goes (newest wins);
+    /// - 32 in all: the oldest of the address holding the most goes.
+    fn reserve_pre(self: &Arc<Self>, ip: IpAddr) -> PreSlot {
         let mut st = self.st.lock().unwrap();
-        if st.pre_total >= MAX_PRE_UPGRADE
-            || st.pre_by_ip.get(&ip).copied().unwrap_or(0) >= MAX_PRE_UPGRADE_PER_IP
-        {
-            return None;
+        let victim = {
+            let of_ip: Vec<u64> = st
+                .pre
+                .iter()
+                .filter(|(_, e)| e.ip == ip)
+                .map(|(id, _)| *id)
+                .collect();
+            if of_ip.len() >= MAX_PRE_UPGRADE_PER_IP {
+                of_ip.first().copied()
+            } else if st.pre.len() >= MAX_PRE_UPGRADE {
+                let mut count: HashMap<IpAddr, (usize, u64)> = HashMap::new();
+                for (id, e) in st.pre.iter() {
+                    let c = count.entry(e.ip).or_insert((0, *id));
+                    c.0 += 1;
+                }
+                // Most slots; among equals the one with the oldest connection.
+                count
+                    .into_iter()
+                    .max_by_key(|(_, (n, oldest))| (*n, std::cmp::Reverse(*oldest)))
+                    .map(|(_, (_, oldest))| oldest)
+            } else {
+                None
+            }
+        };
+        if let Some(v) = victim {
+            if let Some(e) = st.pre.remove(&v) {
+                e.evict.notify_one();
+            }
         }
-        st.pre_total += 1;
-        *st.pre_by_ip.entry(ip).or_insert(0) += 1;
-        Some(PreSlot {
+        st.pre_seq += 1;
+        let id = st.pre_seq;
+        let evict = Arc::new(Notify::new());
+        st.pre.insert(
+            id,
+            PreEntry {
+                ip,
+                evict: evict.clone(),
+            },
+        );
+        PreSlot {
             inner: self.clone(),
-            ip,
-        })
+            id,
+            evict,
+        }
     }
 
     fn pair_failed(&self, offer_id: u64) {
@@ -602,11 +640,9 @@ async fn accept_loop(inner: Arc<Inner>, listener: TcpListener) {
     loop {
         match listener.accept().await {
             Ok((s, peer)) => {
-                // Not yet upgraded: capped in all and per address.
-                let Some(pre) = inner.reserve_pre(peer.ip()) else {
-                    drop(s);
-                    continue;
-                };
+                // Not yet upgraded: capped in all and per address; beyond a
+                // cap an older such connection is closed instead.
+                let pre = inner.reserve_pre(peer.ip());
                 let i = inner.clone();
                 tokio::spawn(async move { handle_socket(i, s, pre).await });
             }
@@ -662,14 +698,16 @@ async fn handle_socket(inner: Arc<Inner>, stream: TcpStream, pre: PreSlot) {
     let cfg = WebSocketConfig::default()
         .max_message_size(Some(wire::MAX_WS_MESSAGE))
         .max_frame_size(Some(wire::MAX_WS_MESSAGE));
-    let ws = match tokio::time::timeout(
-        inner.tuning.pre_upgrade_timeout,
-        accept_hdr_async_with_config(stream, cb, Some(cfg)),
-    )
-    .await
-    {
-        Ok(Ok(ws)) => ws,
-        _ => return,
+    let evicted = pre.evict.clone();
+    let ws = tokio::select! {
+        r = tokio::time::timeout(
+            inner.tuning.pre_upgrade_timeout,
+            accept_hdr_async_with_config(stream, cb, Some(cfg)),
+        ) => match r {
+            Ok(Ok(ws)) => ws,
+            _ => return,
+        },
+        _ = evicted.notified() => return,
     };
     drop(pre);
     let Some((auth, slot)) = found.lock().unwrap().take() else {
@@ -820,8 +858,17 @@ async fn run_conn(inner: Arc<Inner>, ws: WebSocketStream<Sock>, auth: Auth, slot
             .map(|(k, _)| *k)
             .collect();
         same.sort_unstable();
-        let excess = (same.len() + 1).saturating_sub(MAX_SOCKETS_PER_TOKEN);
-        for old in same.into_iter().take(excess) {
+        // Sockets that never made a session go first, oldest first; one with a
+        // session only when all of them have one. (A thief without the key
+        // can open sockets but not sessions, so it cannot cut the owner's.)
+        let (mut order, with_session): (Vec<u64>, Vec<u64>) = same.into_iter().partition(|k| {
+            !st.conns
+                .get(k)
+                .is_some_and(|c| c.session.load(Ordering::SeqCst))
+        });
+        order.extend(with_session);
+        let excess = (order.len() + 1).saturating_sub(MAX_SOCKETS_PER_TOKEN);
+        for old in order.into_iter().take(excess) {
             if let Some(c) = st.conns.get(&old) {
                 c.kill.send_replace(true);
                 let _ = c.ctl.send(Ctl::Evict);

@@ -61,6 +61,8 @@ impl Core {
         }
         // `check_links` annotated already; the signatures below are the
         // watch's own bookkeeping for volumes on their way.
+        // From here to the package: one call at a time (a double tap).
+        let _atomic = self.inner.links_lock.lock().await;
         let pending = self.pending_signatures();
         // Files that are in the list already (a double tap, a second send):
         // queued, running, paused, or finished with the file still there.

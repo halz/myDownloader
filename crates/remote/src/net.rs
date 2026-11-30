@@ -71,8 +71,9 @@ impl Os {
 }
 
 /// Is this interface Tailscale's? Linux and Windows: its name says so
-/// (`tailscale0`, `Tailscale`). macOS names it `utunN`, like other tunnels;
-/// there the address range decides among those.
+/// (`tailscale0`, `Tailscale`); a Linux host therefore needs Tailscale's
+/// default interface name (a custom `--tun` name is not recognised). macOS names it `utunN`, like other tunnels;
+/// there any `utun` that carries an address of the tailnet ranges qualifies.
 pub fn is_tailnet_interface(name: &str, os: Os) -> bool {
     match os {
         Os::MacOs => name.to_ascii_lowercase().starts_with("utun"),

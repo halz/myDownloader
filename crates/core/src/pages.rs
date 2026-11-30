@@ -46,7 +46,7 @@ pub struct Validators {
 
 /// The one error for a page that is refused because of where it is: it says
 /// nothing about whether anything listens there.
-pub const BLOCKED_PAGE: &str = "このページは読み込めません（内部のアドレス）";
+pub const BLOCKED_PAGE: &str = "This page cannot be read (internal address)";
 
 /// Marks a refusal inside reqwest's error chain.
 #[derive(Debug)]
@@ -112,6 +112,11 @@ fn public_v6(v: Ipv6Addr) -> bool {
             (s[7] >> 8) as u8,
             s[7] as u8,
         ));
+    }
+    // 64:ff9b:1::/48 (local-use NAT64) and 2001::/32 (Teredo) hide an IPv4
+    // address that cannot be told from the address itself: not public.
+    if (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1) || (s[0] == 0x2001 && s[1] == 0) {
+        return false;
     }
     if s[0] == 0x2002 {
         return public_v4(Ipv4Addr::new(
@@ -386,15 +391,6 @@ fn net_error(e: &reqwest::Error) -> String {
     }
 }
 
-/// Reads one page for the owner of this PC.
-pub async fn fetch_page(
-    client: &PageClient,
-    page_url: &str,
-    validators: Option<&Validators>,
-) -> Result<PageOutcome, String> {
-    fetch_page_as(client, page_url, validators, false).await
-}
-
 /// Reads one page. `restricted`: on behalf of a remote controller or the
 /// browser extension, so only public addresses are read (every redirect and
 /// every address the name resolves to is checked). `Err` is a readable
@@ -545,6 +541,9 @@ mod tests {
             "::ffff:169.254.169.254",
             "64:ff9b::7f00:1",
             "64:ff9b::a00:1",
+            "64:ff9b:1::1",
+            "2001::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
             "2002:7f00:1::1",
             "2002:c0a8:101::1",
             "2001:db8::1",

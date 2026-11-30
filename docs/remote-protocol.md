@@ -53,10 +53,13 @@ Terms:
   - IPv4 in `100.64.0.0/10`;
   - IPv6 in `fd7a:115c:a1e0::/48`;
   - and only on Tailscale's own interface. Linux and Windows: the interface
-    name contains "tailscale" (any case). macOS: `utun*` (Tailscale's tunnel
-    has no distinctive name there). An address in these ranges on another
-    interface (a LAN, a container network, another VPN) is ignored, neither
-    bound nor advertised.
+    name contains "tailscale" (any case), so a Linux host needs Tailscale's
+    default interface name (`tailscale0`; a custom `--tun` name makes the
+    state `no_tailnet`). macOS: `utun*` (Tailscale's tunnel has no
+    distinctive name there), so any `utun` carrying a 100.64/10 or
+    `fd7a:115c:a1e0::/48` address qualifies. An address in these ranges on
+    another interface (a LAN, a container network, another VPN) is ignored,
+    neither bound nor advertised.
 - **No tailnet address.** If the host has none (Tailscale not installed, not
   running or logged out), the state is `no_tailnet` and it checks again every
   30 s. Addresses that appear or disappear are bound or released. Failing to
@@ -74,11 +77,18 @@ Terms:
     clients do not.
   - At most 4 concurrent sockets per token, 64 overall. When a fifth socket
     of a token authenticates, the **oldest** socket of that token is closed:
-    the newest wins, so a stolen token cannot keep the owner out.
+    the newest wins, so a stolen token cannot keep the owner out. Sockets
+    without a session go first; one with a session is closed only when all of
+    the token's sockets have one. A token without the key can open sockets
+    but not sessions, so it cannot cut the owner's session.
 - **Before the upgrade.** A connection that has not finished the HTTP
   upgrade is cut after 5 s (the WebSocket library accepts at most 64 KiB of request), and counts
-  against caps of 32 such connections at once and 8 per source address;
-  beyond them the connection is closed at once.
+  against caps of 32 such connections at once and 8 per source address.
+  A new connection is never refused for the caps: an older one is closed
+  instead. Within an address the oldest goes (newest wins); with 32 in all,
+  the oldest of the address that holds the most goes. So addresses that hold
+  silent connections cannot keep the owner out: the owner's connection from
+  its own address is never the one evicted while another address holds more.
 - **What the token is for.** It binds the socket to one device id, or to
   "pairing". It only keeps strangers from opening sockets: everything after
   the upgrade must also pass the Noise checks below.
@@ -114,8 +124,11 @@ Terms:
   connection. A request is not sent on a connection that has been silent for
   30 s without a session ping first, answered within 5 s; if it is not, the
   connection is dropped and made again once, then the request falls back as
-  for an unreachable host (`add_links_text` is kept, other commands fail). A
-  request that times out also drops its connection.
+  for an unreachable host (`add_links_text` is kept, other commands fail).
+  While a request waits and nothing has arrived for 10 s, the connection is
+  pinged with a 5 s deadline; no pong fails every waiting request ("connection
+  lost") and drops the connection. A request that merely times out does not
+  drop the connection or fail the others.
 - **Reconnects** use backoff 1 s → 60 s with jitter.
 
 ## Messages
@@ -212,9 +225,12 @@ closes the socket. Such events are logged as counts only.
 - When the host answers a kept request with an error, the request stays and
   is tried again after 1 min, then 2 min, doubling up to 1 h. After the
   fifth failed delivery it is dropped and `RemoteHost.pendingError` is set
-  to the host's error text. A delivery that succeeds clears the error.
+  to the host's error text. A delivery that succeeds clears the error, unless
+  something was dropped in the same pass: the reason of a drop is set after
+  the deliveries and stays until the next clean pass or until it is
+  dismissed.
 - A kept request older than 7 days is dropped, and `pendingError` says how
-  many links were dropped ("N 件のリンクを 7 日以内に届けられなかったため破棄しました").
+  many links were dropped ("N links could not be delivered within 7 days and were dropped").
 - When the host refuses this device (the upgrade is answered with 401), the
   kept requests for it are dropped and `pendingError` says the PC no longer
   accepts this device.
@@ -232,13 +248,17 @@ closes the socket. Such events are logged as counts only.
   100.64/10, IPv6 unique-local and link-local, unspecified, multicast and
   broadcast addresses are refused, as are names that resolve to them and
   redirects to them (checked when the connection is made). Every refusal
-  gives the same error, so it says nothing about what listens there. No
+  gives the same error ("This page cannot be read (internal address)"), so
+  it says nothing about what listens there. No
   proxy is used for such reads. A page read for the owner at this PC is
-  unchanged.
+  unchanged. A watch created or changed by a remote controller is marked and
+  read the same way on every check, scheduled ones included; the mark stays
+  until the watch is removed.
 - **Links already in the list.** `add_links_text` skips a link whose file is
   already an item of the download list (queued, running, paused, or finished
   with its file present) and counts it as skipped, so a double send adds
-  nothing twice.
+  nothing twice. The check and the adding are one step per engine, so two
+  sends at the same moment add it once.
 
 ## Pairing
 
@@ -372,10 +392,14 @@ reached.
   - `POST /v1/pair`, body `{ "code": "…", "name": "Chrome" }` →
     `{ "id": "…", "token": "…" }`.
     - `code` comes from `start_extension_pairing`. It is single-use and
-      valid for 10 minutes. Attempts are rate limited: at most one a second,
-      and after five wrong attempts one every 10 s. Wrong attempts do not end
-      the code, so another process cannot spoil it; it expires after its 10
-      minutes or when it is used.
+      valid for 10 minutes. Every attempt is checked and the right code is
+      accepted at once, whatever came before. A wrong answer is held back for
+      a second and wrong answers are handled one at a time, so guessing is
+      slow; no attempt ends or blocks the code, so another process cannot
+      spoil it. The code has 40 bits (32 letters and digits, 8 characters):
+      even 10 000 guesses a second for the 10 minutes it lives are 6·10⁶ of
+      1.1·10¹², about 5·10⁻⁶. It expires after its 10 minutes or when it is
+      used.
     - The request's `Origin` is recorded.
     - The token is 32 random bytes, base64url; only its SHA-256 is stored.
   - `POST /v1/targets`, body `{}` → `[{ "id": "local", "name": "<this PC>", "online": true }, { "id": "<hostId>", "name": …, "online": …, "role": … }, …]`.

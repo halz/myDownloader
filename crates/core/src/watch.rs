@@ -5,7 +5,7 @@ use crate::api::ApiError;
 use crate::core::{Core, ExistIndex, Inner};
 use crate::db::{SkippedRow, WatchRow};
 use crate::links::ParsedLink;
-use crate::pages::{fetch_page, PageContent, PageOutcome, Validators};
+use crate::pages::{fetch_page_as, PageContent, PageOutcome, Validators};
 use crate::types::*;
 use crate::util::now_secs;
 use std::collections::HashSet;
@@ -136,6 +136,20 @@ impl Core {
         interval_minutes: u32,
         download_existing: bool,
     ) -> R<WatchPage> {
+        self.add_watch_for(url, dest_dir, interval_minutes, download_existing, false)
+            .await
+    }
+
+    /// `restricted`: for a remote controller. The watch is marked, and its
+    /// page is read at public addresses only, now and on every later check.
+    pub async fn add_watch_for(
+        &self,
+        url: &str,
+        dest_dir: &str,
+        interval_minutes: u32,
+        download_existing: bool,
+        restricted: bool,
+    ) -> R<WatchPage> {
         let url = parse_page_url(url)?;
         check_interval(interval_minutes)?;
         let dest = crate::core::norm_dest(dest_dir)?;
@@ -143,7 +157,7 @@ impl Core {
         if self.inner.db.list_watches()?.iter().any(|w| w.url == url) {
             return Err("This page is already being watched".into());
         }
-        let page = match fetch_page(&self.inner.pages, &url, None).await {
+        let page = match fetch_page_as(&self.inner.pages, &url, None, restricted).await {
             Ok(PageOutcome::Page(p)) => p,
             Ok(PageOutcome::NotModified) => return Err("The page could not be read".into()),
             Err(e) => return Err(format!("The page could not be read: {e}")),
@@ -155,6 +169,7 @@ impl Core {
             interval_minutes,
             &dest,
             next_time(now, interval_minutes),
+            restricted,
         )?;
         let row = self
             .inner
@@ -202,6 +217,20 @@ impl Core {
         interval_minutes: u32,
         enabled: bool,
     ) -> R<WatchPage> {
+        self.update_watch_for(id, dest_dir, interval_minutes, enabled, false)
+            .await
+    }
+
+    /// `restricted`: for a remote controller; the watch is marked from now on
+    /// (a mark is never taken off by a later change of the owner).
+    pub async fn update_watch_for(
+        &self,
+        id: i64,
+        dest_dir: &str,
+        interval_minutes: u32,
+        enabled: bool,
+        restricted: bool,
+    ) -> R<WatchPage> {
         check_interval(interval_minutes)?;
         let dest = crate::core::norm_dest(dest_dir)?;
         let _g = self.inner.watch_lock.lock().await;
@@ -224,6 +253,9 @@ impl Core {
         self.inner
             .db
             .update_watch_settings(id, &dest, interval_minutes, enabled, next)?;
+        if restricted {
+            self.inner.db.set_watch_restricted(id)?;
+        }
         self.watch_event();
         let w = self.inner.db.get_watch(id)?.ok_or("The watch vanished")?;
         Ok(self.watch_dto(&w))
@@ -294,7 +326,13 @@ impl Core {
             last_modified: w.last_modified.clone(),
         };
         let have = validators.etag.is_some() || validators.last_modified.is_some();
-        let outcome = fetch_page(&self.inner.pages, &w.url, have.then_some(&validators)).await;
+        let outcome = fetch_page_as(
+            &self.inner.pages,
+            &w.url,
+            have.then_some(&validators),
+            w.restricted,
+        )
+        .await;
         match outcome {
             Err(e) => db.set_watch_checked(id, now, None, Some(&e), None, next)?,
             Ok(PageOutcome::NotModified) => {

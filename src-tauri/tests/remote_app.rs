@@ -870,10 +870,7 @@ async fn a_pairing_code_works_once_and_wrong_guesses_cannot_end_it() {
     let a = app(true).await;
     let (_, port) = a.turn_on(true).await;
     // (shorter waits than the real 1 s / 10 s)
-    a.ctx
-        .remote
-        .ext
-        .set_attempt_gaps(Duration::from_millis(60), Duration::from_millis(500));
+    a.ctx.remote.ext.set_wrong_delay(Duration::from_millis(60));
     let pair = |code: String| {
         let h = hdrs(port, CHROME, None);
         async move {
@@ -1075,51 +1072,81 @@ fn if_addrs_v4() -> Vec<std::net::Ipv4Addr> {
 }
 
 #[tokio::test]
-async fn attempts_at_a_pairing_code_are_rate_limited() {
+async fn wrong_codes_are_held_back_but_the_right_one_is_never_kept_waiting() {
     let a = app(true).await;
     let (_, port) = a.turn_on(true).await;
-    let code = a.cmd("start_extension_pairing", json!({})).await.unwrap()["code"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let attempt = |c: String| {
-        let h = hdrs(port, CHROME, None);
-        async move {
-            http(
-                port,
-                "POST",
-                "/v1/pair",
-                &h,
-                Some(json!({"code": c, "name": "Chrome"}).to_string().as_bytes()),
-            )
-            .await
-            .status
-        }
-    };
-    // At most one attempt a second: a second one at once is refused, even
-    // with the right code, and does not restart the wait.
-    assert_eq!(attempt("WRONG000".into()).await, 403);
-    assert_eq!(attempt(code.clone()).await, 403, "too soon");
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    // After five wrong attempts the wait is ten seconds.
-    for i in 0..4 {
-        assert_eq!(attempt(format!("WRONG{:03}", i + 1)).await, 403);
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-    }
-    assert_eq!(attempt("WRONG009".into()).await, 403);
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    assert_eq!(
-        attempt(code.clone()).await,
-        403,
-        "the slow rate: ten seconds"
-    );
-    assert!(a
-        .cmd("list_extensions", json!({}))
+    let attempt = move |c: String| async move {
+        http(
+            port,
+            "POST",
+            "/v1/pair",
+            &hdrs(port, CHROME, None),
+            Some(json!({"code": c, "name": "Chrome"}).to_string().as_bytes()),
+        )
         .await
-        .unwrap()
-        .as_array()
-        .unwrap()
-        .is_empty());
+        .status
+    };
+    a.cmd("start_extension_pairing", json!({})).await.unwrap();
+    // A wrong answer takes a second, and they go one at a time.
+    let t0 = Instant::now();
+    assert_eq!(attempt("WRONG000".into()).await, 403);
+    assert!(
+        t0.elapsed() >= Duration::from_millis(900),
+        "{:?}",
+        t0.elapsed()
+    );
+    let t0 = Instant::now();
+    let (x, y) = tokio::join!(attempt("WRONG001".into()), attempt("WRONG002".into()));
+    assert_eq!((x, y), (403, 403));
+    assert!(
+        t0.elapsed() >= Duration::from_millis(1800),
+        "serialized: {:?}",
+        t0.elapsed()
+    );
+    // A process hammering wrong codes in parallel, a few at a time and with
+    // a crowd, for as long as it likes ...
+    let mut paired = 0;
+    for crowd in [4usize, 40] {
+        let code = a.cmd("start_extension_pairing", json!({})).await.unwrap()["code"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut hammer = vec![];
+        for n in 0..crowd {
+            let (stop, attempt) = (stop.clone(), attempt);
+            hammer.push(tokio::spawn(async move {
+                let mut i = 0;
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    attempt(format!("HAMMER{n:02}{i}")).await;
+                    i += 1;
+                }
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        // ... does not keep the owner's right code waiting or refused.
+        let t0 = Instant::now();
+        assert_eq!(attempt(code).await, 200, "crowd of {crowd}");
+        assert!(
+            t0.elapsed() < Duration::from_millis(1000),
+            "crowd of {crowd}: {:?}",
+            t0.elapsed()
+        );
+        paired += 1;
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        for h in hammer {
+            h.abort();
+        }
+    }
+    assert_eq!(
+        a.cmd("list_extensions", json!({}))
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        paired
+    );
 }
 
 // ------------------------------------------------- pages read for others
@@ -1146,7 +1173,7 @@ async fn internal_service() -> Internal {
     Internal { port, hits }
 }
 
-const BLOCKED: &str = "このページは読み込めません（内部のアドレス）";
+const BLOCKED: &str = "This page cannot be read (internal address)";
 
 #[tokio::test]
 async fn pages_are_read_at_public_addresses_only_for_remote_callers_and_the_extension() {
@@ -1193,6 +1220,33 @@ async fn pages_are_read_at_public_addresses_only_for_remote_callers_and_the_exte
         0,
         "the extension cannot probe this PC"
     );
+    // A watch is a page read again and again: from a remote controller it is
+    // refused at once, and one it changes is read the same way afterwards.
+    let wargs = json!({"url": page, "destDir": a.env.dest_str(), "intervalMinutes": 15, "downloadExisting": false});
+    let e = a
+        .ctx
+        .dispatch(Caller::Remote(Role::Full), "add_watch", wargs.clone())
+        .await
+        .unwrap_err();
+    assert!(e.contains(BLOCKED), "{e}");
+    assert_eq!(s.hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let w = a.cmd("add_watch", wargs).await.unwrap();
+    let hits = s.hits.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(hits, 1, "the owner's watch reads the page");
+    a.ctx
+        .dispatch(
+            Caller::Remote(Role::Full),
+            "update_watch",
+            json!({"id": w["id"], "destDir": a.env.dest_str(), "intervalMinutes": 30, "enabled": true}),
+        )
+        .await
+        .unwrap();
+    let w = a
+        .cmd("check_watch_now", json!({"id": w["id"]}))
+        .await
+        .unwrap();
+    assert_eq!(w["lastError"], json!(BLOCKED));
+    assert_eq!(s.hits.load(std::sync::atomic::Ordering::SeqCst), hits);
     // The owner at this PC: unchanged, the page is read (and has no links).
     let e = a.cmd("add_links_text", args).await.unwrap_err();
     assert_ne!(e, BLOCKED);

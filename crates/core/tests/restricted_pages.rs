@@ -8,7 +8,7 @@ use mydownloader_core::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-const BLOCKED: &str = "このページは読み込めません（内部のアドレス）";
+const BLOCKED: &str = "This page cannot be read (internal address)";
 
 struct Internal {
     port: u16,
@@ -196,4 +196,43 @@ async fn a_name_that_points_inward_is_refused_when_the_connection_is_made() {
         .unwrap_err();
     assert_eq!(e, BLOCKED, "{name}");
     assert_eq!(s.hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watch_made_or_changed_from_outside_is_read_at_public_addresses_only_on_every_check() {
+    let (core, dir, _m) = core_with(false).await;
+    let s = internal_service().await;
+    let page = format!("http://127.0.0.1:{}/html", s.port);
+    let dest = dir.path().join("dl").to_string_lossy().into_owned();
+    // From outside, a new watch is refused at once.
+    let e = core
+        .add_watch_for(&page, &dest, 15, false, true)
+        .await
+        .unwrap_err();
+    assert!(e.contains(BLOCKED), "{e}");
+    assert_eq!(s.hits.load(Ordering::SeqCst), 0);
+    assert!(core.list_watches().unwrap().is_empty());
+    // The owner's own watch of the same page works as before ...
+    let w = core.add_watch(&page, &dest, 15, false).await.unwrap();
+    assert_eq!(s.hits.load(Ordering::SeqCst), 1);
+    let w = core.check_watch_now(w.id).await.unwrap();
+    assert_eq!(w.last_error, None);
+    assert_eq!(s.hits.load(Ordering::SeqCst), 2);
+    // ... until a remote controller changes it: from then on its checks
+    // (scheduled ones too, they use the same path) are restricted.
+    core.update_watch_for(w.id, &dest, 30, true, true)
+        .await
+        .unwrap();
+    let w = core.check_watch_now(w.id).await.unwrap();
+    assert_eq!(w.last_error.as_deref(), Some(BLOCKED));
+    assert_eq!(
+        s.hits.load(Ordering::SeqCst),
+        2,
+        "no further request reached the service"
+    );
+    // The owner changing it later does not lift the mark.
+    core.update_watch(w.id, &dest, 30, true).await.unwrap();
+    let w = core.check_watch_now(w.id).await.unwrap();
+    assert_eq!(w.last_error.as_deref(), Some(BLOCKED));
+    assert_eq!(s.hits.load(Ordering::SeqCst), 2);
 }
