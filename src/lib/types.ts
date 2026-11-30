@@ -532,6 +532,245 @@ export interface Commands {
   set_settings: { args: { settings: Settings }; result: Settings };
   /** Opens the directory that holds the API log. */
   open_log_dir: { args: Record<string, never>; result: null };
+
+  // ---- remote control (0.3.0); see docs/remote-protocol.md ----
+  //
+  // None of the commands in this block can be called from a remote device
+  // (see REMOTE_DENIED). They configure this device's own side.
+
+  /** What this build can do. The Android app is a remote control only. */
+  get_app_info: { args: Record<string, never>; result: AppInfo };
+
+  /** This device's remote settings and identity. */
+  get_remote_config: { args: Record<string, never>; result: RemoteConfig };
+  /**
+   * Saves and applies the remote settings (connects to or leaves the relay,
+   * starts or stops the loopback endpoint for the browser extension).
+   * Rejects an invalid relay URL (https only; http only for loopback) or an
+   * out-of-range port. `deviceId` is ignored.
+   */
+  set_remote_config: { args: { config: RemoteConfig }; result: RemoteConfig };
+  /** Relay connection state; also sent as `remote:status`. */
+  get_remote_status: { args: Record<string, never>; result: RemoteStatus };
+
+  /**
+   * Host side (desktop only): makes a one-time pairing offer for a new
+   * controller. Rejects when remote control is off or no relay URL is set.
+   * A new offer replaces the previous one. The offer expires after 10
+   * minutes or after one successful pairing.
+   */
+  start_pairing: { args: { role: DeviceRole }; result: PairingOffer };
+  cancel_pairing: { args: Record<string, never>; result: null };
+  /** Host side: the controllers allowed to operate this PC. */
+  list_devices: { args: Record<string, never>; result: PairedDevice[] };
+  /** Host side: rename a controller or change what it may do. */
+  update_device: { args: { id: string; name: string; role: DeviceRole }; result: PairedDevice };
+  /**
+   * Host side: the controller can no longer operate this PC. Its open
+   * session is closed at once, its queued messages are dropped and the relay
+   * room token is rotated so it cannot use the relay room either.
+   */
+  revoke_device: { args: { id: string }; result: null };
+
+  /** Controller side: the PCs this device can operate. */
+  list_hosts: { args: Record<string, never>; result: RemoteHost[] };
+  /**
+   * Controller side: pairs with the PC that showed `code` (the text form of
+   * a `PairingOffer`, from the QR code or typed/pasted). `name` is how this
+   * device introduces itself. Rejects an expired, used or malformed code, or
+   * when the PC cannot be reached.
+   */
+  pair_with_host: { args: { code: string; name: string }; result: RemoteHost };
+  /** Controller side: forget a PC (it should also revoke this device). */
+  forget_host: { args: { hostId: string }; result: null };
+  /**
+   * Controller side: runs `cmd` with `args` on the PC `hostId` and returns
+   * its result, or rejects with that PC's error text, or with a local error
+   * when the PC is offline (except `add_links_text`, which is queued, see
+   * there) or the command is not allowed remotely. `cmd` is any key of
+   * `Commands` that is not in REMOTE_DENIED.
+   */
+  remote_invoke: { args: { hostId: string; cmd: string; args: unknown }; result: unknown };
+
+  /**
+   * Adds the Rapidgator links (and link-list page URLs) found in `text`, the
+   * way the share menu, the browser extension and a queued message do: the
+   * links are checked with this PC's account and the online ones are queued
+   * as one package, skipping existing files and duplicate volumes as a watch
+   * does. `destDir` null: this PC's default destination. `packageName` null:
+   * from the page title or the first link. Rejects when `text` holds no
+   * link or page URL.
+   *
+   * Through `remote_invoke`, when the PC is offline the request is queued at
+   * the relay (encrypted) for up to 7 days and the result is
+   * `{ queued: 0, skipped: 0, deferred: true }`.
+   */
+  add_links_text: {
+    args: {
+      text: string;
+      destDir: string | null;
+      packageName: string | null;
+      /** The page the link was taken from, if known (the browser tab). */
+      sourceUrl: string | null;
+    };
+    result: AddLinksResult;
+  };
+  /**
+   * What a controller needs to pick a destination on this PC: its name, its
+   * default destination and recent destinations. Allowed for 'addOnly'.
+   */
+  get_host_info: { args: Record<string, never>; result: HostInfo };
+
+  /**
+   * Desktop only: a one-time code (8 characters, 10 minutes) the browser
+   * extension exchanges for its token on the loopback endpoint. Rejects
+   * when the extension endpoint is off.
+   */
+  start_extension_pairing: { args: Record<string, never>; result: { code: string; expiresAt: number } };
+  /** Desktop only: browser extensions connected to this PC. */
+  list_extensions: { args: Record<string, never>; result: ExtensionClient[] };
+  revoke_extension: { args: { id: string }; result: null };
+}
+
+/**
+ * Commands a remote device may never call, whatever its role: they enter or
+ * remove secrets, act on this PC's screen or file manager, or change the
+ * remote setup itself. Everything else in `Commands` is allowed for a
+ * 'full' controller; an 'addOnly' controller may call only
+ * REMOTE_ADD_ONLY. The host enforces this; the UI uses it to disable
+ * controls when operating another PC.
+ */
+export const REMOTE_DENIED = [
+  'login',
+  'logout',
+  'set_ai_key',
+  'test_ai',
+  'browse_folder',
+  'reveal_item',
+  'open_package_dir',
+  'open_log_dir',
+  'get_app_info',
+  'get_remote_config',
+  'set_remote_config',
+  'get_remote_status',
+  'start_pairing',
+  'cancel_pairing',
+  'list_devices',
+  'update_device',
+  'revoke_device',
+  'list_hosts',
+  'pair_with_host',
+  'forget_host',
+  'remote_invoke',
+  'start_extension_pairing',
+  'list_extensions',
+  'revoke_extension',
+] as const satisfies readonly (keyof Commands)[];
+
+/** All an 'addOnly' controller may call. */
+export const REMOTE_ADD_ONLY = ['add_links_text', 'get_host_info'] as const satisfies readonly (keyof Commands)[];
+
+// --------------------------------------------------------- remote control
+
+export interface AppInfo {
+  version: string;
+  /** 'android': remote control only, no downloads of its own. */
+  platform: 'desktop' | 'android';
+  /** False on Android: every screen operates a remote PC. */
+  canDownload: boolean;
+}
+
+/** 'full': everything not in REMOTE_DENIED. 'addOnly': REMOTE_ADD_ONLY only. */
+export type DeviceRole = 'full' | 'addOnly';
+export type DeviceKind = 'desktop' | 'android';
+
+export interface RemoteConfig {
+  /** Off by default. When off nothing connects to the relay. */
+  enabled: boolean;
+  /** e.g. https://mydownloader-relay.example.workers.dev; '' until set. */
+  relayUrl: string;
+  /** How this device is shown to the others. */
+  deviceName: string;
+  /** Read-only: this device's id (derived from its public key). */
+  deviceId: string;
+  /** Desktop only: the loopback endpoint for the browser extension. Off by default. */
+  extensionEnabled: boolean;
+  /** 1024..65535, default 47821. */
+  extensionPort: number;
+}
+
+export type RelayState = 'off' | 'connecting' | 'connected' | 'error';
+
+export interface RemoteStatus {
+  relay: RelayState;
+  /** Why the relay is not reachable (state 'error'). */
+  error: string | null;
+  /** When the next reconnect is tried, unix seconds. */
+  retryAt: number | null;
+}
+
+/**
+ * A pairing offer shown by the host. `code` is the whole offer as text
+ * (scheme in docs/remote-protocol.md); the UI draws it as a QR code and
+ * shows it for copying. It carries a one-time secret: never log it.
+ */
+export interface PairingOffer {
+  code: string;
+  role: DeviceRole;
+  /** unix seconds */
+  expiresAt: number;
+}
+
+/** A controller allowed to operate this PC (host side). */
+export interface PairedDevice {
+  id: string;
+  name: string;
+  kind: DeviceKind;
+  role: DeviceRole;
+  /** unix seconds */
+  pairedAt: number;
+  lastSeenAt: number | null;
+  /** Has an open session right now. */
+  connected: boolean;
+}
+
+/** A PC this device can operate (controller side). */
+export interface RemoteHost {
+  id: string;
+  name: string;
+  /** What this device may do there. */
+  role: DeviceRole;
+  /** The PC is connected to the relay right now. */
+  online: boolean;
+  lastSeenAt: number | null;
+  /** add_links_text requests waiting at the relay for this PC. */
+  pendingLinks: number;
+}
+
+export interface HostInfo {
+  name: string;
+  defaultDestDir: string;
+  recentDestDirs: string[];
+}
+
+export interface AddLinksResult {
+  /** Links queued for download. */
+  queued: number;
+  /** Links held back as existing, duplicate or offline. */
+  skipped: number;
+  /** The PC was offline: the request waits at the relay. */
+  deferred: boolean;
+}
+
+/** A browser extension connected to this PC's loopback endpoint. */
+export interface ExtensionClient {
+  id: string;
+  /** e.g. "Chrome", from the extension's own report. */
+  name: string;
+  /** The extension's origin, fixed at pairing (chrome-extension://… or moz-extension://…). */
+  origin: string;
+  pairedAt: number;
+  lastUsedAt: number | null;
 }
 
 // ---------------------------------------------------------- batch rename
@@ -633,4 +872,28 @@ export interface Events {
    */
   'watches:added': { watchId: number; title: string; count: number; skipped: number };
   'auth:required': AuthRequiredEvent;
+
+  // ---- remote control (0.3.0) ----
+  'remote:status': RemoteStatus;
+  /** Host side: the device list changed (paired, renamed, revoked, connected). */
+  'remote:devices': null;
+  /** Controller side: the host list changed (paired, forgotten, online state, pending count). */
+  'remote:hosts': null;
+  /**
+   * Controller side: an event of the PC `hostId` (any key of `Events` except
+   * the `remote:*` ones, with that event's payload). Sent only while a
+   * screen of this device operates that PC (see docs/remote-protocol.md,
+   * "attach"). `downloads:progress` arrives at most once a second.
+   */
+  'remote:event': { hostId: string; name: string; payload: unknown };
+  /**
+   * Host side: links arrived from a controller, the share menu or the browser
+   * extension, and were handled by `add_links_text`. For a toast.
+   */
+  'remote:links-added': { from: string; queued: number; skipped: number };
+  /**
+   * Android only: text shared to the app from another app's share menu
+   * (also delivered at start-up when the app was launched by a share).
+   */
+  'share:received': { text: string };
 }
