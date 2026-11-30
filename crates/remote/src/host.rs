@@ -926,7 +926,7 @@ async fn run_conn(inner: Arc<Inner>, ws: WebSocketStream<Sock>, auth: Auth, slot
                     break 'conn;
                 };
                 // `0x07` without a session says nothing and keeps nothing alive.
-                if !(ty == wire::T_CLOSED && session.is_none()) {
+                if true {
                     last_traffic = Instant::now();
                 }
                 match (&auth, ty) {
@@ -1094,7 +1094,7 @@ async fn run_conn(inner: Arc<Inner>, ws: WebSocketStream<Sock>, auth: Auth, slot
                 }
                 if matches!(auth, Auth::Device{..})
                     && session.is_none()
-                    && false
+                    && without_session_since.elapsed() > inner.tuning.session_deadline
                 {
                     break 'conn;
                 }
