@@ -1,30 +1,60 @@
 //! myDownloader desktop shell: wires `mydownloader-core` into a Tauri window.
+//!
+//! On Android the same crate is the remote-control app: no download engine,
+//! host listener, extension endpoint or clipboard monitor, see [`android`].
 
+// The Android app's commands; also built for the unit tests.
+#[cfg(any(target_os = "android", test))]
+mod android;
+#[cfg(not(target_os = "android"))]
 mod clipboard;
+#[cfg(not(target_os = "android"))]
 pub mod commands;
+#[cfg(not(target_os = "android"))]
 pub mod extension;
+// The Android app's file stores; also built for the unit tests.
+#[cfg(any(target_os = "android", test))]
+pub mod mobile_stores;
+#[cfg(not(target_os = "android"))]
 pub mod remote_app;
+#[cfg(not(target_os = "android"))]
 pub mod remote_stores;
+#[cfg(not(target_os = "android"))]
 pub mod secrets;
 
+#[cfg(not(target_os = "android"))]
 use commands::{Ctx, Late};
+#[cfg(not(target_os = "android"))]
 use mydownloader_core::{Core, CoreConfig};
+#[cfg(not(target_os = "android"))]
 use mydownloader_remote::{Caller, Notifier, SecretStore, Tuning};
+#[cfg(not(target_os = "android"))]
 use remote_app::RemoteApp;
+#[cfg(not(target_os = "android"))]
 use std::path::PathBuf;
+#[cfg(not(target_os = "android"))]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_os = "android"))]
 use std::sync::Arc;
+#[cfg(not(target_os = "android"))]
 use std::time::Duration;
+#[cfg(not(target_os = "android"))]
 use tauri::ipc::InvokeBody;
+#[cfg(not(target_os = "android"))]
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
+#[cfg(not(target_os = "android"))]
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+#[cfg(not(target_os = "android"))]
 use tokio::sync::broadcast::error::RecvError;
 
 /// Upper bound for the graceful stop on exit; offsets are saved well before.
+#[cfg(not(target_os = "android"))]
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 
+#[cfg(not(target_os = "android"))]
 struct ShuttingDown(AtomicBool);
 
+#[cfg(not(target_os = "android"))]
 fn default_download_dir(app: &AppHandle) -> PathBuf {
     let path = app.path();
     path.download_dir()
@@ -34,7 +64,7 @@ fn default_download_dir(app: &AppHandle) -> PathBuf {
 
 /// Debug builds only: `MYDOWNLOADER_API_BASE` points the app at a local mock
 /// of the Rapidgator API. The whole override is compiled out of release builds.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, not(target_os = "android")))]
 fn apply_debug_overrides(cfg: &mut CoreConfig) {
     if let Ok(base) = std::env::var("MYDOWNLOADER_API_BASE") {
         if !base.trim().is_empty() {
@@ -57,18 +87,21 @@ fn apply_debug_overrides(cfg: &mut CoreConfig) {
     }
 }
 
-#[cfg(not(debug_assertions))]
+#[cfg(all(not(debug_assertions), not(target_os = "android")))]
 fn apply_debug_overrides(_cfg: &mut CoreConfig) {}
 
+#[cfg(not(target_os = "android"))]
 /// Sends remote-control events (`remote:status`, ...) to the window.
 struct TauriNotifier(AppHandle);
 
+#[cfg(not(target_os = "android"))]
 impl Notifier for TauriNotifier {
     fn emit(&self, name: &str, payload: serde_json::Value) {
         let _ = self.0.emit(name, payload);
     }
 }
 
+#[cfg(not(target_os = "android"))]
 /// The key store: the OS keychain. Debug builds only:
 /// `MYDOWNLOADER_REMOTE_SECRETS_FILE` names a file instead, so that several
 /// instances can run on one machine in tests.
@@ -82,6 +115,7 @@ fn remote_secrets() -> Arc<dyn SecretStore> {
     Arc::new(secrets::RemoteKeychain)
 }
 
+#[cfg(not(target_os = "android"))]
 /// Protocol timings. Debug builds only: `MYDOWNLOADER_REMOTE_TEST_LOOPBACK=1`
 /// lets the host listen on and accept offers naming 127.0.0.1, for tests on a
 /// machine without a tailnet. Compiled out of release builds, and never
@@ -99,6 +133,7 @@ fn remote_tuning() -> Tuning {
     t
 }
 
+#[cfg(not(target_os = "android"))]
 /// Forwards every core event to the webview under its contract name.
 fn forward_events(app: AppHandle, core: &Core) {
     let mut rx = core.subscribe();
@@ -120,6 +155,7 @@ fn forward_events(app: AppHandle, core: &Core) {
     });
 }
 
+#[cfg(not(target_os = "android"))]
 fn focus_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
@@ -128,6 +164,7 @@ fn focus_main_window(app: &AppHandle) {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 /// Hides the window, stops transfers through `Core::shutdown` (offsets are
 /// saved) and exits. Runs at most once.
 fn begin_shutdown(app: &AppHandle) {
@@ -153,6 +190,7 @@ fn begin_shutdown(app: &AppHandle) {
     });
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn run() {
     let app = tauri::Builder::default()
         // Must be the first plugin: a second launch focuses the first window.
@@ -267,4 +305,11 @@ pub fn run() {
             begin_shutdown(handle);
         }
     });
+}
+
+/// The Android app: a remote control only (see `android.rs`).
+#[cfg(target_os = "android")]
+#[tauri::mobile_entry_point]
+pub fn run() {
+    android::run()
 }

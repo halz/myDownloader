@@ -23,13 +23,19 @@ export function usePairFlow(initialName = '') {
     setInfo(null);
     setError(null);
   };
-  const check = async () => {
+  const inspect = async (c: string) => {
     setBusy(true);
     setError(null);
-    const r = await inspectCode(code);
+    const r = await inspectCode(c);
     setBusy(false);
     if ('error' in r) setError(r.error);
     else setInfo(r.info);
+  };
+  const check = () => inspect(code);
+  /** A scanned code: fills the field and goes through the same inspect-and-confirm step as a pasted one. */
+  const scanned = (c: string) => {
+    setCodeRaw(c);
+    void inspect(c);
   };
   const confirm = async () => {
     setBusy(true);
@@ -43,7 +49,7 @@ export function usePairFlow(initialName = '') {
       setInfo(null);
     }
   };
-  return { code, setCode, name, setName, info, busy, error, check, confirm, cancel: () => setInfo(null) };
+  return { code, setCode, scanned, name, setName, info, busy, error, check, confirm, cancel: () => setInfo(null) };
 }
 
 export type PairFlow = ReturnType<typeof usePairFlow>;

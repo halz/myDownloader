@@ -727,9 +727,9 @@ def run_remote_mode():
     A = {**J, "Origin": EXT, "Authorization": "Bearer " + tok}
     st, b = req("POST", "/v1/pair", {**J, "Origin": EXT}, {"code": ec["code"], "name": "Chrome"})
     ok(st == 403, "the code works once")
-    st, b = req("GET", "/v1/targets", {**A, "Origin": "moz-extension://other"})
+    st, b = req("POST", "/v1/targets", {**A, "Origin": "moz-extension://other"}, {})
     ok(st == 403, "the token is bound to the origin it was paired from")
-    st, b = req("GET", "/v1/targets", A)
+    st, b = req("POST", "/v1/targets", A, {})
     tg = json.loads(b)
     ok(st == 200 and tg[0]["id"] == "local" and tg[1]["id"] == host_id and tg[1]["online"], f"targets: {tg}")
     n0 = sum(len(p["items"]) for p in packages(hw))
@@ -739,7 +739,7 @@ def run_remote_mode():
     exts = cw.invoke("list_extensions")
     ok(len(exts) == 1 and exts[0]["origin"] == EXT and exts[0]["name"] == "Chrome", f"list_extensions: {exts}")
     cw.invoke("revoke_extension", id=exts[0]["id"])
-    st, b = req("GET", "/v1/targets", A)
+    st, b = req("POST", "/v1/targets", A, {})
     ok(st == 403, "a revoked extension is refused at once")
 
     # ---- links for a host that is not reachable are kept and added when it is back

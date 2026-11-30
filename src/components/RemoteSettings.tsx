@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ConfirmDialog, Icon, Spinner } from './common';
 import { PairingDialog } from './PairingDialog';
 import { PairActions, usePairFlow } from './PairFlow';
+import { ScanCodeButton } from './RemoteViews';
 import { Group, Row, WideRow } from './SettingsParts';
 import { HostBadges } from './TargetSwitcher';
 import { refreshHosts, switchTarget } from '../lib/actions';
@@ -409,6 +410,7 @@ function HostsGroup({ cfg }: { cfg: RemoteConfig }) {
       <div className="mt-2 border-t border-line pt-3">
         <h4 className="m-0 mb-1 text-[13px] font-semibold">{t('remote.addPc')}</h4>
         <p className="m-0 mb-2 text-[12px] text-muted">{t('remote.addPcHint')}</p>
+        {isAndroid() && <ScanCodeButton onCode={f.scanned} />}
         <WideRow label={t('remote.pair.codeLabel')} htmlFor="host-code">
           <textarea id="host-code" className="input selectable w-full font-mono text-[12px]" rows={3} value={code} onChange={(e) => setCode(e.target.value)} placeholder="mydl1:…" autoComplete="off" spellCheck={false} />
         </WideRow>

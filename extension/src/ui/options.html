@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>myDownloader</title>
+  <link rel="stylesheet" href="options.css">
+</head>
+<body>
+  <main>
+    <h1 data-i18n="optTitle"></h1>
+
+    <section aria-labelledby="h-conn">
+      <h2 id="h-conn" data-i18n="optConnection"></h2>
+      <label for="port" data-i18n="optPortLabel"></label>
+      <div class="row">
+        <input id="port" inputmode="numeric" autocomplete="off" spellcheck="false" maxlength="5">
+        <button id="save-port" type="button" data-i18n="optSave"></button>
+      </div>
+      <p class="hint" data-i18n="optPortHint"></p>
+    </section>
+
+    <section aria-labelledby="h-pair">
+      <h2 id="h-pair" data-i18n="optPairing"></h2>
+      <p id="state" class="state" role="status"></p>
+
+      <div id="unpaired" hidden>
+        <p class="hint" data-i18n="optPairHint"></p>
+        <label for="code" data-i18n="optCodeLabel"></label>
+        <div class="row">
+          <input id="code" class="code" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="12" placeholder="ABCD2345">
+          <button id="pair" type="button" data-i18n="optPair"></button>
+        </div>
+      </div>
+
+      <div id="paired" hidden>
+        <div class="row">
+          <button id="check" type="button" data-i18n="optCheck"></button>
+          <button id="disconnect" type="button" class="danger" data-i18n="optDisconnect"></button>
+        </div>
+        <p class="hint" data-i18n="optDisconnectHint"></p>
+      </div>
+    </section>
+
+    <section id="targets-section" aria-labelledby="h-targets" hidden>
+      <h2 id="h-targets" data-i18n="optTargets"></h2>
+      <div class="row">
+        <select id="default-target" aria-labelledby="h-targets"></select>
+        <button id="refresh" type="button" data-i18n="optRefresh"></button>
+      </div>
+      <p class="hint" data-i18n="optTargetsHint"></p>
+    </section>
+
+    <p id="message" class="message" role="status" aria-live="polite"></p>
+  </main>
+  <script src="options.js"></script>
+</body>
+</html>

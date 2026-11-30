@@ -309,8 +309,10 @@ reached.
       valid for 10 minutes. Five wrong codes end the current code.
     - The request's `Origin` is recorded.
     - The token is 32 random bytes, base64url; only its SHA-256 is stored.
-  - `GET /v1/targets` → `[{ "id": "local", "name": "<this PC>", "online": true }, { "id": "<hostId>", "name": …, "online": …, "role": … }, …]`.
-    The list is this PC plus the hosts it controls.
+  - `POST /v1/targets`, body `{}` → `[{ "id": "local", "name": "<this PC>", "online": true }, { "id": "<hostId>", "name": …, "online": …, "role": … }, …]`.
+    The list is this PC plus the hosts it controls. It is a POST because
+    Chrome sends no `Origin` on an extension's GET requests, and every request
+    must carry the origin the token was paired from.
   - `POST /v1/links`, body
     `{ "target": "local"|"<hostId>", "text": "…", "sourceUrl": "…"|null }` →
     `AddLinksResult`.

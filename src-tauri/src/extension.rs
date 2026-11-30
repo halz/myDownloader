@@ -294,7 +294,9 @@ async fn handle(State(s): State<Shared>, req: Request) -> Response {
     }
     match (&parts.method, path.as_str()) {
         (&Method::POST, "/v1/pair") => pair(&s, &origin, &bytes),
-        (&Method::GET, "/v1/targets") => targets(&s, client.expect("checked")).await,
+        // POST, not GET: Chrome sends no Origin on an extension's GET, and
+        // every request must carry the Origin the token was paired from.
+        (&Method::POST, "/v1/targets") => targets(&s, client.expect("checked")).await,
         (&Method::POST, "/v1/links") => links(&s, client.expect("checked"), &bytes).await,
         _ => status(StatusCode::NOT_FOUND),
     }

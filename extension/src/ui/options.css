@@ -1,0 +1,50 @@
+:root {
+  color-scheme: light dark;
+  --bg: #ffffff;
+  --fg: #1d2330;
+  --muted: #5b6577;
+  --line: #d5dae3;
+  --accent: #2563eb;
+  --accent-fg: #ffffff;
+  --danger: #b42318;
+  --ok: #17794a;
+  --field: #f6f7fa;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #161a22;
+    --fg: #e6e9ef;
+    --muted: #9aa4b5;
+    --line: #333a48;
+    --accent: #6b9bff;
+    --accent-fg: #0d1220;
+    --danger: #ff8a80;
+    --ok: #5fd39a;
+    --field: #1f2430;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--fg); }
+body { font: 14px/1.5 system-ui, -apple-system, "Segoe UI", "Hiragino Sans", "Yu Gothic UI", Meiryo, sans-serif; min-width: 320px; }
+main { padding: 16px; max-width: 520px; margin: 0 auto; }
+h1 { font-size: 16px; margin: 0 0 12px; }
+h2 { font-size: 13px; margin: 0 0 6px; color: var(--muted); font-weight: 600; }
+section { border-top: 1px solid var(--line); padding: 12px 0; }
+label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+.row { display: flex; gap: 8px; align-items: center; }
+input, select, button { font: inherit; color: inherit; }
+input, select { flex: 1; min-width: 0; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--field); }
+input.code { letter-spacing: 0.15em; text-transform: uppercase; font-family: ui-monospace, Menlo, Consolas, monospace; }
+button { padding: 6px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--field); cursor: pointer; white-space: nowrap; }
+button:hover { border-color: var(--accent); }
+button:disabled { opacity: 0.5; cursor: default; }
+button#pair, button#save-port { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+button.danger { color: var(--danger); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.hint { color: var(--muted); font-size: 12px; margin: 6px 0 0; }
+.state { margin: 0 0 8px; font-weight: 600; }
+.state.ok { color: var(--ok); }
+.message { min-height: 1.5em; margin: 8px 0 0; }
+.message.error { color: var(--danger); }
+.message.ok { color: var(--ok); }
+[hidden] { display: none !important; }

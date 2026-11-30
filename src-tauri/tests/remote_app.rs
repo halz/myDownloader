@@ -702,7 +702,7 @@ async fn the_extension_endpoint_checks_host_origin_token_and_body() {
     let ok = |t: &str| hdrs(port, CHROME, Some(t));
 
     // Control: a good request works and sends no CORS headers.
-    let r = http(port, "GET", "/v1/targets", &ok(&token), None).await;
+    let r = http(port, "POST", "/v1/targets", &ok(&token), Some(b"{}")).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert!(!r.headers.contains("access-control"), "{}", r.headers);
     assert_eq!(
@@ -721,14 +721,16 @@ async fn the_extension_endpoint_checks_host_origin_token_and_body() {
     ] {
         let mut h = ok(&token);
         h[0].1 = host.to_string();
-        let r = http(port, "GET", "/v1/targets", &h, None).await;
+        let r = http(port, "POST", "/v1/targets", &h, Some(b"{}")).await;
         assert_eq!(r.status, 403, "host {host:?}");
         assert!(r.body.is_empty());
     }
     let mut h = ok(&token);
     h[0].1 = format!("localhost:{port}");
     assert_eq!(
-        http(port, "GET", "/v1/targets", &h, None).await.status,
+        http(port, "POST", "/v1/targets", &h, Some(b"{}"))
+            .await
+            .status,
         200,
         "localhost is allowed"
     );
@@ -742,7 +744,7 @@ async fn the_extension_endpoint_checks_host_origin_token_and_body() {
         "chrome-extension:/",
         "ftp://x",
     ] {
-        for path_method in [("GET", "/v1/targets"), ("POST", "/v1/pair")] {
+        for path_method in [("POST", "/v1/targets"), ("POST", "/v1/pair")] {
             let r = http(
                 port,
                 path_method.0,
@@ -756,17 +758,28 @@ async fn the_extension_endpoint_checks_host_origin_token_and_body() {
     }
     let mut h = ok(&token);
     h.retain(|(k, _)| *k != "Origin");
-    assert_eq!(http(port, "GET", "/v1/targets", &h, None).await.status, 403);
-
-    // Missing or wrong token.
     assert_eq!(
-        http(port, "GET", "/v1/targets", &hdrs(port, CHROME, None), None)
+        http(port, "POST", "/v1/targets", &h, Some(b"{}"))
             .await
             .status,
         403
     );
+
+    // Missing or wrong token.
     assert_eq!(
-        http(port, "GET", "/v1/targets", &ok("nope"), None)
+        http(
+            port,
+            "POST",
+            "/v1/targets",
+            &hdrs(port, CHROME, None),
+            Some(b"{}")
+        )
+        .await
+        .status,
+        403
+    );
+    assert_eq!(
+        http(port, "POST", "/v1/targets", &ok("nope"), Some(b"{}"))
             .await
             .status,
         403
@@ -774,7 +787,7 @@ async fn the_extension_endpoint_checks_host_origin_token_and_body() {
     let mut tampered = token.clone();
     tampered.replace_range(0..1, if token.starts_with('A') { "B" } else { "A" });
     assert_eq!(
-        http(port, "GET", "/v1/targets", &ok(&tampered), None)
+        http(port, "POST", "/v1/targets", &ok(&tampered), Some(b"{}"))
             .await
             .status,
         403
@@ -787,10 +800,10 @@ async fn the_extension_endpoint_checks_host_origin_token_and_body() {
     ] {
         let r = http(
             port,
-            "GET",
+            "POST",
             "/v1/targets",
             &hdrs(port, o, Some(&token)),
-            None,
+            Some(b"{}"),
         )
         .await;
         assert_eq!(r.status, 403, "{o}");
@@ -845,7 +858,7 @@ async fn the_extension_endpoint_checks_host_origin_token_and_body() {
         404
     );
     assert_eq!(
-        http(port, "DELETE", "/v1/targets", &ok(&token), None)
+        http(port, "GET", "/v1/targets", &ok(&token), None)
             .await
             .status,
         404
@@ -959,7 +972,7 @@ async fn extension_links_are_added_here_or_sent_to_a_host_and_a_revoked_token_st
     let token = paired_extension(&a, port).await;
     let h = hdrs(port, CHROME, Some(&token));
 
-    let t = http(port, "GET", "/v1/targets", &h, None).await;
+    let t = http(port, "POST", "/v1/targets", &h, Some(b"{}")).await;
     let t: Value = serde_json::from_str(&t.body).unwrap();
     assert_eq!(
         t[0],
@@ -1012,7 +1025,12 @@ async fn extension_links_are_added_here_or_sent_to_a_host_and_a_revoked_token_st
         .unwrap()
         .to_string();
     a.cmd("revoke_extension", json!({"id": id})).await.unwrap();
-    assert_eq!(http(port, "GET", "/v1/targets", &h, None).await.status, 403);
+    assert_eq!(
+        http(port, "POST", "/v1/targets", &h, Some(b"{}"))
+            .await
+            .status,
+        403
+    );
     assert!(a.cmd("revoke_extension", json!({"id": id})).await.is_err());
 }
 

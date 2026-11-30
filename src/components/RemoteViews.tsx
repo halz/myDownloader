@@ -3,9 +3,11 @@ import { Icon } from './common';
 import { HostBadges } from './TargetSwitcher';
 import { SendButton, SimpleAddFields, useSimpleAdd } from './SimpleAdd';
 import { PairActions, usePairFlow } from './PairFlow';
-import { invoke } from '../lib/ipc';
-import { useT } from '../lib/i18n';
-import { useTargetHost } from '../lib/remote';
+import { errorMessage, inTauri, invoke } from '../lib/ipc';
+import { translate, useT, type Key } from '../lib/i18n';
+import { useApp } from '../lib/store';
+import { isAndroid, useTargetHost } from '../lib/remote';
+import { useUi } from '../lib/ui';
 import type { RemoteHost } from '../lib/types';
 
 /** Names the PC being operated; shown under the header on every screen while another PC is the target. */
@@ -109,7 +111,7 @@ export function FirstRun() {
       <div className="mx-auto max-w-[520px]">
         <h1 className="m-0 text-[22px] font-semibold">{t('remote.first.title')}</h1>
         <p className="mt-2 text-muted">{t('remote.first.body')}</p>
-        <ScanCodeButton onCode={setCode} />
+        <ScanCodeButton onCode={f.scanned} />
         <label htmlFor="fr-code" className="mt-4 block font-medium">
           {t('remote.pair.codeLabel')}
         </label>
@@ -142,16 +144,36 @@ export function FirstRun() {
 }
 
 /**
- * Hook for the Android build's camera scanner (a later step). The button is
- * shown disabled until the scanner exists; `onCode` receives the scanned text.
+ * Reads a QR code with the camera (Android, official barcode-scanner plugin).
+ * The camera permission is asked here, when the user taps the button, never
+ * at start-up. Resolves to the text of the code, or `null` when the user
+ * cancelled or nothing could be read (a permission that was refused is
+ * reported to the user).
  */
-export function scanPairingCode(): Promise<string | null> {
-  return Promise.resolve(null); // TODO(android): open the camera scanner and return the QR text
+export async function scanPairingCode(): Promise<string | null> {
+  if (!inTauri() || !isAndroid()) return null;
+  const tr = (k: Key) => translate(useApp.getState().language, k);
+  try {
+    const { checkPermissions, requestPermissions, scan, Format } = await import('@tauri-apps/plugin-barcode-scanner');
+    let state = await checkPermissions();
+    if (state !== 'granted') state = await requestPermissions();
+    if (state !== 'granted') {
+      useUi.getState().toast('error', tr('remote.scan.denied'));
+      return null;
+    }
+    const r = await scan({ windowed: false, formats: [Format.QRCode] });
+    return r.content ?? null;
+  } catch (e) {
+    // Closing the scanner rejects too; only a real failure is shown.
+    const msg = errorMessage(e);
+    if (!/cancel/i.test(msg)) useUi.getState().toast('error', tr('remote.scan.failed'));
+    return null;
+  }
 }
 
 export function ScanCodeButton({ onCode }: { onCode: (code: string) => void }) {
   const t = useT();
-  const available = false; // becomes true when scanPairingCode is implemented on Android
+  const available = inTauri() && isAndroid();
   return (
     <button
       type="button"

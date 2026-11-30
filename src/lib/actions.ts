@@ -1,5 +1,5 @@
 import { invoke, invokeOn, listen, errorMessage, isStale, setTarget, getTarget, targetEpoch, type Target } from './ipc';
-import { notify } from './platform';
+import { notify, shareReady } from './platform';
 import { useApp } from './store';
 import { useUi } from './ui';
 import { translate } from './i18n';
@@ -348,6 +348,8 @@ export async function initApp(): Promise<() => void> {
       useUi.getState().openAddLinks(ev.text, false, loadLastHost());
     }),
   );
+  // Text that started the app (a share while it was closed) waits for the listener above.
+  if (info.platform === 'android') void shareReady();
 
   if (first !== null) {
     await setTarget(first);

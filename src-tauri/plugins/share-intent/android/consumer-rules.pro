@@ -1,0 +1,1 @@
+-keep class io.github.halz.mydownloader.share.ShareIntentPlugin { *; }
