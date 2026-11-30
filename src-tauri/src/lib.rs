@@ -1,14 +1,21 @@
 //! myDownloader desktop shell: wires `mydownloader-core` into a Tauri window.
 
 mod clipboard;
-mod commands;
-mod secrets;
+pub mod commands;
+pub mod extension;
+pub mod remote_app;
+pub mod remote_stores;
+pub mod secrets;
 
+use commands::{Ctx, Late};
 use mydownloader_core::{Core, CoreConfig};
+use mydownloader_remote::{Caller, Notifier, SecretStore, Tuning};
+use remote_app::RemoteApp;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tauri::ipc::InvokeBody;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tokio::sync::broadcast::error::RecvError;
@@ -53,6 +60,45 @@ fn apply_debug_overrides(cfg: &mut CoreConfig) {
 #[cfg(not(debug_assertions))]
 fn apply_debug_overrides(_cfg: &mut CoreConfig) {}
 
+/// Sends remote-control events (`remote:status`, ...) to the window.
+struct TauriNotifier(AppHandle);
+
+impl Notifier for TauriNotifier {
+    fn emit(&self, name: &str, payload: serde_json::Value) {
+        let _ = self.0.emit(name, payload);
+    }
+}
+
+/// The key store: the OS keychain. Debug builds only:
+/// `MYDOWNLOADER_REMOTE_SECRETS_FILE` names a file instead, so that several
+/// instances can run on one machine in tests.
+fn remote_secrets() -> Arc<dyn SecretStore> {
+    #[cfg(debug_assertions)]
+    if let Ok(p) = std::env::var("MYDOWNLOADER_REMOTE_SECRETS_FILE") {
+        if !p.trim().is_empty() {
+            return Arc::new(secrets::FileSecrets(PathBuf::from(p)));
+        }
+    }
+    Arc::new(secrets::RemoteKeychain)
+}
+
+/// Protocol timings. Debug builds only: `MYDOWNLOADER_REMOTE_TEST_LOOPBACK=1`
+/// lets the host listen on and accept offers naming 127.0.0.1, for tests on a
+/// machine without a tailnet. Compiled out of release builds, and never
+/// reachable from settings or commands.
+fn remote_tuning() -> Tuning {
+    #[allow(unused_mut)]
+    let mut t = Tuning::default();
+    #[cfg(debug_assertions)]
+    if std::env::var("MYDOWNLOADER_REMOTE_TEST_LOOPBACK").as_deref() == Ok("1") {
+        eprintln!("myDownloader (debug build): remote control may use loopback addresses");
+        t.allow_loopback = true;
+        t.recheck = Duration::from_secs(1);
+        t.pending_interval = Duration::from_secs(2);
+    }
+    t
+}
+
 /// Forwards every core event to the webview under its contract name.
 fn forward_events(app: AppHandle, core: &Core) {
     let mut rx = core.subscribe();
@@ -93,8 +139,10 @@ fn begin_shutdown(app: &AppHandle) {
         let _ = w.hide();
     }
     let core = app.state::<Core>().inner().clone();
+    let remote = app.state::<Ctx>().remote.clone();
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
+        remote.shutdown().await;
         if tokio::time::timeout(SHUTDOWN_TIMEOUT, core.shutdown())
             .await
             .is_err()
@@ -143,10 +191,33 @@ pub fn run() {
                     return Err(e.into());
                 }
             };
+            let notifier: Arc<dyn Notifier> = Arc::new(TauriNotifier(handle.clone()));
+            let late = Arc::new(Late::default());
+            let remote = RemoteApp::new(
+                &core,
+                remote_secrets(),
+                notifier.clone(),
+                remote_tuning(),
+                RemoteApp::system_addresses(),
+                late.clone(),
+                late.clone(),
+            );
+            let ctx = Ctx {
+                core: core.clone(),
+                remote: remote.clone(),
+                app: Some(handle.clone()),
+                notifier,
+            };
+            late.set(ctx.clone());
             forward_events(handle.clone(), &core);
+            // The controllers that operate this PC get the same events.
+            remote_app::spawn_event_bridge(&core, remote.clone());
             clipboard::spawn(handle.clone(), core.clone());
             app.manage(ShuttingDown(AtomicBool::new(false)));
             app.manage(core);
+            app.manage(ctx);
+            // Off unless the user turned it on: then it connects now.
+            tauri::async_runtime::spawn(async move { remote.start().await });
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -157,46 +228,33 @@ pub fn run() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![
-            commands::get_account,
-            commands::refresh_account,
-            commands::login,
-            commands::logout,
-            commands::check_links,
-            commands::find_existing,
-            commands::list_watches,
-            commands::add_watch,
-            commands::update_watch,
-            commands::remove_watch,
-            commands::check_watch_now,
-            commands::get_ai_key_status,
-            commands::set_ai_key,
-            commands::test_ai,
-            commands::ai_retry_items,
-            commands::ai_resolve_item,
-            commands::preview_rename,
-            commands::rename_items,
-            commands::add_package,
-            commands::list_packages,
-            commands::start_items,
-            commands::pause_items,
-            commands::retry_items,
-            commands::remove_items,
-            commands::remove_packages,
-            commands::start_all,
-            commands::pause_all,
-            commands::clear_completed,
-            commands::extract_package,
-            commands::reveal_item,
-            commands::open_package_dir,
-            commands::get_api_status,
-            commands::resume_api,
-            commands::browse_folder,
-            commands::add_remote,
-            commands::get_settings,
-            commands::set_settings,
-            commands::open_log_dir,
-        ])
+        // One dispatcher for every command (`commands::Ctx::dispatch`), the
+        // same one remote requests use. Arguments arrive as JSON.
+        .invoke_handler(|invoke| {
+            let cmd = invoke.message.command().to_string();
+            if !commands::is_command(&cmd) {
+                return false;
+            }
+            let args = match invoke.message.payload() {
+                InvokeBody::Json(v) => v.clone(),
+                _ => serde_json::Value::Null,
+            };
+            let ctx = invoke
+                .message
+                .webview_ref()
+                .app_handle()
+                .state::<Ctx>()
+                .inner()
+                .clone();
+            invoke
+                .resolver
+                .respond_async(async move {
+                    ctx.dispatch(Caller::Local, &cmd, args)
+                        .await
+                        .map_err(tauri::ipc::InvokeError::from)
+                });
+            true
+        })
         .build(tauri::generate_context!())
         .expect("error while building the myDownloader application");
 

@@ -6,11 +6,17 @@
  *   ?empty=1      no packages   ?apihold=1 start with the API on hold
  *   ?aikey=1      start with a Claude API key already saved
  *   ?watchtimer=N  a new volume appears on a watched page every N seconds (default 40, 0 = never)
+ *   ?platform=android  the Android app: no downloads of its own, no PCs paired yet (add ?hosts=1 for three)
+ *   ?hosts=0|1    no paired PCs / three paired PCs (desktop default: three)
+ *   ?remote=0     remote control starts switched off      ?tailnet=0  this PC has no tailnet address
+ *   ?pairttl=N    pairing offers and extension codes live N seconds (default 600)
  * Log in with any e-mail/password; an e-mail containing "2fa" needs code 123456,
  * password "wrong" is rejected. `window.__mock` exposes helpers for tests.
  */
+import { REMOTE_ADD_ONLY, REMOTE_DENIED } from '../lib/types';
 import { isAbsolutePath, unknownPlaceholder, DEST_PLACEHOLDERS, NAME_PLACEHOLDERS } from '../lib/rules';
 import { previewTemplate } from '../lib/template';
+import { suggestPackageName } from '../lib/linkRows';
 import type {
   AccountState,
   AiKeyStatus,
@@ -22,7 +28,17 @@ import type {
   WatchPage,
   ApiStatus,
   AuthRequiredEvent,
+  AddLinksResult,
+  AppInfo,
   CheckedLink,
+  DeviceRole,
+  ExtensionClient,
+  HostInfo,
+  PairedDevice,
+  PairingOffer,
+  RemoteConfig,
+  RemoteHost,
+  RemoteStatus,
   Commands,
   DownloadItem,
   DownloadPackage,
@@ -48,7 +64,15 @@ export function mockListen<K extends keyof Events>(name: K, cb: (p: Events[K]) =
   return () => set!.delete(cb as Handler);
 }
 
+/** While a command runs on a paired PC's state, its events leave as `remote:event` of that PC. */
+let activeHost: string | null = null;
+
 function emit<K extends keyof Events>(name: K, payload: Events[K]) {
+  if (activeHost && !name.startsWith('remote:') && name !== 'share:received') {
+    const ev = { hostId: activeHost, name, payload: structuredClone(payload) };
+    listeners.get('remote:event')?.forEach((h) => h(ev));
+    return;
+  }
   listeners.get(name)?.forEach((h) => h(payload));
 }
 
@@ -320,7 +344,7 @@ function itemBase(id: number): number {
   return 1.6e6 + ((id * 7919) % 3_800_000);
 }
 
-function tick() {
+function tickState() {
   let structural = false;
   if (!apiStatus.available && apiStatus.retryAt != null && apiStatus.retryAt <= now()) setApi({ available: true, message: null, retryAt: null });
   const changed = new Map<number, DownloadItem>();
@@ -418,6 +442,22 @@ function tick() {
   }
   if (structural) emit('downloads:changed', null);
   watchTick();
+}
+
+function tick() {
+  if (activeHost) return; // a command is running on a paired PC's state
+  tickState();
+  for (const h of pcs) {
+    if (!h.online || h.ctx.packages.every((p) => p.items.every((i) => i.state === 'completed' || i.state === 'paused' || i.state === 'failed'))) continue;
+    const saved = enter(h.ctx);
+    activeHost = h.id;
+    try {
+      tickState();
+    } finally {
+      activeHost = null;
+      leave(h.ctx, saved);
+    }
+  }
 }
 
 setInterval(tick, 250);
@@ -1085,7 +1125,353 @@ function setState(ids: number[], from: ItemState[], to: ItemState) {
   emit('downloads:changed', null);
 }
 
-const clone = <T,>(v: T): T => structuredClone(v);
+function clone<T>(v: T): T {
+  return structuredClone(v);
+}
+
+// --------------------------------------------------------- remote control
+
+const android = params.get('platform') === 'android';
+const pairTtl = Number(params.get('pairttl')) || 600;
+const tailnetUp = params.get('tailnet') !== '0';
+const DENIED = new Set<string>(REMOTE_DENIED);
+const ADD_ONLY = new Set<string>(REMOTE_ADD_ONLY);
+const ADDRESSES = ['100.101.102.103', 'fd7a:115c:a1e0::5601:6667'];
+
+let selfName = android ? 'わたしのスマートフォン' : '書斎のデスクトップ';
+
+/** The part of the mock's state a command works on; swapped in while a command runs for a paired PC. */
+interface Ctx {
+  packages: DownloadPackage[];
+  watches: WatchPage[];
+  settings: Settings;
+  account: AccountState;
+  apiStatus: ApiStatus;
+  aiKeys: AiKeyStatus;
+  selfName: string;
+}
+function enter(ctx: Ctx): Ctx {
+  const saved: Ctx = { packages, watches, settings, account, apiStatus, aiKeys, selfName };
+  ({ packages, watches, settings, account, apiStatus, aiKeys, selfName } = ctx);
+  return saved;
+}
+/** Writes the paired PC's (possibly replaced) state back into its context and restores this device's. */
+function leave(ctx: Ctx, saved: Ctx) {
+  Object.assign(ctx, { packages, watches, settings, account, apiStatus, aiKeys, selfName });
+  ({ packages, watches, settings, account, apiStatus, aiKeys, selfName } = saved);
+}
+
+interface QueuedLinks {
+  args: Commands['add_links_text']['args'];
+}
+interface PairedPc {
+  id: string;
+  name: string;
+  role: DeviceRole;
+  online: boolean;
+  lastSeenAt: number | null;
+  queued: QueuedLinks[];
+  ctx: Ctx;
+}
+
+function hostSettings(dest: string, recent: string[]): Settings {
+  return {
+    ...clone(settings),
+    defaultDestDir: dest,
+    recentDestDirs: recent,
+    language: 'en', // proves that a PC's own language never changes this screen's
+    folderRules: [],
+    extractPasswords: [],
+    ai: { ...clone(settings.ai), enabled: false, stagingDir: '' },
+  };
+}
+
+function hostCtx(email: string, dest: string, recent: string[], build?: (add: (p: DownloadPackage) => void) => void): Ctx {
+  const list: DownloadPackage[] = [];
+  build?.((p) => list.push(p));
+  return {
+    packages: list,
+    watches: [],
+    settings: hostSettings(dest, recent),
+    account: loggedInState(email, true),
+    apiStatus: { available: true, message: null, retryAt: null },
+    aiKeys: { anthropic: false, openaiCompatible: false },
+    selfName: '',
+  };
+}
+
+function seedPcs(): PairedPc[] {
+  if (params.get('hosts') === '0' || (android && params.get('hosts') !== '1')) return [];
+  const study = hostCtx('reader@example.com', '/srv/books', ['/srv/books', '/srv/books/新刊', '/mnt/storage/archive'], (add) => {
+    const a = mkPkg('白紙の航海日誌 全3巻', '/srv/books/白紙の航海日誌', 0.4);
+    a.items = [
+      mkItem(a.id, '白紙の航海日誌 第01巻.zip', 410 * MB, 'downloading', { frac: 0.55 }),
+      mkItem(a.id, '白紙の航海日誌 第02巻.zip', 395 * MB, 'downloading', { frac: 0.1 }),
+      mkItem(a.id, '白紙の航海日誌 第03巻.zip', 402 * MB, 'queued'),
+    ];
+    const b = mkPkg('月灯りの郵便局 短編集', '/srv/books/月灯りの郵便局', 3);
+    b.items = [mkItem(b.id, '月灯りの郵便局 短編集.zip', 180 * MB, 'completed')];
+    completedNotified.add(b.id);
+    const c = mkPkg('みなと町の気象台', '/srv/books/みなと町の気象台', 8);
+    c.items = [
+      mkItem(c.id, 'みなと町の気象台 第01巻.zip', 300 * MB, 'completed'),
+      mkItem(c.id, 'みなと町の気象台 第02巻.zip', 296 * MB, 'failed', { frac: 0.3, error: 'File not found (404)' }),
+    ];
+    add(a);
+    add(b);
+    add(c);
+  });
+  study.selfName = '書斎のデスクトップ';
+  const living = hostCtx('reader@example.com', '/mnt/storage/books', ['/mnt/storage/books'], () => {});
+  living.selfName = 'リビングのミニ PC';
+  const parents = hostCtx('reader@example.com', '/home/shared/books', ['/home/shared/books'], () => {});
+  parents.selfName = '実家のノート PC';
+  return [
+    { id: 'k3m7q2xw5t4bnv6dpc2fhr7jya', name: '書斎のデスクトップ', role: 'full', online: true, lastSeenAt: now(), queued: [], ctx: study },
+    { id: 'p6d2rzh4v7ycw3nfq5mjb2ktxa', name: 'リビングのミニ PC', role: 'full', online: false, lastSeenAt: now() - 26 * 3600, queued: [{ args: { text: 'https://rapidgator.net/file/lv1aa11/Sample.Book.01.zip.html', destDir: null, packageName: null, sourceUrl: null } }, { args: { text: 'https://rapidgator.net/file/lv1aa12/Sample.Book.02.zip.html', destDir: null, packageName: null, sourceUrl: null } }], ctx: living },
+    { id: 'w5n3tyc7jh2mvq6xb4kdp2fzra', name: '実家のノート PC', role: 'addOnly', online: true, lastSeenAt: now() - 40, queued: [], ctx: parents },
+  ];
+}
+const pcs: PairedPc[] = seedPcs();
+
+const pcById = (id: string): PairedPc => {
+  const h = pcs.find((x) => x.id === id);
+  if (!h) throw 'Unknown PC';
+  return h;
+};
+const asHost = (h: PairedPc): RemoteHost => ({ id: h.id, name: h.name, role: h.role, online: h.online && remoteCfg.enabled, lastSeenAt: h.lastSeenAt, pendingLinks: h.queued.length });
+
+let remoteCfg: RemoteConfig = {
+  enabled: params.get('remote') !== '0' && (android || pcs.length > 0),
+  listenPort: 47822,
+  deviceName: selfName,
+  deviceId: 'h4q2znvt7kd3bwx5ycp6mfjra7',
+  extensionEnabled: false,
+  extensionPort: 47821,
+};
+let devices: PairedDevice[] = android
+  ? []
+  : [
+      { id: 'c2v5hq7xk3mw4nzt6bjd2pfyra', name: '妻のスマートフォン', kind: 'android', role: 'addOnly', pairedAt: now() - 12 * 86400, lastSeenAt: now() - 3600, connected: true },
+      { id: 'q7j3dm5xw2ncr6vh4tkb2fpzya', name: '出先のノート PC', kind: 'desktop', role: 'full', pairedAt: now() - 40 * 86400, lastSeenAt: now() - 5 * 86400, connected: false },
+    ];
+let offer: (PairingOffer & { token: string }) | null = null;
+const usedTokens = new Set<string>();
+let extClients: ExtensionClient[] = [];
+let extCode: { code: string; expiresAt: number } | null = null;
+
+function remoteStatus(): RemoteStatus {
+  if (!remoteCfg.enabled) return { state: 'off', error: null, addresses: [], port: remoteCfg.listenPort };
+  if (android) return { state: 'listening', error: null, addresses: [], port: remoteCfg.listenPort };
+  if (!tailnetUp) return { state: 'no_tailnet', error: null, addresses: [], port: remoteCfg.listenPort };
+  return { state: 'listening', error: null, addresses: ADDRESSES, port: remoteCfg.listenPort };
+}
+const emitStatus = () => emit('remote:status', remoteStatus());
+
+const b64url = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const rand = (n: number) => crypto.getRandomValues(new Uint8Array(n));
+const fromB64url = (s: string) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+
+/** A fake but well-formed offer: `mydl1:` + base64url(JSON) as in docs/remote-protocol.md. */
+export function fakeOffer(role: DeviceRole, hostName: string, ttl = pairTtl): PairingOffer & { token: string } {
+  const exp = now() + ttl;
+  const token = b64url(rand(32));
+  const json = JSON.stringify({
+    v: 1,
+    host: remoteCfg.deviceId,
+    hostKey: b64url(rand(32)),
+    hostName,
+    addresses: ADDRESSES,
+    port: remoteCfg.listenPort,
+    token,
+    psk: b64url(rand(32)),
+    role,
+    exp,
+  });
+  return { code: 'mydl1:' + b64url(new TextEncoder().encode(json)), role, expiresAt: exp, token };
+}
+
+function dropOffer() {
+  offer = null;
+}
+setInterval(() => {
+  if (offer && offer.expiresAt <= now()) dropOffer();
+  if (extCode && extCode.expiresAt <= now()) extCode = null;
+}, 1000);
+
+function hostError(h: PairedPc): string {
+  return L(`${h.name} に接続できません。電源が入っていないか、Tailscale が動いていない可能性があります。`, `Cannot reach ${h.name}. It may be turned off or Tailscale may not be running.`);
+}
+
+let hostChain: Promise<unknown> = Promise.resolve();
+/** Runs a command on a paired PC's state, one at a time; its events leave as `remote:event`. */
+function runOnPc(h: PairedPc, cmd: string, args: unknown): Promise<unknown> {
+  const job = hostChain.then(async () => {
+    const fn = (impl as Record<string, (a: unknown) => unknown>)[cmd];
+    if (!fn) throw `unknown command ${cmd}`;
+    const saved = enter(h.ctx);
+    activeHost = h.id;
+    try {
+      return await fn(args);
+    } finally {
+      activeHost = null;
+      leave(h.ctx, saved);
+    }
+  });
+  hostChain = job.catch(() => {});
+  return job;
+}
+
+/** add_links_text on the state that is currently swapped in: checks like the real PC does, then adds one package. */
+async function addLinksText(a: Commands['add_links_text']['args']): Promise<AddLinksResult> {
+  requireLogin();
+  await sleep(250);
+  const res = await checkLinksFull(a.text, a.destDir, true);
+  if (res.links.length === 0 && res.pages.length === 0) throw 'No Rapidgator links or link-list pages found in the text';
+  const dest = a.destDir?.trim() || settings.defaultDestDir;
+  for (const l of res.links) l.existsLocally = !!l.titleKey && existsIn(dest, l.titleKey);
+  const take = res.links.filter((l) => l.status !== 'offline' && !(settings.skipExisting && l.existsLocally) && !(settings.skipDuplicateVolumes && l.duplicateOf));
+  const skipped = res.links.length - take.length;
+  if (take.length > 0) {
+    const name = a.packageName?.trim() || suggestPackageName(take, res.pages, settings.packageNameFromPageTitle) || 'Links';
+    const links: NewLink[] = take.map((l) => ({ url: l.url, fileId: l.fileId, name: l.name, size: l.size, relativeDir: l.relativeDir, sourceUrl: l.sourceUrl }));
+    addPackage(name, dest, null, links, settings.autoStart, settings.packageSubfolder);
+  }
+  return { queued: take.length, skipped, deferred: false };
+}
+
+function flushQueued(h: PairedPc) {
+  const jobs = h.queued.splice(0);
+  for (const j of jobs) void runOnPc(h, 'add_links_text', j.args).catch(() => {});
+  emit('remote:hosts', null);
+}
+
+const remoteImpl = {
+  get_app_info: (): AppInfo => ({ version: '0.3.0', platform: android ? 'android' : 'desktop', canDownload: !android }),
+  get_remote_config: (): RemoteConfig => ({ ...remoteCfg }),
+  set_remote_config: ({ config }: { config: RemoteConfig }): RemoteConfig => {
+    const okPort = (n: number) => Number.isInteger(n) && n >= 1024 && n <= 65535;
+    if (!okPort(config.listenPort)) throw 'The listen port must be between 1024 and 65535';
+    if (!okPort(config.extensionPort)) throw 'The extension port must be between 1024 and 65535';
+    if (config.listenPort === config.extensionPort) throw 'The listen port and the extension port must differ';
+    if (!config.deviceName.trim()) throw 'The device name is empty';
+    if (!config.enabled) dropOffer();
+    remoteCfg = { ...config, deviceName: config.deviceName.trim(), deviceId: remoteCfg.deviceId };
+    if (!remoteCfg.extensionEnabled) {
+      extCode = null;
+    }
+    emitStatus();
+    emit('remote:hosts', null);
+    return { ...remoteCfg };
+  },
+  get_remote_status: (): RemoteStatus => remoteStatus(),
+
+  start_pairing: ({ role }: { role: DeviceRole }): PairingOffer => {
+    const st = remoteStatus();
+    if (!remoteCfg.enabled) throw 'Remote control is off';
+    if (st.state === 'no_tailnet') throw 'This PC is not listening on a tailnet address (Tailscale is not running or not logged in)';
+    if (st.state !== 'listening') throw 'This PC is not listening';
+    offer = fakeOffer(role, remoteCfg.deviceName);
+    return { code: offer.code, role: offer.role, expiresAt: offer.expiresAt };
+  },
+  cancel_pairing: () => {
+    dropOffer();
+    return null;
+  },
+  list_devices: (): PairedDevice[] => clone(devices),
+  update_device: ({ id, name, role }: { id: string; name: string; role: DeviceRole }): PairedDevice => {
+    const d = devices.find((x) => x.id === id);
+    if (!d) throw 'Unknown device';
+    if (!name.trim()) throw 'The device name is empty';
+    Object.assign(d, { name: name.trim(), role });
+    emit('remote:devices', null);
+    return clone(d);
+  },
+  revoke_device: ({ id }: { id: string }) => {
+    if (!devices.some((x) => x.id === id)) throw 'Unknown device';
+    devices = devices.filter((x) => x.id !== id);
+    emit('remote:devices', null);
+    return null;
+  },
+
+  list_hosts: (): RemoteHost[] => pcs.map(asHost),
+  pair_with_host: async ({ code, name }: { code: string; name: string }): Promise<RemoteHost> => {
+    await sleep(600);
+    if (!name.trim()) throw 'The device name is empty';
+    let o: { v?: number; host?: string; hostName?: string; addresses?: string[]; port?: number; token?: string; role?: DeviceRole; exp?: number };
+    try {
+      if (!code.startsWith('mydl1:')) throw new Error('scheme');
+      o = JSON.parse(new TextDecoder().decode(fromB64url(code.slice(6))));
+    } catch {
+      throw 'The pairing code is not valid';
+    }
+    if (o.v !== 1 || !o.host || !o.token || !o.hostName || !Array.isArray(o.addresses) || o.addresses.length === 0 || (o.role !== 'full' && o.role !== 'addOnly'))
+      throw 'The pairing code is not valid';
+    if (typeof o.exp !== 'number' || o.exp <= now()) throw 'This pairing code has expired. Make a new one on the PC.';
+    if (usedTokens.has(o.token)) throw 'This pairing code was already used. Make a new one on the PC.';
+    if (/unreachable/i.test(o.hostName)) throw `Could not reach the PC at ${o.addresses[0]}:${o.port ?? 0}. Check that Tailscale is running on both devices.`;
+    usedTokens.add(o.token);
+    pcs.splice(
+      pcs.findIndex((x) => x.id === o.host),
+      pcs.some((x) => x.id === o.host) ? 1 : 0,
+    );
+    const ctx = hostCtx('reader@example.com', '/srv/new-pc', ['/srv/new-pc']);
+    ctx.selfName = o.hostName;
+    const h: PairedPc = { id: o.host, name: o.hostName, role: o.role, online: true, lastSeenAt: now(), queued: [], ctx };
+    pcs.push(h);
+    emit('remote:hosts', null);
+    return asHost(h);
+  },
+  forget_host: ({ hostId }: { hostId: string }) => {
+    pcById(hostId);
+    pcs.splice(
+      pcs.findIndex((x) => x.id === hostId),
+      1,
+    );
+    emit('remote:hosts', null);
+    return null;
+  },
+  remote_invoke: async ({ hostId, cmd, args }: { hostId: string; cmd: string; args: unknown }): Promise<unknown> => {
+    const h = pcById(hostId);
+    if (!remoteCfg.enabled) throw 'Remote control is off on this device';
+    // the host decides, whatever the controller's screen allows
+    if (DENIED.has(cmd)) throw 'This operation is not allowed from a remote device';
+    if (h.role === 'addOnly' && !ADD_ONLY.has(cmd)) throw 'This device may only add links';
+    if (!h.online) {
+      if (cmd === 'add_links_text') {
+        h.queued.push({ args: clone(args as Commands['add_links_text']['args']) });
+        emit('remote:hosts', null);
+        return { queued: 0, skipped: 0, deferred: true } satisfies AddLinksResult;
+      }
+      throw hostError(h);
+    }
+    await sleep(120);
+    h.lastSeenAt = now();
+    return runOnPc(h, cmd, args);
+  },
+
+  add_links_text: (a: Commands['add_links_text']['args']) => addLinksText(a),
+  get_host_info: (): HostInfo => ({ name: selfName || remoteCfg.deviceName, defaultDestDir: settings.defaultDestDir, recentDestDirs: [...settings.recentDestDirs] }),
+
+  start_extension_pairing: (): { code: string; expiresAt: number } => {
+    if (!remoteCfg.extensionEnabled) throw 'The browser extension endpoint is off';
+    const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+    const code = Array.from(rand(8), (b) => alphabet[b % alphabet.length]).join('');
+    extCode = { code, expiresAt: now() + pairTtl };
+    return { ...extCode };
+  },
+  list_extensions: (): ExtensionClient[] => clone(extClients),
+  revoke_extension: ({ id }: { id: string }) => {
+    if (!extClients.some((x) => x.id === id)) throw 'Unknown extension';
+    extClients = extClients.filter((x) => x.id !== id);
+    return null;
+  },
+};
+
+if (android) {
+  // the phone has no downloads of its own
+  packages = [];
+}
 
 type Impl = { [K in keyof Commands]: (a: Commands[K]['args']) => Commands[K]['result'] | Promise<Commands[K]['result']> };
 
@@ -1361,6 +1747,7 @@ const impl: Impl = {
     opened.push({ kind: 'logdir', path: '(log dir)' });
     return null;
   },
+  ...remoteImpl,
 };
 
 const calls: Record<string, number> = {};
@@ -1370,6 +1757,8 @@ let rejectSave: string | null = null;
 
 export async function mockInvoke<K extends keyof Commands>(cmd: K, args: Commands[K]['args']): Promise<Commands[K]['result']> {
   await sleep(40);
+  // a command is running on a paired PC's state: this device's state is not in place until it is done
+  while (activeHost && cmd !== ('remote_invoke' as K)) await hostChain;
   calls[cmd] = (calls[cmd] ?? 0) + 1;
   callLog.push({ cmd: String(cmd), args: clone(args) });
   if (callLog.length > 200) callLog.shift();
@@ -1404,6 +1793,20 @@ declare global {
       rejectNextSave: (message: string) => void;
       /** A new volume appears on a watched page without the watch checking it yet. */
       pageGrow: (watchId: number, n?: number) => void;
+      /** Runs a command directly (for tests, e.g. a denied one through `remote_invoke`). */
+      invoke: (cmd: string, args?: unknown) => Promise<unknown>;
+      /** A controller completes the open pairing offer: the device appears in the host's list. */
+      pairDevice: (name?: string) => boolean;
+      /** A browser extension completes the open extension code. */
+      pairExtension: (name?: string) => boolean;
+      /** A paired PC goes online (its kept links are sent) or offline. */
+      hostOnline: (hostId: string, online: boolean) => void;
+      /** Links arrived at this PC from another device (the `remote:links-added` toast). */
+      linksArrived: (from: string, queued: number, skipped: number) => void;
+      /** The open pairing offer, for tests that need its code. */
+      offer: () => PairingOffer | null;
+      /** Ids of the paired PCs, in list order. */
+      hostIds: () => string[];
       /** Forces an item's AI state (for tests). */
       aiSet: (id: number, state: AiState, error?: string | null) => void;
     };
@@ -1433,6 +1836,31 @@ if (typeof window !== 'undefined') {
       rejectSave = m;
     },
     pageGrow: (id, n = 1) => void appearNewVolume(id, n),
+    invoke: (cmd, args = {}) => mockInvoke(cmd as keyof Commands, args as never),
+    pairDevice: (name = 'タブレット (居間)') => {
+      if (!offer) return false;
+      devices = [...devices, { id: b64url(rand(16)).toLowerCase().replace(/[^a-z2-7]/g, 'a').slice(0, 26).padEnd(26, 'a'), name, kind: 'android', role: offer.role, pairedAt: now(), lastSeenAt: now(), connected: true }];
+      dropOffer();
+      emit('remote:devices', null);
+      return true;
+    },
+    pairExtension: (name = 'Chrome') => {
+      if (!extCode) return false;
+      extCode = null;
+      extClients = [...extClients, { id: b64url(rand(8)), name, origin: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop', pairedAt: now(), lastUsedAt: null }];
+      return true;
+    },
+    hostOnline: (id, online) => {
+      const h = pcById(id);
+      h.online = online;
+      h.lastSeenAt = now();
+      if (online) flushQueued(h);
+      else emit('remote:hosts', null);
+      emit('remote:hosts', null);
+    },
+    linksArrived: (from, queued, skipped) => emit('remote:links-added', { from, queued, skipped }),
+    offer: () => (offer ? { code: offer.code, role: offer.role, expiresAt: offer.expiresAt } : null),
+    hostIds: () => pcs.map((h) => h.id),
     aiSet: (id, state, error = null) => {
       for (const p of packages) for (const it of p.items) if (it.id === id) ((it.aiState = state), (it.aiError = error));
       emit('downloads:changed', null);

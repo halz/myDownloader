@@ -254,6 +254,62 @@ impl KeyStore for AiKeychain {
     }
 }
 
+// ------------------------------------------------------------ remote key
+
+const REMOTE_ACCOUNT: &str = "remote";
+
+/// The one keychain entry of remote control (service
+/// `io.github.halz.mydownloader`, account `remote`): the device's private key
+/// and the access tokens it holds for hosts, as JSON.
+pub struct RemoteKeychain;
+
+impl RemoteKeychain {
+    fn entry() -> Result<keyring::Entry, String> {
+        keyring::Entry::new(SERVICE, REMOTE_ACCOUNT).map_err(|e| e.to_string())
+    }
+}
+
+impl mydownloader_remote::SecretStore for RemoteKeychain {
+    fn load(&self) -> Result<Option<mydownloader_remote::Secrets>, String> {
+        match Self::entry()?.get_password() {
+            Ok(v) => serde_json::from_str(&v)
+                .map(Some)
+                .map_err(|_| "The remote-control entry in the OS keychain is unreadable".to_string()),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(format!("The OS keychain cannot be read: {e}")),
+        }
+    }
+
+    fn save(&self, s: &mydownloader_remote::Secrets) -> Result<(), String> {
+        let json = serde_json::to_string(s).map_err(|e| e.to_string())?;
+        Self::entry()?
+            .set_password(&json)
+            .map_err(|e| format!("Could not save to the OS keychain: {e}"))
+    }
+}
+
+/// Debug builds only: `MYDOWNLOADER_REMOTE_SECRETS_FILE` keeps the same JSON
+/// in a file instead of the keychain, so that several instances of the app
+/// (each with its own data directory) can run on one machine in tests. The
+/// whole type is compiled out of release builds.
+#[cfg(debug_assertions)]
+pub struct FileSecrets(pub std::path::PathBuf);
+
+#[cfg(debug_assertions)]
+impl mydownloader_remote::SecretStore for FileSecrets {
+    fn load(&self) -> Result<Option<mydownloader_remote::Secrets>, String> {
+        match std::fs::read_to_string(&self.0) {
+            Ok(v) => serde_json::from_str(&v).map(Some).map_err(|_| "unreadable secrets file".to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+    fn save(&self, s: &mydownloader_remote::Secrets) -> Result<(), String> {
+        std::fs::write(&self.0, serde_json::to_string(s).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

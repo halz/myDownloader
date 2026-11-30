@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { isStale } from './ipc';
 
 export type Route = 'downloads' | 'files' | 'watches' | 'settings';
 export type ToastKind = 'info' | 'success' | 'error';
@@ -28,8 +29,11 @@ interface UiState {
   openWatchDialog: (o?: { editId?: number; prefill?: { url: string; destDir: string } }) => void;
   closeWatchDialog: () => void;
 
-  addLinks: { open: boolean; incoming: IncomingLinks[] };
-  openAddLinks: (text?: string, auto?: boolean) => void;
+  /** `destHost`: the PC the dialog starts with (`undefined`: the current target). */
+  addLinks: { open: boolean; incoming: IncomingLinks[]; destHost: string | null | undefined };
+  openAddLinks: (text?: string, auto?: boolean, destHost?: string | null) => void;
+  /** Closes every dialog; used when the target PC changes. */
+  closeAll: () => void;
   consumeIncoming: (ids: number[]) => void;
   closeAddLinks: () => void;
 
@@ -52,21 +56,29 @@ export const useUi = create<UiState>((set, get) => ({
   openWatchDialog: (o = {}) => set({ watchDialog: { open: true, editId: o.editId ?? null, prefill: o.prefill ?? null } }),
   closeWatchDialog: () => set({ watchDialog: { open: false, editId: null, prefill: null } }),
 
-  addLinks: { open: false, incoming: [] },
-  openAddLinks: (text, auto = false) =>
+  addLinks: { open: false, incoming: [], destHost: undefined },
+  openAddLinks: (text, auto = false, destHost) =>
     set((s) => ({
       route: 'downloads',
       addLinks: {
         open: true,
         incoming: text ? [...s.addLinks.incoming, { id: seq++, text, auto }] : s.addLinks.incoming,
+        destHost: s.addLinks.open ? s.addLinks.destHost : destHost,
       },
     })),
+  closeAll: () =>
+    set({
+      login: { open: false, message: null, email: null },
+      watchDialog: { open: false, editId: null, prefill: null },
+      addLinks: { open: false, incoming: [], destHost: undefined },
+    }),
   consumeIncoming: (ids) =>
     set((s) => ({ addLinks: { ...s.addLinks, incoming: s.addLinks.incoming.filter((i) => !ids.includes(i.id)) } })),
-  closeAddLinks: () => set({ addLinks: { open: false, incoming: [] } }),
+  closeAddLinks: () => set({ addLinks: { open: false, incoming: [], destHost: undefined } }),
 
   toasts: [],
   toast: (kind, text) => {
+    if (isStale(text)) return; // an answer of the previous target PC: not worth showing
     const id = seq++;
     set((s) => ({ toasts: [...s.toasts.slice(-3), { id, kind, text }] }));
     setTimeout(() => get().dismissToast(id), kind === 'error' ? 9000 : 4500);

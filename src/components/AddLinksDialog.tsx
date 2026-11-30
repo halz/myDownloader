@@ -1,5 +1,8 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { Dialog, Icon, Spinner } from './common';
+import { SendButton, SimpleAddFields, useSimpleAdd } from './SimpleAdd';
+import type { Target } from '../lib/ipc';
+import { useRemote } from '../lib/remote';
 import { PackageFields, type PackageForm } from './PackageFields';
 import { invoke } from '../lib/ipc';
 import { refreshSettings } from '../lib/actions';
@@ -12,7 +15,7 @@ import type { NewLink, PageInfo } from '../lib/types';
 
 const COLS = 'grid-cols-[28px_minmax(0,1fr)_minmax(0,112px)_72px_minmax(0,142px)]';
 
-export function AddLinksDialog() {
+function FullAddDialog({ picker }: { picker: ReactNode }) {
   const t = useT();
   const settings = useApp((s) => s.settings);
   const incoming = useUi((s) => s.addLinks.incoming);
@@ -224,6 +227,7 @@ export function AddLinksDialog() {
         </>
       }
     >
+      {picker}
       <label htmlFor="add-text" className="mb-1 block text-muted">
         {rows.length ? t('add.moreLabel') : t('add.textLabel')}
       </label>
@@ -401,4 +405,88 @@ export function AddLinksDialog() {
       )}
     </Dialog>
   );
+}
+
+/** "送り先の PC": links can go to another PC without switching to it. */
+function DestPicker({ dest, onChange }: { dest: Target; onChange: (t: Target) => void }) {
+  const t = useT();
+  const info = useRemote((s) => s.info);
+  const hosts = useRemote((s) => s.hosts) ?? [];
+  const canLocal = info?.canDownload !== false;
+  if (hosts.length === 0 && canLocal) return null;
+  return (
+    <div className="mb-3 flex flex-wrap items-center gap-2 rounded-md bg-surface2 px-3 py-2">
+      <label htmlFor="add-dest-pc" className="font-medium">
+        {t('remote.destPc')}
+      </label>
+      <select
+        id="add-dest-pc"
+        className="input min-w-0 flex-1"
+        value={dest ?? ''}
+        onChange={(e) => onChange(e.target.value === '' ? null : e.target.value)}
+        data-testid="dest-pc"
+      >
+        {canLocal && <option value="">{t('remote.thisPc')}</option>}
+        {hosts.map((h) => (
+          <option key={h.id} value={h.id}>
+            {h.name}
+            {!h.online ? ` (${t('remote.offline')})` : ''}
+            {h.role === 'addOnly' ? ` (${t('remote.role.addOnlyShort')})` : ''}
+          </option>
+        ))}
+      </select>
+    </div>
+  );
+}
+
+/** This device's own check-and-add flow only works on the PC being operated; any other PC gets the links as text. */
+function SimpleAddDialog({ dest, picker }: { dest: Target; picker: ReactNode }) {
+  const t = useT();
+  const incoming = useUi((s) => s.addLinks.incoming);
+  const consume = useUi((s) => s.consumeIncoming);
+  const close = useUi((s) => s.closeAddLinks);
+  const s = useSimpleAdd(dest);
+  const { setText } = s;
+  useEffect(() => {
+    if (incoming.length === 0) return;
+    consume(incoming.map((i) => i.id));
+    setText((cur) => [cur, ...incoming.map((i) => i.text)].filter(Boolean).join('\n'));
+  }, [incoming, consume, setText]);
+  return (
+    <Dialog
+      title={t('add.title')}
+      width={640}
+      onClose={close}
+      onSubmit={() => void s.submit().then((ok) => ok && close())}
+      footer={
+        <>
+          <button type="button" className="btn" onClick={close}>
+            {t('common.cancel')}
+          </button>
+          <SendButton s={s} onDone={close} />
+        </>
+      }
+    >
+      {picker}
+      <SimpleAddFields s={s} />
+    </Dialog>
+  );
+}
+
+export function AddLinksDialog() {
+  const info = useRemote((s) => s.info);
+  const hosts = useRemote((s) => s.hosts) ?? [];
+  const target = useRemote((s) => s.target);
+  const start = useUi((s) => s.addLinks.destHost);
+  const canLocal = info?.canDownload !== false;
+  const android = info?.platform === 'android';
+  const [dest, setDest] = useState<Target>(() => {
+    if (start === null && canLocal) return null;
+    if (typeof start === 'string' && hosts.some((h) => h.id === start)) return start;
+    return target;
+  });
+  const host = dest === null ? null : hosts.find((h) => h.id === dest);
+  const full = !android && dest === target && (dest === null || (host?.online === true && host.role === 'full'));
+  const picker = <DestPicker dest={dest} onChange={setDest} />;
+  return full ? <FullAddDialog key="full" picker={picker} /> : <SimpleAddDialog key={`simple-${dest}`} dest={dest} picker={picker} />;
 }

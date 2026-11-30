@@ -189,6 +189,11 @@ const PKG_COLS: &str =
     "id, name, dest_dir, created_at, password, extract_state, extract_progress, extract_error, subfolder";
 
 impl Db {
+    /// The connection, for modules that keep their own tables here.
+    pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap()
+    }
+
     pub fn open(path: &Path) -> Result<Db> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -261,7 +266,50 @@ impl Db {
                 status TEXT NOT NULL,
                 checked_at INTEGER NOT NULL,
                 PRIMARY KEY(watch_id, key));
-             CREATE TABLE IF NOT EXISTS ai_tmp(path TEXT PRIMARY KEY);",
+             CREATE TABLE IF NOT EXISTS ai_tmp(path TEXT PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS remote_config(
+                id INTEGER PRIMARY KEY CHECK(id = 1),
+                enabled INTEGER NOT NULL DEFAULT 0,
+                listen_port INTEGER NOT NULL DEFAULT 47822,
+                device_name TEXT NOT NULL DEFAULT '',
+                extension_enabled INTEGER NOT NULL DEFAULT 0,
+                extension_port INTEGER NOT NULL DEFAULT 47821);
+             CREATE TABLE IF NOT EXISTS remote_devices(
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                role TEXT NOT NULL,
+                public_key TEXT NOT NULL,
+                token_hash TEXT NOT NULL,
+                paired_at INTEGER NOT NULL,
+                last_seen INTEGER);
+             CREATE TABLE IF NOT EXISTS remote_hosts(
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                public_key TEXT NOT NULL,
+                addresses TEXT NOT NULL,
+                port INTEGER NOT NULL,
+                role TEXT NOT NULL,
+                last_seen INTEGER);
+             CREATE TABLE IF NOT EXISTS remote_pending(
+                host_id TEXT NOT NULL,
+                request_id TEXT NOT NULL,
+                args TEXT NOT NULL,
+                made_at INTEGER NOT NULL,
+                PRIMARY KEY(host_id, request_id));
+             CREATE TABLE IF NOT EXISTS remote_requests(
+                controller_id TEXT NOT NULL,
+                request_id TEXT NOT NULL,
+                result TEXT NOT NULL,
+                at INTEGER NOT NULL,
+                PRIMARY KEY(controller_id, request_id));
+             CREATE TABLE IF NOT EXISTS extension_clients(
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                origin TEXT NOT NULL,
+                token_hash TEXT NOT NULL,
+                paired_at INTEGER NOT NULL,
+                last_used INTEGER);",
         )?;
         // Columns added after the first release.
         let has_verified: bool = conn

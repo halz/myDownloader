@@ -5,7 +5,9 @@ import { RulesGroup } from '../components/RulesGroup';
 import { Group, Row } from '../components/SettingsParts';
 import { locateRuleError, validateSettings } from '../lib/rules';
 import { invoke } from '../lib/ipc';
-import { logout, run, saveSettings, trySaveSettings } from '../lib/actions';
+import { logout, run, setUiLanguage, trySaveSettings } from '../lib/actions';
+import { RemoteSettings } from '../components/RemoteSettings';
+import { useIsRemote } from '../lib/remote';
 import { daysUntil, formatBytes, formatDate } from '../lib/format';
 import { useT } from '../lib/i18n';
 import { useApp } from '../lib/store';
@@ -17,6 +19,8 @@ export function SettingsScreen() {
   const t = useT();
   const saved = useApp((s) => s.settings);
   const account = useApp((s) => s.account);
+  const remote = useIsRemote();
+  const lang = useApp((s) => s.language);
   const toast = useUi((s) => s.toast);
   const openLogin = useUi((s) => s.openLogin);
   const [draft, setDraft] = useState<Settings | null>(saved);
@@ -70,8 +74,9 @@ export function SettingsScreen() {
   const ensureSaved = async (): Promise<string | null> => (dirty ? persist() : null);
 
   const setLanguage = async (language: Language) => {
-    setDraft({ ...draft, language });
-    await saveSettings({ language });
+    // the language of this screen belongs to this device; a remote PC's own language setting is left alone
+    if (!remote) setDraft({ ...draft, language });
+    await setUiLanguage(language);
   };
 
   const addPw = () => {
@@ -105,13 +110,13 @@ export function SettingsScreen() {
       <div className="scroll-thin min-h-0 flex-1 overflow-auto p-4">
         <div className="mx-auto max-w-[820px]">
           <Group title={t('settings.account')}>
-            <Row label={account?.loggedIn ? (account.email ?? '') : t('account.loggedOut')} hint={account?.loggedIn ? accountHint(account, t) : undefined}>
+            <Row label={account?.loggedIn ? (account.email ?? '') : t('account.loggedOut')} hint={remote ? t('remote.denied.login') : account?.loggedIn ? accountHint(account, t) : undefined}>
               {account?.loggedIn ? (
-                <button className="btn" onClick={() => void logout()}>
+                <button className="btn" disabled={remote} title={remote ? t('remote.denied.login') : undefined} onClick={() => void logout()}>
                   {t('settings.logout')}
                 </button>
               ) : (
-                <button className="btn btn-primary" onClick={() => openLogin()}>
+                <button className="btn btn-primary" disabled={remote} title={remote ? t('remote.denied.login') : undefined} onClick={() => openLogin()}>
                   {t('login.submit')}
                 </button>
               )}
@@ -212,20 +217,22 @@ export function SettingsScreen() {
 
           <Group title={t('settings.group.notify')}>{check('notifyOnComplete', t('settings.notifyOnComplete'))}</Group>
 
+          <RemoteSettings />
+
           <Group title={t('settings.group.advanced')}>
-            <Row label={t('settings.language')}>
+            <Row label={t('settings.language')} hint={remote ? t('remote.languageNote') : undefined}>
               <div className="flex gap-4" role="radiogroup" aria-label={t('settings.language')}>
                 {(['ja', 'en'] as const).map((l) => (
                   <label key={l} className="flex items-center gap-1.5">
-                    <input type="radio" name="lang" checked={draft.language === l} onChange={() => void setLanguage(l)} />
+                    <input type="radio" name="lang" checked={lang === l} onChange={() => void setLanguage(l)} />
                     {l === 'ja' ? '日本語' : 'English'}
                   </label>
                 ))}
               </div>
             </Row>
             {check('apiLog', t('settings.apiLog'), t('settings.apiLogHint'))}
-            <Row label={t('settings.logDir')}>
-              <button className="btn" onClick={() => void run(() => invoke('open_log_dir'))}>
+            <Row label={t('settings.logDir')} hint={remote ? t('remote.denied.logDir') : undefined}>
+              <button className="btn" disabled={remote} title={remote ? t('remote.denied.logDir') : undefined} onClick={() => void run(() => invoke('open_log_dir'))}>
                 <Icon name="folder" size={14} />
                 {t('settings.openLogDir')}
               </button>

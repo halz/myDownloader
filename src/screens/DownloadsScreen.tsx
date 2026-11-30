@@ -13,6 +13,7 @@ import { aiRetryableIds, isAiResolvable, isUnverified, pausableIds, retryableIds
 import { itemKey, pkgKey, resolveSelection } from '../lib/selection';
 import { useApp, type PkgMeta } from '../lib/store';
 import { useUi } from '../lib/ui';
+import { useRemote } from '../lib/remote';
 import type { DownloadItem } from '../lib/types';
 
 const ROW_H = 32;
@@ -370,6 +371,7 @@ export function DownloadsScreen() {
   const canAiRetry = aiRetryableIds(selItems).length > 0;
   const canAiResolve = selItems.length === 1 && isAiResolvable(selItems[0]!);
 
+  const remoteNow = useRemote((s) => s.target !== null);
   const menuItems: MenuItem[] = [
     { label: t('menu.start'), icon: 'play', onClick: doStart, disabled: !canStart },
     { label: t('menu.pause'), icon: 'pause', onClick: doPause, disabled: !canPause },
@@ -383,7 +385,7 @@ export function DownloadsScreen() {
     ...(resolved.packageIds.length ? ([{ label: t('menu.extract'), icon: 'archive', onClick: doExtract, disabled: !canExtract }] as MenuItem[]) : []),
     { label: t('menu.rename'), icon: 'edit', onClick: doRename, disabled: selItems.length === 0 },
     { separator: true },
-    { label: t('menu.openFolder'), icon: 'folder', onClick: doOpen },
+    { label: remoteNow ? `${t('menu.openFolder')} (${t('remote.denied.short')})` : t('menu.openFolder'), icon: 'folder', onClick: doOpen, disabled: remoteNow },
     { label: t('menu.copyLinks'), icon: 'copy', onClick: doCopy },
     { separator: true },
     { label: t('menu.delete'), icon: 'trash', onClick: askDelete, danger: true },

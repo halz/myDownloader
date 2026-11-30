@@ -12,6 +12,10 @@ import { WatchDialog } from './components/WatchDialog';
 import { WatchesScreen } from './screens/WatchesScreen';
 import { MyFilesScreen } from './screens/MyFilesScreen';
 import { SettingsScreen } from './screens/SettingsScreen';
+import { MobileApp } from './components/MobileApp';
+import { TargetSwitcher } from './components/TargetSwitcher';
+import { AddOnlyView, OfflinePanel, RemoteBanner } from './components/RemoteViews';
+import { useRemote, useTargetHost } from './lib/remote';
 
 const NAV: { route: Route; icon: IconName; key: 'nav.downloads' | 'nav.files' | 'nav.watches' | 'nav.settings' }[] = [
   { route: 'downloads', icon: 'download', key: 'nav.downloads' },
@@ -24,6 +28,8 @@ function Sidebar() {
   const t = useT();
   const route = useUi((s) => s.route);
   const setRoute = useUi((s) => s.setRoute);
+  const host = useTargetHost();
+  const nav = host?.role === 'addOnly' ? NAV.slice(0, 1) : NAV;
   return (
     <nav className="flex w-[164px] shrink-0 flex-col gap-0.5 border-r border-line bg-surface2 p-2 max-[1100px]:w-[52px]" aria-label="Main">
       <div className="mb-2 flex items-center gap-2 px-1 py-1.5 font-semibold">
@@ -32,7 +38,7 @@ function Sidebar() {
         </span>
         <span className="max-[1100px]:hidden">myDownloader</span>
       </div>
-      {NAV.map((n) => (
+      {nav.map((n) => (
         <button
           key={n.route}
           onClick={() => setRoute(n.route)}
@@ -55,14 +61,21 @@ function Header() {
   const totalSpeed = useApp((s) => s.totalSpeed);
   const openLogin = useUi((s) => s.openLogin);
   const setRoute = useUi((s) => s.setRoute);
+  const host = useTargetHost();
+  const remote = host !== null;
+  const hostReady = !remote || (host.online && host.role === 'full');
   const limited = settings?.speedLimitEnabled ?? false;
 
   return (
     <header className="flex h-11 shrink-0 items-center gap-4 border-b border-line bg-surface px-3">
+      <div className="min-w-0 shrink-0 max-w-[360px]">
+        <TargetSwitcher />
+      </div>
+      {hostReady && (
       <button
         className="flex min-w-0 shrink items-center gap-2 rounded-md px-1.5 py-1 hover:bg-hover"
-        onClick={() => (account?.loggedIn ? setRoute('settings') : openLogin())}
-        title={t('header.account')}
+        onClick={() => (account?.loggedIn || remote ? setRoute('settings') : openLogin())}
+        title={remote ? t('remote.loginOnPc') : t('header.account')}
       >
         <Icon name="user" size={16} className="text-muted" />
         {account?.loggedIn ? (
@@ -84,7 +97,8 @@ function Header() {
           </span>
         )}
       </button>
-      {account?.loggedIn && (
+      )}
+      {hostReady && account?.loggedIn && (
         <div className="flex shrink-0 items-center gap-4 whitespace-nowrap text-[12px] text-muted tnum max-[1000px]:gap-3">
           {account.premiumEndTime && (
             <span title={t('account.premiumExpiry')}>
@@ -96,6 +110,7 @@ function Header() {
           )}
         </div>
       )}
+      {hostReady && (
       <div className="ml-auto flex items-center gap-3">
         <span className="flex items-center gap-1.5 tnum" title={t('header.totalSpeed')}>
           <Icon name="download" size={14} className="text-muted" />
@@ -105,7 +120,7 @@ function Header() {
           className={`btn ${limited ? 'btn-primary' : ''}`}
           role="switch"
           aria-checked={limited}
-          disabled={!settings}
+          disabled={!settings || !hostReady}
           onClick={() => void saveSettings({ speedLimitEnabled: !limited })}
           title={t('header.speedLimitHint')}
         >
@@ -113,6 +128,7 @@ function Header() {
           {limited ? t('header.limitOn', { v: formatBytes((settings?.speedLimitKib ?? 0) * 1024) }) : t('header.limitOff')}
         </button>
       </div>
+      )}
     </header>
   );
 }
@@ -122,7 +138,10 @@ export function App() {
   const loginOpen = useUi((s) => s.login.open);
   const addOpen = useUi((s) => s.addLinks.open);
   const watchOpen = useUi((s) => s.watchDialog.open);
-  const lang = useApp((s) => s.settings?.language ?? 'ja');
+  const lang = useApp((s) => s.language);
+  const info = useRemote((s) => s.info);
+  const epoch = useRemote((s) => s.epoch);
+  const host = useTargetHost();
 
   useEffect(() => {
     document.documentElement.lang = lang;
@@ -138,16 +157,28 @@ export function App() {
     };
   }, []);
 
+  if (!info) return <div className="h-full" aria-busy="true" />;
+  if (info.platform === 'android') return <MobileApp />;
+
   return (
     <div className="flex h-full min-w-[900px] min-h-[560px]">
       <Sidebar />
       <div className="flex min-w-0 flex-1 flex-col">
         <Header />
-        <main className="min-h-0 flex-1" aria-hidden={loginOpen || addOpen || watchOpen}>
-          {route === 'downloads' && <DownloadsScreen />}
-          {route === 'files' && <MyFilesScreen />}
-          {route === 'watches' && <WatchesScreen />}
-          {route === 'settings' && <SettingsScreen />}
+        <RemoteBanner />
+        <main className="min-h-0 flex-1" key={epoch} aria-hidden={loginOpen || addOpen || watchOpen}>
+          {host?.role === 'addOnly' ? (
+            <AddOnlyView host={host} />
+          ) : host && !host.online ? (
+            <OfflinePanel host={host} />
+          ) : (
+            <>
+              {route === 'downloads' && <DownloadsScreen />}
+              {route === 'files' && <MyFilesScreen />}
+              {route === 'watches' && <WatchesScreen />}
+              {route === 'settings' && <SettingsScreen />}
+            </>
+          )}
         </main>
       </div>
       {addOpen && <AddLinksDialog />}

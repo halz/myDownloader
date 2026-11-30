@@ -1,0 +1,25 @@
+[package]
+name = "mydownloader-remote"
+version.workspace = true
+edition.workspace = true
+description = "Remote control protocol for myDownloader: device keys, Noise sessions, host and controller"
+
+[dependencies]
+async-trait = "0.1.92"
+base64 = "0.23.1"
+blake2 = "0.11.0"
+curve25519-dalek = "4"
+futures-util = "0.3.34"
+getrandom = "0.4.3"
+if-addrs = "0.15.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.2"
+snow = "0.10.0"
+subtle = "2.6.1"
+tokio = { version = "1.54.1", features = ["rt", "net", "sync", "time", "macros", "io-util"] }
+tokio-tungstenite = "0.30.0"
+zeroize = "1.9.2"
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["full"] }

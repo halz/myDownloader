@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { getTarget } from './ipc';
 import type {
   AccountState,
   ApiStatus,
@@ -6,6 +7,7 @@ import type {
   DownloadPackage,
   ExtractEvent,
   ItemState,
+  Language,
   ProgressEvent,
   Settings,
   WatchPage,
@@ -208,7 +210,16 @@ export function apiStatusEqual(a: ApiStatus | null, b: ApiStatus | null): boolea
 
 interface AppState extends DownloadsState {
   account: AccountState | null;
+  /** The settings of the PC being operated (this PC or a remote host). */
   settings: Settings | null;
+  /**
+   * The language of this device's screen. It follows this PC's own settings;
+   * the settings of a remote PC never change it.
+   */
+  language: Language;
+  setLanguage: (l: Language) => void;
+  /** Forgets everything loaded from the previous target; the screens reload. */
+  resetTarget: () => void;
   /** Rapidgator API hold; null until loaded. The banner shows while `available` is false. */
   apiStatus: ApiStatus | null;
   /** Watched pages; null until loaded. */
@@ -226,12 +237,15 @@ export const useApp = create<AppState>((set) => ({
   ...initialDownloads,
   account: null,
   settings: null,
+  language: 'ja',
+  setLanguage: (language) => set({ language }),
+  resetTarget: () => set({ ...initialDownloads, account: null, settings: null, apiStatus: null, watches: null }),
   apiStatus: null,
   watches: null,
   setWatches: (list) => set((s) => ({ watches: replaceWatches(s.watches, list) })),
   setApiStatus: (apiStatus) => set((s) => (apiStatusEqual(s.apiStatus, apiStatus) ? s : { apiStatus })),
   setAccount: (account) => set({ account }),
-  setSettings: (settings) => set({ settings }),
+  setSettings: (settings) => set((s) => ({ settings, language: getTarget() === null ? settings.language : s.language })),
   setPackages: (list) => set((s) => replacePackages(s, list)),
   applyProgress: (ev) => set((s) => applyProgressDelta(s, ev)),
   applyExtract: (ev) => set((s) => applyExtractEvent(s, ev)),

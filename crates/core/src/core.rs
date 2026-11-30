@@ -365,6 +365,11 @@ impl Core {
         self.inner.engine.events.emit(e);
     }
 
+    /// The remote-control tables of the database.
+    pub fn remote_db(&self) -> crate::remote_db::RemoteDb {
+        crate::remote_db::RemoteDb::new(self.inner.db.clone())
+    }
+
     /// Directory holding the API log (for `open_log_dir`).
     pub fn log_dir(&self) -> &Path {
         &self.inner.log_dir

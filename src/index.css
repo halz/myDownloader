@@ -224,3 +224,30 @@ input[type='radio'] {
     animation-duration: 3s;
   }
 }
+
+/* ---- Android layout: large touch targets ---- */
+.mobile {
+  font-size: 15px;
+}
+.mobile .btn {
+  min-height: 44px;
+  padding: 0 14px;
+}
+.mobile .btn-sm {
+  min-height: 40px;
+  height: auto;
+}
+.mobile .input {
+  min-height: 44px;
+}
+.mobile textarea.input {
+  min-height: 0;
+}
+.mobile input[type='checkbox'],
+.mobile input[type='radio'] {
+  width: 22px;
+  height: 22px;
+}
+.mobile select.input {
+  min-height: 44px;
+}

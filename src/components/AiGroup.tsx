@@ -9,6 +9,7 @@ import { previewTemplate } from '../lib/template';
 import { SAMPLE } from '../lib/sample';
 import { useUi } from '../lib/ui';
 import { useApp } from '../lib/store';
+import { useIsRemote } from '../lib/remote';
 import { keyBelongsToOtherAddress, savesSettingsBeforeKey } from '../lib/aiKey';
 import type { AiKeyStatus, AiProvider, AiSettings } from '../lib/types';
 
@@ -37,6 +38,7 @@ export function AiGroup({
   ensureSaved: () => Promise<string | null>;
 }) {
   const t = useT();
+  const remote = useIsRemote();
   const toast = useUi((s) => s.toast);
   const id = useId();
   const set = <K extends keyof AiSettings>(k: K, v: AiSettings[K]) => onChange({ ...ai, [k]: v });
@@ -219,7 +221,7 @@ export function AiGroup({
             <span className="badge bg-surface2 text-muted">{t('ai.key.unset')}</span>
           )}
           {hasKey && (
-            <button type="button" className="btn btn-sm text-err" disabled={keyBusy} onClick={() => void storeKey(ai.provider, '')}>
+            <button type="button" className="btn btn-sm text-err" disabled={keyBusy || remote} onClick={() => void storeKey(ai.provider, '')}>
               <Icon name="trash" size={12} />
               {t('ai.key.remove')}
             </button>
@@ -230,6 +232,7 @@ export function AiGroup({
             id={`${id}-key`}
             type="password"
             className="input selectable min-w-0 flex-1 font-mono text-[12px]"
+            disabled={remote}
             value={keyInput}
             onChange={(e) => setKeyInput(e.target.value)}
             onKeyDown={(e) => {
@@ -242,11 +245,16 @@ export function AiGroup({
             autoComplete="off"
             spellCheck={false}
           />
-          <button type="button" className="btn" disabled={!keyInput.trim() || keyBusy} onClick={() => void storeKey(ai.provider, keyInput.trim())}>
+          <button type="button" className="btn" disabled={!keyInput.trim() || keyBusy || remote} onClick={() => void storeKey(ai.provider, keyInput.trim())}>
             {keyBusy ? <Spinner /> : <Icon name="check" size={13} />}
             {t('ai.key.save')}
           </button>
         </div>
+        {remote && (
+          <div className="mt-1 text-[12px] text-warn" data-testid="ai-key-denied">
+            {t('remote.denied.aiKey')}
+          </div>
+        )}
         {!isAnthropic && <div className="mt-1 text-[12px] text-muted">{t('ai.key.savesFirst')}</div>}
         {otherAddress && (
           <div role="note" data-testid="ai-key-address-note" className="mt-1 rounded-md bg-warn-bg px-3 py-1.5 text-[12px] text-warn">
@@ -291,11 +299,11 @@ export function AiGroup({
 
       <div className="py-2">
         <div className="flex flex-wrap items-center gap-3">
-          <button type="button" className="btn" onClick={() => void runTest()} disabled={test.kind === 'saving' || test.kind === 'running'}>
+          <button type="button" className="btn" onClick={() => void runTest()} disabled={remote || test.kind === 'saving' || test.kind === 'running'} title={remote ? t('remote.denied.aiTest') : undefined}>
             {test.kind === 'saving' || test.kind === 'running' ? <Spinner /> : <Icon name="spark" size={13} />}
             {t('ai.test')}
           </button>
-          <span className="text-[12px] text-muted">{t('ai.test.savesFirst')}</span>
+          <span className="text-[12px] text-muted">{remote ? t('remote.denied.aiTest') : t('ai.test.savesFirst')}</span>
         </div>
         <div className="mt-2 min-h-[1.25rem]" role="status" aria-live="polite" data-testid="ai-test-result">
           {test.kind === 'saving' && <span className="text-muted">{t('ai.test.saving')}</span>}

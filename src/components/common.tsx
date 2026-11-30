@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, type ReactNode, type FormEvent, typ
 import { useT } from '../lib/i18n';
 import { pickFolder } from '../lib/platform';
 import { useUi } from '../lib/ui';
+import { useRemote } from '../lib/remote';
 import { errorMessage } from '../lib/ipc';
 import type { AiState, ItemState } from '../lib/types';
 
@@ -329,6 +330,11 @@ export function DirField({
 }) {
   const t = useT();
   const toast = useUi((s) => s.toast);
+  const target = useRemote((s) => s.target);
+  const hostInfo = useRemote((s) => (s.target ? s.hostInfo[s.target] : undefined));
+  const remote = target !== null;
+  // another PC: its recent folders (and free text); the folder dialog belongs to this PC's screen only
+  if (remote && hostInfo) recent = [...recent, ...[hostInfo.defaultDestDir, ...hostInfo.recentDestDirs].filter((d) => !recent.includes(d))];
   const [menu, setMenu] = useState(false);
   const wrap = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -370,7 +376,7 @@ export function DirField({
       >
         <Icon name="chevron" size={13} className="rotate-90" />
       </button>
-      <button type="button" className="btn" onClick={browse}>
+      <button type="button" className="btn" onClick={browse} disabled={remote} title={remote ? t('remote.denied.browse') : undefined} data-testid="dir-browse">
         <Icon name="folder" size={14} />
         {t('dest.browse')}
       </button>

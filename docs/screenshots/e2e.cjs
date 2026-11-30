@@ -1,4 +1,5 @@
-// End-to-end flow against the mock backend: login -> add links -> progress -> pause/resume -> complete.
+// End-to-end flow against the mock backend: login -> add links -> progress -> pause/resume -> complete,
+// then remote control: switching PCs, denied controls, offline/addOnly PCs, pairing, revoke, extension, Android layout.
 const { chromium } = require('playwright');
 const BASE = process.env.BASE_URL || 'http://127.0.0.1:1420/';
 const ok = (c, m) => { if (!c) throw new Error('FAIL: ' + m); console.log('ok  ', m); };
@@ -717,6 +718,363 @@ const ok = (c, m) => { if (!c) throw new Error('FAIL: ' + m); console.log('ok  '
   ok(true, 'and its card updated by itself');
   await page4.getByRole('button', { name: 'Settings', exact: true }).click();
   ok((await page4.getByText('Folder rules', { exact: true }).count()) === 1 && (await page4.getByText('AI rename', { exact: true }).count()) === 1, 'settings groups are localised in English');
+
+  // ======================================================== remote control
+  {
+  const mkCode = (o = {}) =>
+    'mydl1:' +
+    Buffer.from(
+      JSON.stringify({
+        v: 1,
+        host: 'zz' + Math.random().toString(36).slice(2, 14).replace(/[018-9]/g, 'a') + 'aaaaaaaaaaaa',
+        hostKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+        hostName: '図書室のタブレット PC',
+        addresses: ['100.64.0.9'],
+        port: 47822,
+        token: 'tok' + Math.random().toString(36).slice(2),
+        psk: 'psk',
+        role: 'full',
+        exp: Math.floor(Date.now() / 1000) + 600,
+        ...o,
+      }),
+    ).toString('base64url');
+  const newPage = async (url, vp = { width: 1200, height: 900 }, extra = {}) => {
+    const p = await (await browser.newContext({ viewport: vp, ...extra })).newPage();
+    p.on('pageerror', (e) => errs.push(e.message));
+    p.on('console', (m) => m.type() === 'error' && errs.push(m.text()));
+    await p.goto(`${BASE}${url}`);
+    return p;
+  };
+  const HOST_STUDY = 'k3m7q2xw5t4bnv6dpc2fhr7jya';
+  const HOST_LIVING = 'p6d2rzh4v7ycw3nfq5mjb2ktxa';
+  const HOST_PARENTS = 'w5n3tyc7jh2mvq6xb4kdp2fzra';
+  const LINK = 'https://rapidgator.net/file/rm01abc/Moon.Ledger.Vol1.zip.html';
+
+  const r1 = await newPage('?loggedin=1&speed=1&watchtimer=0');
+  await r1.getByTestId('target-switcher').waitFor();
+  ok((await r1.getByTestId('target-name').textContent()) === 'この PC', 'switcher starts on this PC');
+  await r1.getByTestId('target-switcher').click();
+  const menu = r1.getByRole('menu');
+  ok((await menu.getByRole('menuitemradio').count()) === 4, 'switcher lists this PC and three paired PCs');
+  const living = menu.getByTestId(`host-${HOST_LIVING}`);
+  ok((await living.textContent()).includes('オフライン') && (await living.textContent()).includes('待機 2'), 'offline PC is marked and shows its 2 queued links');
+  ok((await menu.getByTestId(`host-${HOST_STUDY}`).getByRole('img', { name: 'オンライン' }).count()) === 1, 'online PC has an online mark');
+  await menu.getByTestId(`host-${HOST_STUDY}`).click();
+  await r1.getByTestId('remote-banner').waitFor();
+  ok((await r1.getByTestId('remote-banner').textContent()).includes('書斎のデスクトップ'), 'banner names the PC being operated');
+  ok((await r1.getByTestId('target-name').textContent()) === '書斎のデスクトップ', 'switcher shows the PC name');
+  await r1.getByText('白紙の航海日誌 全3巻').first().waitFor();
+  ok((await r1.getByText('Holiday.Footage.2024').count()) === 0, "this PC's downloads are gone, the other PC's are shown");
+  const viaRemote = await r1.evaluate(() => window.__mock.callLog.filter((c) => c.cmd === 'remote_invoke' && c.args.cmd === 'list_packages').map((c) => c.args.hostId));
+  ok(viaRemote.includes(HOST_STUDY), 'list_packages went through remote_invoke with the host id');
+  // (calls already in flight to the old target at the moment of the switch are dropped, never re-sent)
+  const mark = await r1.evaluate(() => window.__mock.callLog.length);
+  await r1.evaluate(() => window.__mock.emit('downloads:changed', null));
+  await r1.waitForTimeout(800);
+  const localAfter = await r1.evaluate((m) => window.__mock.callLog.slice(m).filter((c) => ['list_packages', 'get_settings'].includes(c.cmd)).length, mark);
+  ok(localAfter === 0, 'no allowed command ran locally while operating the PC');
+  await r1.locator('[role=row][aria-expanded]').first().click({ button: 'right' });
+  ok(await r1.getByRole('menuitem', { name: /フォルダを開く/ }).isDisabled(), 'open-folder is disabled while operating another PC');
+  ok((await r1.getByRole('menuitem', { name: /フォルダを開く/ }).textContent()).includes('この PC のみ'), 'and says why');
+  await r1.keyboard.press('Escape');
+  // host progress arrives through remote:event
+  const p0 = await r1.evaluate(() => window.__mock.invoke('remote_invoke', { hostId: 'k3m7q2xw5t4bnv6dpc2fhr7jya', cmd: 'list_packages', args: {} }).then((l) => l[0].items[0].downloaded));
+  await r1.waitForTimeout(1500);
+  const p1 = await r1.evaluate(() => window.__mock.invoke('remote_invoke', { hostId: 'k3m7q2xw5t4bnv6dpc2fhr7jya', cmd: 'list_packages', args: {} }).then((l) => l[0].items[0].downloaded));
+  ok(p1 > p0, 'the PC keeps downloading by itself (progress advances)');
+  // denied commands are refused by the host, with its error text
+  const denied = await r1.evaluate(() => window.__mock.invoke('remote_invoke', { hostId: 'k3m7q2xw5t4bnv6dpc2fhr7jya', cmd: 'logout', args: {} }).then(() => 'ran', (e) => String(e)));
+  ok(denied === 'This operation is not allowed from a remote device', 'remote_invoke refuses a denied command: ' + denied);
+  // other screens
+  await r1.getByRole('button', { name: 'マイファイル' }).click();
+  ok(await r1.getByTestId('remote-unavailable').isVisible(), 'My Files is unavailable on another PC, with an explanation');
+  await r1.getByRole('button', { name: '設定', exact: true }).click();
+  await r1.getByText('アカウント', { exact: true }).first().waitFor();
+  ok(await r1.getByRole('button', { name: 'ログアウト' }).isDisabled(), 'logout is disabled while remote');
+  ok(await r1.getByRole('button', { name: '接続テスト' }).isDisabled(), 'AI connection test is disabled while remote');
+  ok(await r1.getByTestId('ai-key-denied').isVisible(), 'AI key entry is disabled and explained');
+  ok(await r1.getByRole('button', { name: 'ログフォルダを開く' }).isDisabled(), 'open log folder is disabled while remote');
+  ok(await r1.getByTestId('remote-settings-denied').isVisible(), 'remote setup is not shown for another PC');
+  ok((await r1.getByTestId('dir-browse').first().isDisabled()), 'folder browse button is disabled while remote');
+  await r1.getByRole('button', { name: 'ダウンロード', exact: true }).click();
+  // add dialog on a remote PC: the PC's recent folders, no browse
+  await r1.getByRole('button', { name: 'リンクを追加' }).first().click();
+  await r1.locator('#add-text').fill(LINK);
+  await r1.locator('#add-text').press('Control+Enter');
+  await r1.locator('[role=table] label').first().waitFor();
+  ok(await r1.getByTestId('dir-browse').isDisabled(), 'add dialog: browse is disabled on a remote PC');
+  await r1.getByRole('button', { name: '候補' }).or(r1.getByLabel('最近使った保存先')).first().click();
+  ok((await r1.getByRole('listbox').getByText('/srv/books/新刊').count()) === 1, "add dialog offers that PC's recent destinations");
+  await r1.keyboard.press('Escape');
+  await r1.getByRole('dialog').waitFor({ state: 'detached' });
+
+  // switching back and forth quickly: nothing from the previous PC lands in the new one
+  await r1.getByTestId('target-switcher').click();
+  await r1.getByRole('menu').getByTestId(`host-${HOST_STUDY}`).click(); // already there: no-op
+  await r1.getByTestId('target-switcher').click();
+  await r1.getByRole('menuitemradio', { name: /この PC/ }).click();
+  await r1.getByTestId('target-switcher').click();
+  await r1.getByRole('menu').getByTestId(`host-${HOST_STUDY}`).click();
+  await r1.getByTestId('target-switcher').click();
+  await r1.getByRole('menuitemradio', { name: /この PC/ }).click();
+  await r1.waitForTimeout(1200);
+  ok((await r1.getByText('白紙の航海日誌').count()) === 0 && (await r1.getByText('Holiday.Footage.2024').count()) >= 1, 'after a quick switch back, only this PC\'s data is shown');
+  ok((await r1.getByTestId('remote-banner').count()) === 0, 'banner is gone on this PC');
+
+  // adding links to the offline PC: queued, deferred toast
+  await r1.getByTestId('target-switcher').click();
+  await r1.getByRole('menu').getByTestId(`host-${HOST_LIVING}`).click();
+  await r1.getByTestId('offline-panel').waitFor();
+  ok((await r1.getByTestId('remote-banner').textContent()).includes('オフライン'), 'offline PC is shown clearly in the banner');
+  ok((await r1.getByTestId('offline-panel').textContent()).includes('2 件のリンクが待機中'), 'offline panel shows the queued count');
+  await r1.getByTestId('simple-text').fill(LINK);
+  await r1.getByTestId('simple-send').click();
+  await r1.locator('[aria-live=polite]').getByText('接続できたら追加します').first().waitFor();
+  ok(true, 'deferred toast: it will be added when the PC can be reached');
+  await r1.getByTestId('offline-panel').getByText('3 件のリンクが待機中').waitFor();
+  ok(true, 'queued count grew to 3');
+  await r1.evaluate((id) => window.__mock.hostOnline(id, true), HOST_LIVING);
+  await r1.getByTestId('offline-panel').waitFor({ state: 'detached' });
+  await r1.getByText('Moon.Ledger').first().waitFor({ timeout: 8000 });
+  ok(true, 'when the PC comes online the screen loads it and the kept links were added');
+  await r1.evaluate((id) => window.__mock.hostOnline(id, false), HOST_LIVING);
+
+  // addOnly PC: only adding
+  await r1.getByTestId('target-switcher').click();
+  await r1.getByRole('menu').getByTestId(`host-${HOST_PARENTS}`).click();
+  await r1.getByTestId('addonly-view').waitFor();
+  ok((await r1.getByRole('button', { name: 'すべて開始' }).count()) === 0 && (await r1.locator('[role=row]').count()) === 0, 'addOnly PC shows no downloads or controls');
+  ok((await r1.getByRole('navigation', { name: 'Main' }).getByRole('button').count()) === 1, 'addOnly PC leaves only the downloads entry in the navigation');
+  await r1.getByTestId('simple-text').fill(LINK);
+  await r1.getByTestId('simple-send').click();
+  await r1.locator('[aria-live=polite]').getByText('実家のノート PC に送りました').first().waitFor();
+  ok(true, 'addOnly PC accepts links');
+  const cmds = await r1.evaluate(() => window.__mock.callLog.filter((c) => c.cmd === 'remote_invoke' && c.args.hostId === 'w5n3tyc7jh2mvq6xb4kdp2fzra').map((c) => c.args.cmd));
+  ok(cmds.every((c) => c === 'add_links_text' || c === 'get_host_info'), 'only add_links_text and get_host_info were sent to the addOnly PC: ' + [...new Set(cmds)].join(','));
+
+  // the add dialog's destination PC, without switching
+  await r1.getByTestId('target-switcher').click();
+  await r1.getByRole('menuitemradio', { name: /この PC/ }).click();
+  await r1.getByRole('button', { name: 'リンクを追加' }).first().click();
+  const dest = r1.getByTestId('dest-pc');
+  ok((await dest.inputValue()) === '', 'destination PC defaults to the current target (this PC)');
+  await dest.selectOption(HOST_STUDY);
+  await r1.getByTestId('simple-text').fill(LINK);
+  await r1.getByTestId('simple-send').click();
+  await r1.locator('[aria-live=polite]').getByText('書斎のデスクトップ に送りました').first().waitFor();
+  ok((await r1.getByTestId('remote-banner').count()) === 0, 'sent to another PC without switching to it');
+  await r1.getByRole('button', { name: 'リンクを追加' }).first().click();
+  await r1.getByTestId('dest-pc').selectOption(HOST_LIVING);
+  await r1.getByTestId('offline-note').waitFor();
+  await r1.getByTestId('simple-text').fill(LINK + '\n');
+  await r1.getByTestId('simple-send').click();
+  await r1.locator('[aria-live=polite]').getByText('リビングのミニ PC に接続できたら追加します').first().waitFor();
+  ok(true, 'destination offline PC: deferred toast');
+  await r1.evaluate(() => window.__mock.linksArrived('妻のスマートフォン', 3, 1));
+  await r1.locator('[aria-live=polite]').getByText('妻のスマートフォン から 3 件のリンクが追加されました').first().waitFor();
+  ok(true, 'remote:links-added shows a toast on the host');
+
+  // ---- settings: remote control
+  await r1.getByRole('button', { name: '設定', exact: true }).click();
+  const grp = r1.locator('#remote');
+  await grp.waitFor();
+  ok((await grp.getByTestId('remote-status').getAttribute('data-state')) === 'listening', 'status: listening');
+  ok((await grp.textContent()).includes('100.101.102.103:47822') && (await grp.textContent()).includes('[fd7a:115c:a1e0::5601:6667]:47822'), 'status shows the tailnet addresses with the port');
+  ok((await grp.getByTestId('device-id').textContent()) === 'h4q2znvt7kd3bwx5ycp6mfjra7', 'device id is shown');
+  ok((await grp.getByRole('switch').isChecked()), 'enable switch is on (mock starts enabled when PCs are paired)');
+  await grp.locator('#remote-port').fill('80');
+  ok((await grp.getByRole('alert').textContent()).includes('1024'), 'invalid listen port is explained');
+  ok(await grp.getByTestId('remote-apply').isDisabled(), 'apply is disabled for an invalid port');
+  await grp.locator('#remote-port').fill('47821');
+  await r1.locator('#remote-ext').locator('#ext-port').fill('47821');
+  await grp.locator('#remote-port').fill('47821');
+  ok((await grp.getByRole('alert').textContent()).includes('別の番号'), 'equal listen and extension ports are refused');
+  await grp.locator('#remote-port').fill('47830');
+  await grp.getByTestId('remote-apply').click();
+  await r1.locator('[aria-live=polite]').getByText('遠隔操作の設定を適用しました').first().waitFor();
+  ok(true, 'valid settings are applied');
+  await r1.locator('#remote-ext').locator('#ext-port').fill('47821');
+
+  // pairing dialog
+  await r1.locator('#remote-devices').scrollIntoViewIfNeeded();
+  ok((await r1.locator('#remote-devices').getByTestId('device-row').count()) === 2, 'devices list shows the two paired devices');
+  await r1.getByTestId('pair-role').selectOption('addOnly');
+  await r1.getByTestId('add-device').click();
+  const pd = r1.getByRole('dialog');
+  await pd.getByTestId('pair-offer').waitFor();
+  ok((await pd.getByTestId('pair-qr').locator('svg').count()) === 1, 'pairing dialog draws a QR code (local SVG)');
+  const code = await pd.getByTestId('pair-code').inputValue();
+  ok(/^mydl1:[A-Za-z0-9_-]+$/.test(code), 'and shows the offer as copyable text');
+  const c1 = await pd.getByTestId('pair-countdown').textContent();
+  ok(/有効期限まで \d+:\d\d/.test(c1), 'countdown to expiry is shown: ' + c1.trim());
+  await r1.waitForTimeout(2100);
+  const c2 = await pd.getByTestId('pair-countdown').textContent();
+  ok(c2 !== c1, 'countdown ticks: ' + c2.trim());
+  ok((await pd.textContent()).includes('追加のみ'), 'dialog states the chosen role');
+  const stored = await r1.evaluate((c) => JSON.stringify([localStorage, sessionStorage]).includes(c.slice(8, 40)) || location.href.includes(c.slice(8, 40)), code);
+  ok(!stored, 'the code is not in localStorage, sessionStorage or the URL');
+  await r1.evaluate(() => window.__mock.pairDevice('タブレット (居間)'));
+  await pd.waitFor({ state: 'detached' });
+  await r1.locator('[aria-live=polite]').getByText('タブレット (居間) を追加しました').first().waitFor();
+  ok(true, 'dialog closed and toasted when the device appeared');
+  ok((await r1.locator('#remote-devices').getByTestId('device-row').count()) === 3, 'new device is in the list');
+  ok(!(await r1.evaluate(() => /mydl1:[A-Za-z0-9_-]{20,}/.test(document.documentElement.innerHTML) || [...document.querySelectorAll('textarea,input')].some((e) => /mydl1:[A-Za-z0-9_-]{20,}/.test(e.value)))), 'the code is gone from the page after the dialog closed');
+  // cancel
+  await r1.getByTestId('add-device').click();
+  await r1.getByRole('dialog').getByTestId('pair-offer').waitFor();
+  await r1.getByTestId('pair-cancel').click();
+  await r1.getByRole('dialog').waitFor({ state: 'detached' });
+  await r1.waitForFunction(() => window.__mock.offer() === null, null, { timeout: 3000 });
+  ok(true, 'cancel closes the offer at the backend');
+  // expiry (short-lived offers are covered in the next page)
+
+  // rename, role, revoke
+  const row = r1.locator('#remote-devices').getByTestId('device-row').filter({ hasText: '出先のノート PC' });
+  await row.getByLabel('出先のノート PC の権限').selectOption('addOnly');
+  await r1.waitForFunction(() => window.__mock.callLog.some((c) => c.cmd === 'update_device' && c.args.role === 'addOnly'));
+  ok(true, 'role change is sent');
+  await row.getByRole('button', { name: '名前を変更' }).click();
+  await r1.locator('#remote-devices').getByLabel('端末の名前').fill('出先のノート PC (新)');
+  await r1.locator('#remote-devices').getByRole('button', { name: '保存' }).click();
+  await r1.locator('#remote-devices').getByText('出先のノート PC (新)').waitFor();
+  ok(true, 'rename works');
+  await r1.locator('#remote-devices').getByRole('button', { name: '出先のノート PC (新) を取り消す' }).click();
+  const cd = r1.getByRole('dialog');
+  ok((await cd.textContent()).includes('操作できなくなります') && (await cd.textContent()).includes('新しいペアリングが必要'), 'revoke confirmation says what revoking does');
+  await cd.getByRole('button', { name: '取り消す' }).click();
+  await r1.locator('[aria-live=polite]').getByText('出先のノート PC (新) を取り消しました').first().waitFor();
+  await r1.locator('#remote-devices').getByText('出先のノート PC (新)').waitFor({ state: 'detached' });
+  ok(true, 'revoked device is gone from the list');
+
+  // add a PC by pasting a code
+  const hostsGrp = r1.locator('#remote-hosts');
+  await hostsGrp.scrollIntoViewIfNeeded();
+  await hostsGrp.locator('#host-code').fill('hello');
+  await hostsGrp.locator('#host-devname').fill('私のデスクトップ');
+  await hostsGrp.getByTestId('host-add').click();
+  await hostsGrp.getByRole('alert').waitFor();
+  ok((await hostsGrp.getByRole('alert').textContent()).includes('mydl1:'), 'a malformed code is explained');
+  await hostsGrp.locator('#host-code').fill(mkCode({ exp: Math.floor(Date.now() / 1000) - 5 }));
+  await hostsGrp.getByTestId('host-add').click();
+  await hostsGrp.getByText('期限').or(hostsGrp.getByText('expired')).first().waitFor();
+  ok(true, 'an expired code is refused with the backend text: ' + (await hostsGrp.getByRole('alert').textContent()).trim());
+  const good = mkCode();
+  await hostsGrp.locator('#host-code').fill(good);
+  await hostsGrp.getByTestId('host-add').click();
+  await r1.locator('[aria-live=polite]').getByText('図書室のタブレット PC とペアリングしました').first().waitFor();
+  ok((await hostsGrp.getByTestId('host-row').count()) === 4, 'the new PC is listed');
+  ok((await hostsGrp.locator('#host-code').inputValue()) === '', 'the pasted code is cleared after pairing');
+  await hostsGrp.locator('#host-code').fill(good);
+  await hostsGrp.getByTestId('host-add').click();
+  await hostsGrp.getByText('すでに使われ').or(hostsGrp.getByText('already used')).first().waitFor();
+  ok(true, 'a used code is refused');
+  await hostsGrp.locator('#host-code').fill('');
+  // forget with confirmation
+  await hostsGrp.getByRole('button', { name: '図書室のタブレット PC を削除' }).click();
+  ok((await r1.getByRole('dialog').textContent()).includes('相手の PC'), 'forgetting asks for confirmation and mentions the other PC');
+  await r1.getByRole('dialog').getByRole('button', { name: '削除' }).click();
+  await r1.locator('[aria-live=polite]').getByText('図書室のタブレット PC を削除しました').first().waitFor();
+  ok((await hostsGrp.getByTestId('host-row').count()) === 3, 'forgotten PC is gone');
+
+  // browser extension
+  const ext = r1.locator('#remote-ext');
+  await ext.scrollIntoViewIfNeeded();
+  ok(await ext.getByTestId('ext-pair').isDisabled(), 'extension pairing is disabled while the endpoint is off');
+  await ext.getByRole('switch').click();
+  await ext.getByTestId('ext-pair').waitFor();
+  await r1.waitForFunction(() => !document.querySelector('#remote-ext [data-testid=ext-pair]')?.disabled);
+  await ext.getByTestId('ext-pair').click();
+  await ext.getByTestId('ext-code').waitFor();
+  ok(/^[A-Z2-9]{8}$/.test(await ext.getByTestId('ext-code').textContent()), 'extension code has 8 characters');
+  ok(/有効期限まで \d+:\d\d/.test(await ext.getByTestId('ext-countdown').textContent()), 'extension code shows a countdown');
+  await r1.evaluate(() => window.__mock.pairExtension('Chrome'));
+  await r1.locator('[aria-live=polite]').getByText('拡張 Chrome を登録しました').first().waitFor({ timeout: 6000 });
+  await ext.getByTestId('ext-row').waitFor();
+  ok((await ext.getByTestId('ext-code').count()) === 0, 'the code is dropped once the extension connected');
+  await ext.getByRole('button', { name: 'Chrome を取り消す' }).click();
+  ok((await r1.getByRole('dialog').textContent()).includes('すぐにこの PC へリンクを送れなくなります'), 'extension revoke asks for confirmation');
+  await r1.getByRole('dialog').getByRole('button', { name: '取り消す' }).click();
+  await ext.getByTestId('ext-empty').waitFor();
+  ok(true, 'extension revoked');
+
+  // remote off: pairing is blocked and explained
+  await grp.getByRole('switch').click();
+  await r1.waitForFunction(() => document.querySelector('#remote [data-testid=remote-status]') === null);
+  ok(await r1.getByTestId('add-device').isDisabled(), 'adding a device is disabled while remote control is off');
+  ok((await r1.locator('#remote-devices').textContent()).includes('遠隔操作がオフです'), 'and says why');
+  await r1.close();
+
+  // offers expire: short-lived mock offers
+  const r2 = await newPage('?loggedin=1&speed=1&watchtimer=0&pairttl=3');
+  await r2.getByRole('button', { name: '設定', exact: true }).click();
+  await r2.getByTestId('add-device').click();
+  const d2 = r2.getByRole('dialog');
+  await d2.getByTestId('pair-offer').waitFor();
+  await d2.getByText('期限が切れました').waitFor({ timeout: 8000 });
+  ok((await d2.getByTestId('pair-code').inputValue()) === '', 'when the offer expires the code is cleared from the dialog');
+  await d2.getByTestId('pair-renew').click();
+  await d2.getByText(/有効期限まで/).waitFor();
+  ok(true, 'a new code can be made after expiry');
+  await r2.close();
+
+  // no tailnet
+  const r3 = await newPage('?loggedin=1&speed=1&watchtimer=0&tailnet=0');
+  await r3.getByRole('button', { name: '設定', exact: true }).click();
+  await r3.locator('#remote').getByTestId('remote-status').waitFor();
+  ok((await r3.locator('#remote').getByTestId('remote-status').getAttribute('data-state')) === 'no_tailnet', 'no tailnet: status says Tailscale is not running');
+  ok((await r3.locator('#remote').textContent()).includes('自動でもう一度確認'), 'and that it is checked again automatically');
+  ok(await r3.getByTestId('add-device').isDisabled(), 'adding a device is disabled without a tailnet');
+  await r3.close();
+
+  // English
+  const r4 = await newPage('?loggedin=1&speed=1&watchtimer=0&lang=en');
+  await r4.getByTestId('target-switcher').click();
+  ok((await r4.getByRole('menu').textContent()).includes('Offline'), 'English switcher');
+  await r4.getByTestId(`host-${HOST_STUDY}`).click();
+  await r4.getByTestId('remote-banner').getByText('Operating: 書斎のデスクトップ').waitFor();
+  ok(true, 'English banner; the PC\'s own (English) language setting did not change this screen');
+  await r4.close();
+
+  // ---- Android layout
+  const a1 = await newPage('?platform=android&speed=1&watchtimer=0', { width: 412, height: 915 }, { isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
+  await a1.getByTestId('first-run').waitFor();
+  ok(await a1.getByTestId('mobile-app').isVisible(), 'Android layout is used when platform is android');
+  ok(await a1.getByTestId('scan-qr').isDisabled(), 'the QR scan hook is shown but not available yet');
+  ok((await a1.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)), 'no horizontal overflow at phone width');
+  ok(!(await a1.locator('main').textContent()).includes('この PC を'), 'first run has no this-PC target');
+  await a1.locator('#fr-code').fill(mkCode({ hostName: '書斎のデスクトップ' }));
+  await a1.locator('#fr-name').fill('わたしのスマートフォン');
+  await a1.getByTestId('first-pair').click();
+  await a1.getByTestId('m-fab').waitFor();
+  ok((await a1.getByTestId('target-name').textContent()) === '書斎のデスクトップ', 'after pairing the new PC is the target');
+  await a1.getByTestId('target-switcher').click();
+  ok((await a1.getByRole('menu').getByRole('menuitemradio').count()) === 1, 'the switcher has no "this PC" entry on Android');
+  await a1.keyboard.press('Escape');
+  const sw = await a1.getByTestId('target-switcher').boundingBox();
+  ok(sw.y < 20 && sw.height >= 44, 'the switcher is the first thing on screen with a large touch target');
+  // share
+  await a1.evaluate(() => window.__mock.emit('share:received', { text: 'お気に入り https://rapidgator.net/file/sh01abc/Shared.Story.zip.html' }));
+  await a1.getByTestId('simple-text').waitFor();
+  ok((await a1.getByTestId('simple-text').inputValue()).includes('Shared.Story'), 'share:received opens the add view with the shared text');
+  ok((await a1.getByTestId('dest-pc').inputValue()) !== '', 'and the last-used PC is preselected');
+  await a1.getByTestId('simple-send').click();
+  await a1.locator('[aria-live=polite]').getByText('に送りました').first().waitFor();
+  ok(true, 'shared links were sent');
+  await a1.close();
+
+  const a2 = await newPage('?platform=android&hosts=1&speed=1&watchtimer=0&lang=en', { width: 412, height: 915 });
+  await a2.getByTestId('m-fab').waitFor();
+  await a2.getByTestId('target-switcher').click();
+  ok((await a2.getByRole('menu').getByRole('menuitemradio').count()) === 3, 'Android with three PCs: switcher lists exactly them');
+  await a2.getByTestId(`host-${HOST_LIVING}`).click();
+  await a2.getByTestId('offline-panel').waitFor();
+  ok(true, 'Android offline PC shows the offline panel');
+  await a2.getByTestId('target-switcher').click();
+  await a2.getByTestId(`host-${HOST_PARENTS}`).click();
+  await a2.getByTestId('addonly-view').waitFor();
+  ok(true, 'Android addOnly PC shows only the add view');
+  await a2.close();
+  }
 
   console.log(errs.length ? 'console errors:\n' + errs.join('\n') : 'no console errors');
   await browser.close();
