@@ -374,6 +374,13 @@ impl Core {
         self.inner.engine.events.emit(e);
     }
 
+    /// Test hook: a simulated crash (`Tuning::ai_fault` with an `engine:`
+    /// point) has happened and nothing is written any more.
+    #[doc(hidden)]
+    pub fn debug_halted(&self) -> bool {
+        self.inner.engine.debug_halted()
+    }
+
     /// The remote-control tables of the database.
     pub fn remote_db(&self) -> crate::remote_db::RemoteDb {
         crate::remote_db::RemoteDb::new(self.inner.db.clone())

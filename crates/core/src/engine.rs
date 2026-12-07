@@ -168,6 +168,9 @@ enum Exit {
     Cancelled,
     /// The API is failing: back to `queued`, the queue is on hold.
     Requeue,
+    /// Test hook ([`Fault`](crate::ai::mover::Fault)): the process "died" here.
+    /// Nothing more is written, as after a kill.
+    Crashed,
 }
 
 /// What a retryable API failure means for the item that saw it.
@@ -231,6 +234,8 @@ pub struct Engine {
     auto_started: Mutex<HashSet<(i64, PathBuf)>>,
     /// Files whose auto-extraction waits for the one running now.
     extract_queue: Mutex<HashMap<i64, Vec<PathBuf>>>,
+    /// A simulated crash happened (tests): nothing is written any more.
+    halted: AtomicBool,
 }
 
 async fn or_cancel<T>(token: &CancellationToken, fut: impl Future<Output = T>) -> Option<T> {
@@ -377,6 +382,7 @@ impl Engine {
             rt: tokio::runtime::Handle::current(),
             auto_started: Mutex::new(HashSet::new()),
             extract_queue: Mutex::new(HashMap::new()),
+            halted: AtomicBool::new(false),
             gate: Mutex::new(Gate {
                 verified: false,
                 held: false,
@@ -704,7 +710,30 @@ impl Engine {
         }
     }
 
+    /// A test can make the process "die" at a named point of a download
+    /// (`Tuning::ai_fault`, names `engine:...`); from then on nothing is
+    /// written, as after a kill. Never true in production.
+    fn crash_point(&self, point: &str) -> bool {
+        let hit = self
+            .tuning
+            .ai_fault
+            .as_ref()
+            .is_some_and(|f| f.crash_at(point));
+        if hit {
+            self.halted.store(true, Ordering::SeqCst);
+        }
+        hit
+    }
+
+    #[doc(hidden)]
+    pub fn debug_halted(&self) -> bool {
+        self.halted.load(Ordering::SeqCst)
+    }
+
     fn set_state(&self, id: i64, run: &Running, st: ItemState) {
+        if self.halted.load(Ordering::SeqCst) {
+            return;
+        }
         *run.rt.state.lock().unwrap() = st;
         let _ = self.db.set_state(id, st, None);
         self.changed();
@@ -712,6 +741,9 @@ impl Engine {
 
     /// Persists the committed segment offsets of a running item.
     fn persist(&self, id: i64, run: &Running) {
+        if self.halted.load(Ordering::SeqCst) {
+            return;
+        }
         let segs = run.rt.segs.lock().unwrap().clone();
         if segs.is_empty() {
             return;
@@ -729,6 +761,9 @@ impl Engine {
     }
 
     fn finish(self: &Arc<Self>, id: i64, run: &Arc<Running>, exit: Exit) {
+        if matches!(exit, Exit::Crashed) {
+            return;
+        }
         let item = self.db.get_item(id).ok().flatten();
         {
             let mut g = self.gate.lock().unwrap();
@@ -737,7 +772,7 @@ impl Engine {
             }
         }
         match exit {
-            Exit::Completed => {}
+            Exit::Completed | Exit::Crashed => {}
             Exit::Failed(msg) => {
                 self.persist(id, run);
                 // Never keep a (temporary, secret) URL in the database.
@@ -1019,6 +1054,7 @@ impl Engine {
         } else {
             PathBuf::from(&item.dest_dir)
         };
+        let had_path = item.final_path.is_some();
         let final_path = match &item.final_path {
             Some(p) => PathBuf::from(p),
             None => {
@@ -1044,6 +1080,29 @@ impl Engine {
             let _ = std::fs::create_dir_all(dir);
         }
         let part = part_path(&final_path);
+        // The app stopped after the finished file was moved into place and
+        // before the item was recorded as completed: the file is there and
+        // whole (the database says every byte was here before the move), so
+        // it is taken, not downloaded again next to itself as `name (1)`.
+        // A file of another size is not taken: it is never overwritten (the
+        // download goes to a numbered name, as for any file in the way).
+        if had_path
+            && item.size > 0
+            && item.downloaded == item.size
+            && !part.exists()
+            && std::fs::metadata(&final_path)
+                .map(|m| m.is_file() && m.len() == item.size)
+                .unwrap_or(false)
+        {
+            // (pieces of an interrupted join, if any)
+            remove_part_files(&part);
+            run.rt.segs.lock().unwrap().clear();
+            run.rt.base_downloaded.store(item.size, Ordering::Relaxed);
+            let _ = self.db.clear_segments(id);
+            self.forget_auto_started(item.package_id, Some(&final_path.to_string_lossy()));
+            let _ = self.db.set_state(id, ItemState::Completed, None);
+            return Exit::Completed;
+        }
         let settings = self.settings();
         if item.size > 0 {
             let mut need = item.size.saturating_sub(item.downloaded.min(item.size));
@@ -1333,16 +1392,21 @@ impl Engine {
             target = self.unique_path(id, &final_path);
             let _ = self.db.set_final_path(id, Some(&target.to_string_lossy()));
         }
-        if let Err(e) = tokio::fs::rename(&part, &target).await {
-            return Exit::Failed(format!("Cannot move the finished file into place: {e}"));
-        }
-        run.rt.segs.lock().unwrap().clear();
-        run.rt.base_downloaded.store(item.size, Ordering::Relaxed);
-        let _ = self.db.clear_segments(id);
+        // The database says "every byte is here, verified" before the file
+        // moves: a stop right after the move is then recognised on restart.
         let _ = self.db.set_downloaded(id, item.size);
         if verified {
             let _ = self.db.set_verified(id);
         }
+        if let Err(e) = tokio::fs::rename(&part, &target).await {
+            return Exit::Failed(format!("Cannot move the finished file into place: {e}"));
+        }
+        if self.crash_point("engine:after_rename") {
+            return Exit::Crashed;
+        }
+        run.rt.segs.lock().unwrap().clear();
+        run.rt.base_downloaded.store(item.size, Ordering::Relaxed);
+        let _ = self.db.clear_segments(id);
         // Leftovers of an interrupted join.
         let (dir, name) = (part.parent().map(Path::to_path_buf), part.file_name());
         if let (Some(dir), Some(name)) = (dir, name) {
@@ -1362,6 +1426,9 @@ impl Engine {
         // earlier file of this name is not this one.
         if let Ok(Some(row)) = self.db.get_item(id) {
             self.forget_auto_started(row.package_id, row.final_path.as_deref());
+        }
+        if self.crash_point("engine:before_completed") {
+            return Exit::Crashed;
         }
         let _ = self.db.set_state(id, ItemState::Completed, None);
         Exit::Completed
