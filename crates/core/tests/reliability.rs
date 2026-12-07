@@ -262,7 +262,14 @@ async fn transient_info_failures_do_not_disable_md5_for_one_item() {
     env.add(vec![env.link("700", "a.bin", Some(30_000))], true)
         .await;
     until("hold", || !env.core.get_api_status().available).await;
-    assert_eq!(env.item_by_file("700").state, ItemState::Queued);
+    // The outage holds the item back; it does not fail it. The hold is
+    // announced an instant before the item is put back to queued, so both
+    // states are right here; anything else is not.
+    let held = env.item_by_file("700").state;
+    assert!(
+        matches!(held, ItemState::Queued | ItemState::Resolving),
+        "held, not failed: {held:?}"
+    );
     // The next try (after the backoff) gets the real info: corrupt data is caught.
     let it = env.wait_state("700", ItemState::Failed).await;
     assert!(it.error.unwrap().contains("MD5 mismatch"));
@@ -282,7 +289,7 @@ async fn stale_stored_password_is_tried_once_not_at_every_launch() {
         let _ = env.core.refresh_account().await;
         let _ = env
             .core
-            .check_links("https://rapidgator.net/file/7201")
+            .check_links("https://rapidgator.net/file/7201", None, true)
             .await;
         assert_eq!(
             env.mock.state.count("user/login") - l0,
@@ -620,10 +627,14 @@ async fn check_links_with_japanese_text_settles() {
     env.mock.state.add_file("12345", "a.rar", vec![1; 10]);
     let text = "バックアップです。こちら→https://rapidgator.net/file/12345/a.rar.htmlです\n\
                 https://rapidgator.net/file/99999/バックアップ\nhttps://rapidgator.net/folder/777/旅行";
-    let res = tokio::time::timeout(Duration::from_secs(10), env.core.check_links(text))
-        .await
-        .expect("must not hang")
-        .unwrap();
+    let res = tokio::time::timeout(
+        Duration::from_secs(10),
+        env.core.check_links(text, None, true),
+    )
+    .await
+    .expect("must not hang")
+    .unwrap()
+    .links;
     assert_eq!(res.len(), 3);
     assert_eq!(res[0].file_id, "12345");
     assert_eq!(res[0].status, LinkStatus::Online);
@@ -805,9 +816,10 @@ async fn folder_walk_truncation_is_an_error_the_user_sees() {
     }
     let res = env
         .core
-        .check_links("https://rapidgator.net/folder/2000")
+        .check_links("https://rapidgator.net/folder/2000", None, true)
         .await
-        .unwrap();
+        .unwrap()
+        .links;
     assert_eq!(res.len(), 1);
     assert_eq!(res[0].status, LinkStatus::Unknown);
     assert!(
@@ -825,6 +837,7 @@ async fn folder_walk_truncation_is_an_error_the_user_sees() {
             vec![],
             vec!["2000".into()],
             true,
+            false,
         )
         .await
         .unwrap_err();
@@ -843,6 +856,7 @@ async fn relative_destination_is_rejected() {
                 bad.into(),
                 None,
                 vec![env.link("2100", "a.bin", None)],
+                false,
                 false,
             )
             .await

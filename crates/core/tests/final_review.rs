@@ -206,7 +206,7 @@ async fn check_links_stops_at_the_first_retryable_failure() {
     env.mock
         .state
         .fail_endpoint("file/check_link", 503, 100_000);
-    let res = env.core.check_links(&text).await.unwrap();
+    let res = env.core.check_links(&text, None, true).await.unwrap().links;
     assert_eq!(res.len(), 60);
     assert_eq!(
         env.mock.state.count("file/check_link"),
@@ -219,7 +219,7 @@ async fn check_links_stops_at_the_first_retryable_failure() {
             && l.error.as_deref().is_some_and(|e| !e.is_empty())));
     // A definitive answer for a batch does not stop the next one.
     env.mock.state.fail_endpoint("file/check_link", 503, 0);
-    let res = env.core.check_links(&text).await.unwrap();
+    let res = env.core.check_links(&text, None, true).await.unwrap().links;
     assert!(res.iter().all(|l| l.status == LinkStatus::Online));
 }
 
@@ -236,6 +236,7 @@ async fn destinations_with_dot_dot_are_normalised() {
             None,
             vec![env.link("900", "x.bin", Some(100))],
             true,
+            false,
         )
         .await
         .unwrap();
@@ -262,6 +263,7 @@ async fn destinations_with_dot_dot_are_normalised() {
             vec![f],
             vec![],
             true,
+            false,
         )
         .await
         .unwrap();
@@ -289,8 +291,8 @@ async fn late_caller_reuses_a_failed_login_instead_of_sending_another() {
     env.mock.state.expire_tokens();
     env.mock.state.fail_endpoint("user/login", 503, 100_000);
     let text = "https://rapidgator.net/file/950";
-    let a = env.core.check_links(text).await.unwrap();
-    let b = env.core.check_links(text).await.unwrap();
+    let a = env.core.check_links(text, None, true).await.unwrap().links;
+    let b = env.core.check_links(text, None, true).await.unwrap().links;
     assert_eq!(a[0].status, LinkStatus::Unknown);
     assert_eq!(b[0].status, LinkStatus::Unknown);
     assert_eq!(
@@ -322,6 +324,7 @@ async fn default_is_one_connection_and_the_space_error_explains_the_join() {
             vec![huge("1100")],
             vec![],
             true,
+            false,
         )
         .await
         .unwrap();
@@ -341,6 +344,7 @@ async fn default_is_one_connection_and_the_space_error_explains_the_join() {
             vec![huge("1101")],
             vec![],
             true,
+            false,
         )
         .await
         .unwrap();

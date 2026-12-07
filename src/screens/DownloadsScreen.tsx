@@ -1,5 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
-import { ConfirmDialog, Icon, ProgressBar, StateBadge } from '../components/common';
+import { AiBadge, ConfirmDialog, Icon, ProgressBar, StateBadge } from '../components/common';
+import { BookInfoDialog } from '../components/BookInfoDialog';
+import { RenameDialog } from '../components/RenameDialog';
 import { ContextMenu, type MenuItem } from '../components/ContextMenu';
 import { invoke } from '../lib/ipc';
 import { refreshPackages, run } from '../lib/actions';
@@ -7,10 +9,11 @@ import { etaSeconds, formatBytes, formatClock, formatCountdown, formatEta, forma
 import { useT, type TFn } from '../lib/i18n';
 import { useList } from '../lib/listStore';
 import { copyText } from '../lib/platform';
-import { isUnverified, pausableIds, retryableIds, startableIds } from '../lib/itemActions';
+import { aiRetryableIds, isAiResolvable, isUnverified, pausableIds, retryableIds, startableIds } from '../lib/itemActions';
 import { itemKey, pkgKey, resolveSelection } from '../lib/selection';
 import { useApp, type PkgMeta } from '../lib/store';
 import { useUi } from '../lib/ui';
+import { useRemote } from '../lib/remote';
 import type { DownloadItem } from '../lib/types';
 
 const ROW_H = 32;
@@ -58,13 +61,14 @@ const ItemRow = memo(function ItemRow({
       className={`${GRID} absolute left-0 right-0 border-b border-line/60 ${selected ? 'bg-sel' : 'hover:bg-hover/60'}`}
       style={{ top, height: ROW_H }}
     >
-      <div className="flex min-w-0 items-center gap-1.5 pl-7" title={it.error ? `${it.name}\n${it.error}` : it.name}>
+      <div className="flex min-w-0 items-center gap-1.5 pl-7" title={[it.name, it.error, it.aiError].filter(Boolean).join('\n')}>
         <Icon name="file" size={13} className="text-muted" />
         <span className="truncate">
           {it.relativeDir && <span className="text-muted">{it.relativeDir}/</span>}
           {it.name}
         </span>
-        {it.error && <span className="min-w-0 max-w-[55%] shrink-[3] truncate text-[12px] text-err">{it.error}</span>}
+        {it.aiState !== 'none' && <AiBadge state={it.aiState} label={t(`ai.state.${it.aiState}`)} error={it.aiError} />}
+        {(it.error || it.aiError) && <span className="min-w-0 max-w-[55%] shrink-[3] truncate text-[12px] text-err">{it.error ?? it.aiError}</span>}
       </div>
       <div className="tnum text-right text-muted">{formatBytes(it.size)}</div>
       <ProgressBar value={pct} tone={tone} label={it.name} />
@@ -265,6 +269,8 @@ export function DownloadsScreen() {
   const end = Math.min(rows.length, Math.ceil((scrollTop + vh) / ROW_H) + OVERSCAN);
 
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const [renameIds, setRenameIds] = useState<number[] | null>(null);
+  const [resolveItem, setResolveItem] = useState<DownloadItem | null>(null);
   const [confirm, setConfirm] = useState<{ packageIds: number[]; itemIds: number[] } | null>(null);
 
   const getResolved = useCallback(() => resolveSelection(useList.getState().sel.selected, useApp.getState().packages), []);
@@ -301,6 +307,18 @@ export function DownloadsScreen() {
   const doRetry = () => {
     const ids = retryableIds(itemsOf(getResolved().allItemIds));
     if (ids.length) void run(() => invoke('retry_items', { ids }));
+  };
+  const doAiRetry = () => {
+    const ids = aiRetryableIds(itemsOf(getResolved().allItemIds));
+    if (ids.length) void run(() => invoke('ai_retry_items', { ids }).then(() => toast('info', t('ai.retry.started', { n: ids.length }))));
+  };
+  const doAiResolve = () => {
+    const it = itemsOf(getResolved().allItemIds).find(isAiResolvable);
+    if (it) setResolveItem(it);
+  };
+  const doRename = () => {
+    const ids = getResolved().allItemIds;
+    if (ids.length) setRenameIds(ids);
   };
   const doExtract = () => {
     const { packageIds } = getResolved();
@@ -349,14 +367,25 @@ export function DownloadsScreen() {
   const canStart = startableIds(selItems).length > 0;
   const canPause = pausableIds(selItems).length > 0;
   const canRetry = retryableIds(selItems).length > 0;
+  const hasAi = selItems.some((i) => i.aiState !== 'none');
+  const canAiRetry = aiRetryableIds(selItems).length > 0;
+  const canAiResolve = selItems.length === 1 && isAiResolvable(selItems[0]!);
 
+  const remoteNow = useRemote((s) => s.target !== null);
   const menuItems: MenuItem[] = [
     { label: t('menu.start'), icon: 'play', onClick: doStart, disabled: !canStart },
     { label: t('menu.pause'), icon: 'pause', onClick: doPause, disabled: !canPause },
     { label: t('menu.retry'), icon: 'retry', onClick: doRetry, disabled: !canRetry },
+    ...(hasAi
+      ? ([
+          { label: t('menu.aiRetry'), icon: 'spark', onClick: doAiRetry, disabled: !canAiRetry },
+          { label: t('menu.aiResolve'), icon: 'edit', onClick: doAiResolve, disabled: !canAiResolve },
+        ] as MenuItem[])
+      : []),
     ...(resolved.packageIds.length ? ([{ label: t('menu.extract'), icon: 'archive', onClick: doExtract, disabled: !canExtract }] as MenuItem[]) : []),
+    { label: t('menu.rename'), icon: 'edit', onClick: doRename, disabled: selItems.length === 0 },
     { separator: true },
-    { label: t('menu.openFolder'), icon: 'folder', onClick: doOpen },
+    { label: remoteNow ? `${t('menu.openFolder')} (${t('remote.denied.short')})` : t('menu.openFolder'), icon: 'folder', onClick: doOpen, disabled: remoteNow },
     { label: t('menu.copyLinks'), icon: 'copy', onClick: doCopy },
     { separator: true },
     { label: t('menu.delete'), icon: 'trash', onClick: askDelete, danger: true },
@@ -486,6 +515,30 @@ export function DownloadsScreen() {
         </div>
       )}
 
+      {resolveItem && (
+        <BookInfoDialog
+          item={resolveItem}
+          onClose={() => setResolveItem(null)}
+          onDone={() => {
+            setResolveItem(null);
+            toast('success', t('ai.resolve.done'));
+            void refreshPackages();
+          }}
+        />
+      )}
+      {renameIds && (
+        <RenameDialog
+          ids={renameIds}
+          onClose={() => setRenameIds(null)}
+          onDone={(n, close) => {
+            void refreshPackages();
+            if (close) {
+              setRenameIds(null);
+              toast('success', t('rename.done.toast', { n }));
+            }
+          }}
+        />
+      )}
       {menu && <ContextMenu x={menu.x} y={menu.y} items={menuItems} onClose={() => setMenu(null)} />}
       {confirm && (
         <ConfirmDialog

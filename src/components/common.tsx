@@ -2,8 +2,9 @@ import { useEffect, useId, useRef, useState, type ReactNode, type FormEvent, typ
 import { useT } from '../lib/i18n';
 import { pickFolder } from '../lib/platform';
 import { useUi } from '../lib/ui';
+import { useRemote } from '../lib/remote';
 import { errorMessage } from '../lib/ipc';
-import type { ItemState } from '../lib/types';
+import type { AiState, ItemState } from '../lib/types';
 
 // ------------------------------------------------------------------ icons
 
@@ -34,6 +35,10 @@ const PATHS = {
   refresh: 'M20 12a8 8 0 1 1-2.500-5.800M20 4v5h-5',
   up: 'M5 15l7-7 7 7',
   dots: 'M6 12h.01M12 12h.01M18 12h.01',
+  eye: 'M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z',
+  edit: 'M4 20h4L19 9l-4-4L4 16zM13 7l4 4',
+  spark: 'M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z',
+  down: 'M5 9l7 7 7-7',
 } as const;
 export type IconName = keyof typeof PATHS;
 
@@ -91,6 +96,25 @@ export function StateBadge({ state, label }: { state: ItemState; label: string }
   return (
     <span className={`badge ${STATE_STYLE[state]}`}>
       {g && <Icon name={g} size={11} />}
+      {label}
+    </span>
+  );
+}
+
+const AI_STYLE: Record<Exclude<AiState, 'none'>, string> = {
+  pending: 'bg-surface2 text-muted',
+  processing: 'bg-accent-bg text-accent',
+  done: 'bg-ok-bg text-ok',
+  failed: 'bg-err-bg text-err',
+};
+const AI_GLYPH: Record<Exclude<AiState, 'none'>, IconName> = { pending: 'spark', processing: 'refresh', done: 'check', failed: 'alert' };
+
+/** Small secondary badge for the AI rename step; the error text is in the tooltip and the accessible name. */
+export function AiBadge({ state, label, error }: { state: Exclude<AiState, 'none'>; label: string; error?: string | null }) {
+  const tip = error ? `${label}: ${error}` : label;
+  return (
+    <span className={`badge ${AI_STYLE[state]}`} title={tip} aria-label={tip} data-ai-state={state}>
+      <Icon name={AI_GLYPH[state]} size={11} />
       {label}
     </span>
   );
@@ -306,6 +330,11 @@ export function DirField({
 }) {
   const t = useT();
   const toast = useUi((s) => s.toast);
+  const target = useRemote((s) => s.target);
+  const hostInfo = useRemote((s) => (s.target ? s.hostInfo[s.target] : undefined));
+  const remote = target !== null;
+  // another PC: its recent folders (and free text); the folder dialog belongs to this PC's screen only
+  if (remote && hostInfo) recent = [...recent, ...[hostInfo.defaultDestDir, ...hostInfo.recentDestDirs].filter((d) => !recent.includes(d))];
   const [menu, setMenu] = useState(false);
   const wrap = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -347,7 +376,7 @@ export function DirField({
       >
         <Icon name="chevron" size={13} className="rotate-90" />
       </button>
-      <button type="button" className="btn" onClick={browse}>
+      <button type="button" className="btn" onClick={browse} disabled={remote} title={remote ? t('remote.denied.browse') : undefined} data-testid="dir-browse">
         <Icon name="folder" size={14} />
         {t('dest.browse')}
       </button>

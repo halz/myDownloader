@@ -1,7 +1,13 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { DirField, Icon, Spinner } from '../components/common';
+import { AiGroup } from '../components/AiGroup';
+import { RulesGroup } from '../components/RulesGroup';
+import { Group, Row } from '../components/SettingsParts';
+import { locateRuleError, validateSettings } from '../lib/rules';
 import { invoke } from '../lib/ipc';
-import { logout, run, saveSettings } from '../lib/actions';
+import { logout, run, setUiLanguage, trySaveSettings } from '../lib/actions';
+import { RemoteSettings } from '../components/RemoteSettings';
+import { useIsRemote } from '../lib/remote';
 import { daysUntil, formatBytes, formatDate } from '../lib/format';
 import { useT } from '../lib/i18n';
 import { useApp } from '../lib/store';
@@ -9,38 +15,20 @@ import { useUi } from '../lib/ui';
 import type { AccountState, Language, Settings } from '../lib/types';
 import type { TFn } from '../lib/i18n';
 
-function Group({ title, children }: { title: string; children: ReactNode }) {
-  return (
-    <section className="mb-4 rounded-lg border border-line bg-surface">
-      <h3 className="m-0 border-b border-line px-4 py-2 text-[13px] font-semibold">{title}</h3>
-      <div className="px-4 py-2">{children}</div>
-    </section>
-  );
-}
-
-function Row({ label, hint, children, htmlFor }: { label: string; hint?: string; children: ReactNode; htmlFor?: string }) {
-  return (
-    <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,340px)] items-center gap-x-6 gap-y-0.5 border-b border-line/60 py-2 last:border-b-0 max-[1000px]:grid-cols-1">
-      <div className="min-w-0">
-        <label htmlFor={htmlFor} className="block">
-          {label}
-        </label>
-        {hint && <div className="text-[12px] text-muted">{hint}</div>}
-      </div>
-      <div className="min-w-0">{children}</div>
-    </div>
-  );
-}
-
 export function SettingsScreen() {
   const t = useT();
   const saved = useApp((s) => s.settings);
   const account = useApp((s) => s.account);
+  const remote = useIsRemote();
+  const lang = useApp((s) => s.language);
   const toast = useUi((s) => s.toast);
   const openLogin = useUi((s) => s.openLogin);
   const [draft, setDraft] = useState<Settings | null>(saved);
   const [busy, setBusy] = useState(false);
   const [newPw, setNewPw] = useState('');
+  const [saveError, setSaveError] = useState<string | null>(null);
+  /** The backend's rejection text and the rules it was about, to show it next to the rule while they are unchanged. */
+  const [rejection, setRejection] = useState<{ error: string; rules: string } | null>(null);
 
   const prevSaved = useRef(saved);
   useEffect(() => {
@@ -52,22 +40,43 @@ export function SettingsScreen() {
   if (!draft || !saved) return <div className="p-6 text-muted">{t('common.loading')}</div>;
   const set = <K extends keyof Settings>(k: K, v: Settings[K]) => setDraft({ ...draft, [k]: v });
   const dirty = JSON.stringify(draft) !== JSON.stringify(saved);
+  const validation = validateSettings(draft);
+  const ruleRejection = rejection && rejection.rules === JSON.stringify(draft.folderRules) ? locateRuleError(rejection.error, draft.folderRules) : null;
 
   const clampInt = (v: string, min: number, max: number, fallback: number) => {
     const n = Math.round(Number(v));
     return Number.isFinite(n) && v !== '' ? Math.max(min, Math.min(max, n)) : fallback;
   };
 
-  const save = async () => {
+  /** Saves the draft. Resolves to null on success, otherwise the text to show (invalid input is never sent). */
+  const persist = async (): Promise<string | null> => {
+    if (!validation.ok) {
+      const m = t('settings.invalid');
+      setSaveError(m);
+      return m;
+    }
     setBusy(true);
-    const ok = await saveSettings(draft);
+    setSaveError(null);
+    setRejection(null);
+    const err = await trySaveSettings(draft);
     setBusy(false);
-    if (ok) toast('success', t('settings.saved'));
+    if (err) {
+      setRejection({ error: err, rules: JSON.stringify(draft.folderRules) });
+      const m = t('settings.rejected', { error: err });
+      setSaveError(m);
+      return m;
+    }
+    return null;
   };
+  const save = async () => {
+    if ((await persist()) === null) toast('success', t('settings.saved'));
+  };
+  const ensureSaved = async (): Promise<string | null> => (dirty ? persist() : null);
 
   const setLanguage = async (language: Language) => {
-    setDraft({ ...draft, language });
-    await saveSettings({ language });
+    // the language of this screen belongs to this device; a remote PC's own language setting is left alone
+    if (!remote) setDraft({ ...draft, language });
+    await setUiLanguage(language);
   };
 
   const addPw = () => {
@@ -84,7 +93,7 @@ export function SettingsScreen() {
     set('extractPasswords', a);
   };
 
-  const check = (k: 'speedLimitEnabled' | 'autoStart' | 'verifyMd5' | 'clipboardMonitor' | 'autoExtract' | 'extractToSubfolder' | 'deleteArchivesAfterExtract' | 'notifyOnComplete' | 'apiLog', label: string, hint?: string) => (
+  const check = (k: 'speedLimitEnabled' | 'autoStart' | 'verifyMd5' | 'clipboardMonitor' | 'autoExtract' | 'extractToSubfolder' | 'deleteArchivesAfterExtract' | 'notifyOnComplete' | 'apiLog' | 'skipExisting' | 'skipDuplicateVolumes' | 'packageSubfolder' | 'packageNameFromPageTitle' | 'groupByWorkTitle', label: string, hint?: string) => (
     <div className="border-b border-line/60 py-2 last:border-b-0">
       <label className="flex items-start gap-3">
         <input className="mt-[2px]" type="checkbox" checked={draft[k]} onChange={(e) => set(k, e.target.checked)} />
@@ -101,13 +110,13 @@ export function SettingsScreen() {
       <div className="scroll-thin min-h-0 flex-1 overflow-auto p-4">
         <div className="mx-auto max-w-[820px]">
           <Group title={t('settings.account')}>
-            <Row label={account?.loggedIn ? (account.email ?? '') : t('account.loggedOut')} hint={account?.loggedIn ? accountHint(account, t) : undefined}>
+            <Row label={account?.loggedIn ? (account.email ?? '') : t('account.loggedOut')} hint={remote ? t('remote.denied.login') : account?.loggedIn ? accountHint(account, t) : undefined}>
               {account?.loggedIn ? (
-                <button className="btn" onClick={() => void logout()}>
+                <button className="btn" disabled={remote} title={remote ? t('remote.denied.login') : undefined} onClick={() => void logout()}>
                   {t('settings.logout')}
                 </button>
               ) : (
-                <button className="btn btn-primary" onClick={() => openLogin()}>
+                <button className="btn btn-primary" disabled={remote} title={remote ? t('remote.denied.login') : undefined} onClick={() => openLogin()}>
                   {t('login.submit')}
                 </button>
               )}
@@ -145,6 +154,18 @@ export function SettingsScreen() {
               </div>
             </Row>
           </Group>
+
+          <Group title={t('settings.group.existing')} id="existing">
+            {check('skipExisting', t('settings.skipExisting'), t('settings.skipExistingHint'))}
+            {check('skipDuplicateVolumes', t('settings.skipDuplicateVolumes'), t('settings.skipDuplicateVolumesHint'))}
+            {check('packageSubfolder', t('settings.packageSubfolder'), t('settings.packageSubfolderHint'))}
+            {check('packageNameFromPageTitle', t('settings.packageNameFromPageTitle'), t('settings.packageNameFromPageTitleHint'))}
+            {check('groupByWorkTitle', t('settings.groupByWorkTitle'), t('settings.groupByWorkTitleHint'))}
+          </Group>
+
+          <RulesGroup rules={draft.folderRules} onChange={(r) => set('folderRules', r)} recent={draft.recentDestDirs} errors={validation.rules} backendError={ruleRejection} />
+
+          <AiGroup ai={draft.ai} onChange={(a) => set('ai', a)} recent={draft.recentDestDirs} errors={validation.ai} ensureSaved={ensureSaved} />
 
           <Group title={t('settings.group.clipboard')}>{check('clipboardMonitor', t('settings.clipboardMonitor'), t('settings.clipboardMonitorHint'))}</Group>
 
@@ -196,20 +217,22 @@ export function SettingsScreen() {
 
           <Group title={t('settings.group.notify')}>{check('notifyOnComplete', t('settings.notifyOnComplete'))}</Group>
 
+          <RemoteSettings />
+
           <Group title={t('settings.group.advanced')}>
-            <Row label={t('settings.language')}>
+            <Row label={t('settings.language')} hint={remote ? t('remote.languageNote') : undefined}>
               <div className="flex gap-4" role="radiogroup" aria-label={t('settings.language')}>
                 {(['ja', 'en'] as const).map((l) => (
                   <label key={l} className="flex items-center gap-1.5">
-                    <input type="radio" name="lang" checked={draft.language === l} onChange={() => void setLanguage(l)} />
+                    <input type="radio" name="lang" checked={lang === l} onChange={() => void setLanguage(l)} />
                     {l === 'ja' ? '日本語' : 'English'}
                   </label>
                 ))}
               </div>
             </Row>
             {check('apiLog', t('settings.apiLog'), t('settings.apiLogHint'))}
-            <Row label={t('settings.logDir')}>
-              <button className="btn" onClick={() => void run(() => invoke('open_log_dir'))}>
+            <Row label={t('settings.logDir')} hint={remote ? t('remote.denied.logDir') : undefined}>
+              <button className="btn" disabled={remote} title={remote ? t('remote.denied.logDir') : undefined} onClick={() => void run(() => invoke('open_log_dir'))}>
                 <Icon name="folder" size={14} />
                 {t('settings.openLogDir')}
               </button>
@@ -219,13 +242,13 @@ export function SettingsScreen() {
       </div>
 
       <div className="flex items-center justify-end gap-2 border-t border-line bg-surface px-4 py-2">
-        <span className={`mr-auto text-[12px] ${dirty ? 'text-warn' : 'text-muted'}`} role="status">
-          {dirty ? t('settings.unsaved') : ''}
+        <span className={`mr-auto min-w-0 truncate text-[12px] ${saveError || !validation.ok ? 'text-err' : dirty ? 'text-warn' : 'text-muted'}`} role="status" title={saveError ?? undefined} data-testid="settings-status">
+          {saveError ?? (!validation.ok && dirty ? t('settings.invalid') : dirty ? t('settings.unsaved') : '')}
         </span>
-        <button className="btn" disabled={!dirty || busy} onClick={() => setDraft(saved)}>
+        <button className="btn" disabled={!dirty || busy} onClick={() => { setDraft(saved); setSaveError(null); setRejection(null); }}>
           {t('settings.revert')}
         </button>
-        <button className="btn btn-primary" disabled={!dirty || busy} onClick={() => void save()}>
+        <button className="btn btn-primary" disabled={!dirty || busy || !validation.ok} onClick={() => void save()}>
           {busy ? <Spinner /> : <Icon name="check" size={14} />}
           {t('settings.save')}
         </button>

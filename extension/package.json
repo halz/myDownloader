@@ -1,0 +1,15 @@
+{
+  "name": "mydownloader-extension",
+  "private": true,
+  "version": "0.3.1",
+  "type": "module",
+  "description": "myDownloader browser extension (Chrome and Firefox, Manifest V3)",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "cd .. && vitest run extension/test",
+    "e2e": "node build.mjs && python3 e2e/run.py"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12"
+  }
+}

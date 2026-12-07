@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Release builds: no cleartext HTTP or WebSocket from the Android HTTP stack or
+  the WebView, to any host, and only the system's certificate authorities.
+
+  The remote-control connection (ws://, to a PC on the tailnet: 100.64.0.0/10
+  and fd7a:115c:a1e0::/48) is not made by that stack: it is a raw TCP socket
+  opened by the app's native (Rust) code, which Android's network security
+  configuration does not govern, so nothing has to be allowed here. The format
+  could not express those ranges anyway: it matches host names and single
+  addresses, not CIDR blocks. The native code connects only to addresses in the
+  tailnet ranges, and everything on that socket is encrypted and
+  authenticated by Noise (docs/remote-protocol.md).
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

@@ -76,6 +76,29 @@ fn all_digits(s: &str) -> bool {
 }
 
 pub(crate) fn parse_name(name: &str) -> Option<Parsed> {
+    // Comic book archives are plain zip / rar / 7z files under another name.
+    for (sfx, kind) in [
+        (".cbz", ArchiveKind::Zip),
+        (".cbr", ArchiveKind::Rar),
+        (".cb7", ArchiveKind::SevenZ),
+    ] {
+        if let Some(stem) = strip_suffix_ci(name, sfx) {
+            if stem.is_empty() {
+                return None;
+            }
+            return Some(Parsed {
+                kind,
+                scheme: Scheme::Single,
+                stem: stem.to_string(),
+                index: 1,
+                first_index: 1,
+                prefix: String::new(),
+                suffix: String::new(),
+                width: 0,
+                offset: 0,
+            });
+        }
+    }
     // name.partN.rar
     if let Some(head) = strip_suffix_ci(name, ".rar") {
         let lower = head.to_ascii_lowercase();

@@ -7,3 +7,9 @@
 /playwright-report
 *.log
 .DS_Store
+/extension/node_modules
+/extension/dist
+/extension/e2e/out*
+/src-tauri/e2e/out-*
+/src-tauri/e2e/run-*
+/src-tauri/gen/android/.kotlin

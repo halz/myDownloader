@@ -107,19 +107,60 @@ pub fn sanitize_component(input: &str) -> String {
     } else {
         s
     };
-    // Keep well below the 255 byte limit of common file systems.
+    // Keep well below the 255 byte limit of common file systems: the base is
+    // cut, the whole suffix (`.part2.rar`, `.7z.001`, `.tar.gz`, `.r00`)
+    // stays.
     if s.len() > 200 {
-        let (base, ext) = match s.rfind('.') {
-            Some(i) if s.len() - i <= 16 => (s[..i].to_string(), s[i..].to_string()),
-            _ => (s.clone(), String::new()),
+        let (base, ext) = split_suffix(&s);
+        // The base gives way first; the suffix is cut only when it alone
+        // does not leave room for a character of the name.
+        let cut_to = |t: &str, max: usize| -> String {
+            let mut c = max.min(t.len());
+            while !t.is_char_boundary(c) {
+                c -= 1;
+            }
+            t[..c].to_string()
         };
-        let mut cut = 200usize.saturating_sub(ext.len()).min(base.len());
-        while !base.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        s = format!("{}{}", &base[..cut], ext);
+        let ext = if ext.len() > 190 {
+            cut_to(&ext, 190)
+        } else {
+            ext
+        };
+        let head = cut_to(&base, 200 - ext.len());
+        let head = head.trim_end_matches(['.', ' ']);
+        s = if head.is_empty() {
+            format!("_{ext}")
+        } else {
+            format!("{head}{ext}")
+        };
     }
     s
+}
+
+/// A name split into its base and its suffix: a split-archive or compound
+/// suffix (`.part1.rar`, `.7z.001`, `.zip.002`, `.tar.gz`) whole, otherwise the
+/// last extension (`.r00`, `.zip`); no suffix for a name without an extension.
+pub fn split_suffix(name: &str) -> (String, String) {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)(\.part\d+\.rar|\.(?:7z|zip|rar)\.\d{2,4}|\.tar\.(?:gz|bz2|xz|zst))$",
+        )
+        .expect("valid regex")
+    });
+    if let Some(m) = re.find(name) {
+        if m.start() > 0 {
+            return (name[..m.start()].to_string(), name[m.start()..].to_string());
+        }
+    }
+    let p = Path::new(name);
+    match (p.file_stem(), p.extension()) {
+        (Some(st), Some(ext)) => (
+            st.to_string_lossy().into_owned(),
+            format!(".{}", ext.to_string_lossy()),
+        ),
+        _ => (name.to_string(), String::new()),
+    }
 }
 
 /// Splits a remote relative directory into safe components. Empty segments,
@@ -242,5 +283,118 @@ mod tests {
         assert_eq!((t.a, t.b, t.c.as_str()), (Some(4398046511104), 0, "12"));
         let t: T = serde_json::from_str(r#"{"a":null,"b":"7"}"#).unwrap();
         assert_eq!((t.a, t.b, t.c.as_str()), (None, 7, ""));
+    }
+}
+
+/// Is `host` this computer?
+pub fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    h == "localhost" || h.ends_with(".localhost")
+}
+
+/// Is `host` this computer or on the user's own network (private and
+/// link-local addresses, `.local` / `.lan` names, single-label names)? Plain
+/// `http://` is accepted only for such hosts.
+pub fn is_private_host(host: &str) -> bool {
+    use std::net::IpAddr;
+    let h = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    if let Ok(ip) = h.parse::<IpAddr>() {
+        let v4 = |a: std::net::Ipv4Addr| a.is_loopback() || a.is_private() || a.is_link_local();
+        return match ip {
+            IpAddr::V4(a) => v4(a),
+            IpAddr::V6(a) => match a.to_ipv4_mapped() {
+                Some(m) => v4(m),
+                None => {
+                    let seg = a.segments()[0];
+                    a.is_loopback() || (seg & 0xfe00) == 0xfc00 || (seg & 0xffc0) == 0xfe80
+                }
+            },
+        };
+    }
+    is_loopback_host(&h)
+        || h.ends_with(".local")
+        || h.ends_with(".lan")
+        || h.ends_with(".home.arpa")
+        || h.ends_with(".internal")
+        || (!h.is_empty() && !h.contains('.'))
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+
+    #[test]
+    fn private_and_public_hosts() {
+        for h in [
+            "localhost",
+            "127.0.0.1",
+            "[::1]",
+            "10.1.2.3",
+            "172.16.0.9",
+            "172.31.255.1",
+            "192.168.0.10",
+            "169.254.1.1",
+            "fd12::1",
+            "fe80::1",
+            "::ffff:192.168.1.5",
+            "nas",
+            "box.local",
+            "ollama.lan",
+            "x.home.arpa",
+        ] {
+            assert!(is_private_host(h), "{h}");
+        }
+        for h in [
+            "api.openai.com",
+            "8.8.8.8",
+            "172.32.0.1",
+            "192.169.0.1",
+            "2001:db8::1",
+            "example.com",
+            "localhost.example.com",
+        ] {
+            assert!(!is_private_host(h), "{h}");
+        }
+    }
+
+    #[test]
+    fn long_names_keep_their_suffix_and_never_go_empty() {
+        let ok = |name: &str| {
+            let out = sanitize_component(name);
+            assert!(!out.is_empty(), "{name:?}");
+            assert!(out.len() <= 200, "{} bytes for {:?}", out.len(), name.len());
+            // (a char boundary: the result is valid text by construction;
+            // this also checks it is not cut in the middle of a sequence)
+            assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+            out
+        };
+        // whole suffixes stay
+        assert!(ok(&format!("{}.part2.rar", "長".repeat(70))).ends_with(".part2.rar"));
+        assert!(ok(&format!("{}.7z.001", "a".repeat(300))).ends_with(".7z.001"));
+        assert!(ok(&format!("{}.tar.gz", "😀".repeat(60))).ends_with(".tar.gz"));
+        assert!(ok(&format!("{}.r00", "é".repeat(150))).ends_with(".r00"));
+        // a long extension is not dropped: the base gives way first
+        let ext = format!(".{}", "x".repeat(40));
+        let out = ok(&format!("{}{ext}", "a".repeat(300)));
+        assert!(out.ends_with(&ext), "{out:?}");
+        assert!(out.starts_with('a'));
+        let ext = format!(".{}", "拡".repeat(20)); // 61 bytes
+        let out = ok(&format!("{}{ext}", "長".repeat(80)));
+        assert!(out.ends_with(&ext), "{out:?}");
+        assert!(out.contains('長'));
+        // a suffix that alone does not fit is cut last, with something of
+        // the name in front of it
+        let ext = format!(".{}", "y".repeat(250));
+        let out = ok(&format!("{}{ext}", "b".repeat(10)));
+        assert!(out.contains('y'));
+        let out = ok(&format!("name.{}", "拡".repeat(100)));
+        assert!(out.contains('拡'));
+        // nothing but dots and spaces never gives an empty name
+        assert_eq!(ok(&format!("{}.zip", ".".repeat(300))), "_.zip");
+        let out = ok(&" ".repeat(300));
+        assert!(!out.is_empty());
     }
 }

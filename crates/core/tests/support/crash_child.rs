@@ -43,8 +43,10 @@ async fn main() {
                 name: Some(name.clone()),
                 size: Some(size),
                 relative_dir: String::new(),
+                source_url: None,
             }],
             true,
+            false,
         )
         .await
         .unwrap();

@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 //! Local mock of the Rapidgator API v2 plus a Range-capable file server.
 
+pub mod web;
+
 use axum::body::{Body, Bytes};
 use axum::extract::{Form, Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -72,6 +74,10 @@ pub struct MockState {
     /// endpoint -> (http status, remaining failures)
     pub fail: Mutex<HashMap<String, (u16, usize)>>,
     pub batches: Mutex<Vec<usize>>,
+    /// The URLs of every `file/check_link` request, in order.
+    pub check_urls: Mutex<Vec<Vec<String>>>,
+    /// endpoint -> requests that still succeed before `fail` applies.
+    pub fail_skip: Mutex<HashMap<String, usize>>,
     pub ignore_range: AtomicBool,
     pub drop_after: AtomicI64,
     pub drop_times: AtomicUsize,
@@ -148,6 +154,11 @@ impl MockState {
     pub fn fail_endpoint(&self, ep: &str, http: u16, times: usize) {
         self.fail.lock().unwrap().insert(ep.into(), (http, times));
     }
+    /// The next `skip` requests of `ep` succeed, then `times` fail.
+    pub fn fail_endpoint_after(&self, ep: &str, skip: usize, http: u16, times: usize) {
+        self.fail_skip.lock().unwrap().insert(ep.into(), skip);
+        self.fail_endpoint(ep, http, times);
+    }
 }
 
 async fn api(
@@ -164,8 +175,17 @@ async fn api(
         }
     }
     {
+        let mut skip = st.fail_skip.lock().unwrap();
+        let waiting = match skip.get_mut(&ep) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                true
+            }
+            _ => false,
+        };
+        drop(skip);
         let mut f = st.fail.lock().unwrap();
-        if let Some((code, left)) = f.get_mut(&ep) {
+        if let Some((code, left)) = f.get_mut(&ep).filter(|_| !waiting) {
             if *left > 0 {
                 *left -= 1;
                 return (StatusCode::from_u16(*code).unwrap(), "boom").into_response();
@@ -222,6 +242,10 @@ async fn api(
                 .map(|u| u.split(',').collect())
                 .unwrap_or_default();
             st.batches.lock().unwrap().push(urls.len());
+            st.check_urls
+                .lock()
+                .unwrap()
+                .push(urls.iter().map(|u| u.to_string()).collect());
             if urls.len() > 25 {
                 return err(400, "Error: Many links");
             }
@@ -423,6 +447,16 @@ async fn ctl_count(State(st): State<Arc<MockState>>, Path(ep): Path<String>) -> 
     st.count(&ep).to_string()
 }
 
+/// `POST /ctl/addfile/<id>/<name>` with the bytes as body: serves a new file.
+async fn ctl_add_file(
+    State(st): State<Arc<MockState>>,
+    Path((id, name)): Path<(String, String)>,
+    body: Bytes,
+) -> String {
+    st.add_file(&id, &name, body.to_vec());
+    "ok".into()
+}
+
 pub async fn start_mock() -> Mock {
     let state = Arc::new(MockState::default());
     state.drop_after.store(-1, Ordering::SeqCst);
@@ -431,6 +465,7 @@ pub async fn start_mock() -> Mock {
         .route("/dl/{nonce}/{id}", get(dl))
         .route("/ctl/fail/{code}/{times}/{*ep}", get(ctl_fail))
         .route("/ctl/count/{*ep}", get(ctl_count))
+        .route("/ctl/addfile/{id}/{name}", post(ctl_add_file))
         .route("/ctl/failfile/{code}/{id}/{*ep}", get(ctl_fail_file))
         .route("/ctl/filecount/{id}/{*ep}", get(ctl_file_count))
         .with_state(state.clone());
@@ -490,11 +525,12 @@ impl Env {
             name: Some(name.into()),
             size,
             relative_dir: String::new(),
+            source_url: None,
         }
     }
     pub async fn add(&self, links: Vec<NewLink>, auto: bool) -> i64 {
         self.core
-            .add_package("pkg".into(), self.dest_str(), None, links, auto)
+            .add_package("pkg".into(), self.dest_str(), None, links, auto, false)
             .await
             .unwrap()
     }
@@ -532,12 +568,16 @@ impl Env {
 }
 
 pub type Tweak = Box<dyn Fn(&mut Settings)>;
+pub type TuningTweak = Box<dyn Fn(&mut Tuning)>;
 
 pub struct Opts {
     pub min_segment: u64,
     pub extractor: Option<Arc<dyn Extractor>>,
     pub tweak: Option<Tweak>,
     pub login: bool,
+    /// Keys and endpoints of the AI providers.
+    pub ai: Option<(Arc<MemoryKeyStore>, AiEndpoints)>,
+    pub tuning: Option<TuningTweak>,
 }
 
 impl Default for Opts {
@@ -547,6 +587,8 @@ impl Default for Opts {
             extractor: None,
             tweak: None,
             login: true,
+            ai: None,
+            tuning: None,
         }
     }
 }
@@ -561,6 +603,12 @@ pub fn tuning(min_segment: u64) -> Tuning {
         min_segment_size: min_segment,
         max_download_delay: Duration::from_secs(2),
         hold_backoff: vec![Duration::from_millis(400), Duration::from_millis(800)],
+        ai_retry_base: Duration::from_millis(10),
+        ai_max_retry_wait: Duration::from_millis(200),
+        watch_tick: Duration::from_millis(50),
+        ai_force_copy: false,
+        watch_batch_pause: Duration::from_millis(5),
+        ai_fault: None,
     }
 }
 
@@ -574,6 +622,13 @@ pub fn config(
     cfg.api_base = Some(mock_api.to_string());
     cfg.extractor = o.extractor.clone();
     cfg.tuning = tuning(o.min_segment);
+    if let Some(t) = &o.tuning {
+        t(&mut cfg.tuning);
+    }
+    if let Some((keys, eps)) = &o.ai {
+        cfg.ai_keys = keys.clone();
+        cfg.ai_endpoints = eps.clone();
+    }
     cfg
 }
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isUnverified, pausableIds, retryableIds, startableIds } from './itemActions';
+import { aiRetryableIds, isAiResolvable, isUnverified, pausableIds, retryableIds, startableIds } from './itemActions';
 import type { DownloadItem, ItemState } from './types';
 
 const it_ = (id: number, state: ItemState, verified = false): DownloadItem => ({
@@ -15,6 +15,8 @@ const it_ = (id: number, state: ItemState, verified = false): DownloadItem => ({
   error: null,
   speed: 0,
   verified,
+  aiState: 'none',
+  aiError: null,
 });
 const all = (['queued', 'resolving', 'downloading', 'verifying', 'paused', 'completed', 'failed'] as ItemState[]).map((s, i) => it_(i + 1, s));
 
@@ -37,5 +39,19 @@ describe('isUnverified', () => {
     expect(isUnverified(it_(1, 'completed', false), false)).toBe(false);
     expect(isUnverified(it_(1, 'completed', true), true)).toBe(false);
     expect(isUnverified(it_(1, 'downloading', false), true)).toBe(false);
+  });
+});
+
+describe('AI actions', () => {
+  const ai = (id: number, aiState: DownloadItem['aiState']): DownloadItem => ({ ...it_(id, 'completed'), aiState });
+  it('retry covers only failed AI items', () => {
+    const items = (['none', 'pending', 'processing', 'done', 'failed'] as const).map((s, i) => ai(i + 1, s));
+    expect(aiRetryableIds(items)).toEqual([5]);
+  });
+  it('resolve by hand is offered for failed and waiting items', () => {
+    expect(isAiResolvable(ai(1, 'failed'))).toBe(true);
+    expect(isAiResolvable(ai(1, 'pending'))).toBe(true);
+    expect(isAiResolvable(ai(1, 'done'))).toBe(false);
+    expect(isAiResolvable(ai(1, 'none'))).toBe(false);
   });
 });

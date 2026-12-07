@@ -281,6 +281,7 @@ function RemoteDialog({
     name: defaultName,
     password: '',
     autoStart: settings?.autoStart ?? true,
+    subfolder: settings?.packageSubfolder ?? true,
   });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -298,6 +299,7 @@ function RemoteDialog({
         files,
         folderIds,
         autoStart: form.autoStart,
+        packageSubfolder: form.subfolder,
       });
       toast('success', t('files.queued', { n: files.length + folderIds.length }));
       void refreshSettings();
