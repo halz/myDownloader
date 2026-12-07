@@ -183,10 +183,20 @@ export interface WatchPage {
   url: string;
   /** Page title from the last successful read. */
   title: string;
-  /** Minimum 15. */
+  /** 15 .. 527040 (366 days). */
   intervalMinutes: number;
   /** Base destination for what this watch finds (folder rules still apply). */
   destDir: string;
+  /**
+   * Name of the packages this watch makes (and of their folder with
+   * `packageSubfolder`), so later volumes join the same folder. null: from
+   * the page title, as before 0.3.1.
+   */
+  packageName: string | null;
+  /** Save into `<destDir>/<package name>/`, as the add dialog's checkbox. */
+  packageSubfolder: boolean;
+  /** Archive password given to the packages this watch makes. */
+  password: string | null;
   enabled: boolean;
   /** Unix seconds, null before the first check. */
   lastCheckedAt: number | null;
@@ -486,11 +496,37 @@ export interface Commands {
    * remembered and just later additions are downloaded.
    */
   add_watch: {
-    args: { url: string; destDir: string; intervalMinutes: number; downloadExisting: boolean };
+    args: {
+      url: string;
+      destDir: string;
+      /** 15 .. 527040 (366 days); outside that it is refused. */
+      intervalMinutes: number;
+      downloadExisting: boolean;
+      /** null: the page title names each package. */
+      packageName: string | null;
+      packageSubfolder: boolean;
+      password: string | null;
+      /**
+       * The links of this page the user has already dealt with (in the add
+       * dialog: every link not added now). With this, `downloadExisting` is
+       * ignored: these are recorded as seen and never downloaded by the
+       * watch; any other link on the page when the watch reads it is new and
+       * downloaded. null: `downloadExisting` decides, as before.
+       */
+      seenLinks: string[] | null;
+    };
     result: WatchPage;
   };
   update_watch: {
-    args: { id: number; destDir: string; intervalMinutes: number; enabled: boolean };
+    args: {
+      id: number;
+      destDir: string;
+      intervalMinutes: number;
+      enabled: boolean;
+      packageName: string | null;
+      packageSubfolder: boolean;
+      password: string | null;
+    };
     result: WatchPage;
   };
   /** Stops watching; downloads already queued are kept. */
