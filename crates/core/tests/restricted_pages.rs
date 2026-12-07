@@ -206,7 +206,7 @@ async fn a_watch_made_or_changed_from_outside_is_read_at_public_addresses_only_o
     let dest = dir.path().join("dl").to_string_lossy().into_owned();
     // From outside, a new watch is refused at once.
     let e = core
-        .add_watch_for(&page, &dest, 15, false, true)
+        .add_watch_for(&page, &dest, 15, false, WatchOptions::default(), true)
         .await
         .unwrap_err();
     assert!(e.contains(BLOCKED), "{e}");
@@ -220,7 +220,7 @@ async fn a_watch_made_or_changed_from_outside_is_read_at_public_addresses_only_o
     assert_eq!(s.hits.load(Ordering::SeqCst), 2);
     // ... until a remote controller changes it: from then on its checks
     // (scheduled ones too, they use the same path) are restricted.
-    core.update_watch_for(w.id, &dest, 30, true, true)
+    core.update_watch_for(w.id, &dest, 30, true, WatchPackageUpdate::default(), true)
         .await
         .unwrap();
     let w = core.check_watch_now(w.id).await.unwrap();

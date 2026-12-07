@@ -993,6 +993,7 @@ impl Db {
 
     // -------------------------------------------------------- watches
 
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_watch(
         &self,
         url: &str,

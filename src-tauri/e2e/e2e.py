@@ -593,6 +593,61 @@ def run_pages_mode(a, w):
     hits = subprocess.run(f"grep -rIl -e {key} -e E2E-SECRET {DATA} || true", shell=True, capture_output=True, text=True).stdout
     ok(hits.strip() == "", "the AI key is not in the data directory")
     ok(key not in open(APPLOG).read(), "the AI key is not in the app's stderr log")
+
+    # ---------------------------------------------------- 7. a watch from the add dialog (0.3.1)
+    # The flow the add dialog does: read the page, add some of its links as a
+    # package, and watch the page with the package's name, folder, password
+    # and every link the dialog showed as seen.
+    d7 = BASE + "/dest/moondial"
+    for i, nm in (("4701", "Moon Dial 第01巻"), ("4702", "[ServiceA] Moon Dial 第02巻"),
+                  ("4703", "[ServiceB] Moon Dial 第02巻"), ("4704", "Moon Dial 第03巻")):
+        add_file(i, nm + ".zip", b"moon-%s" % i.encode() * 200)
+    set_page("list7", page_html("Moon Dial 第1-3巻 [Raw]", ["4701", "4702", "4703", "4704"]))
+    url7 = f"{pages_root}/p/list7"
+    r7 = w.invoke("check_links", text=url7, destDir=d7 + "/Moon Dial", readPages=True)
+    l7 = {l["fileId"]: l for l in r7["links"]}
+    ok(sorted(l7) == ["4701", "4702", "4703", "4704"], f"the dialog read four links: {sorted(l7)}")
+    ok(l7["4703"]["duplicateOf"] is not None, f"the mock's duplicate volume is marked: {l7['4703']['duplicateOf']}")
+    added = [l7["4701"], l7["4702"]]   # 4703: a duplicate, 4704: unticked by hand
+    w.invoke("add_package", name="Moon Dial", destDir=d7, password="e2e-pw", autoStart=True, packageSubfolder=True,
+             links=[{"url": l["url"], "fileId": l["fileId"], "name": l["name"], "size": l["size"], "relativeDir": "", "sourceUrl": l["sourceUrl"]} for l in added])
+    wt = w.invoke("add_watch", url=url7, destDir=d7, intervalMinutes=129600, downloadExisting=False,
+                  packageName="  Moon Dial  ", packageSubfolder=True, password="e2e-pw",
+                  seenLinks=[l["url"] for l in r7["links"]])
+    ok(wt["packageName"] == "Moon Dial" and wt["packageSubfolder"] is True and wt["password"] == "e2e-pw" and wt["intervalMinutes"] == 129600,
+       f"the watch keeps the dialog's choices (90-day interval): {wt['packageName']!r} {wt['packageSubfolder']} {wt['intervalMinutes']}")
+    ok(wt["addedLinks"] == 0 and wt["knownLinks"] == 4, f"all four links of the page are seen, none queued twice: added {wt['addedLinks']} known {wt['knownLinks']}")
+    wait_done(w, ["Moon Dial 第01巻.zip", "[ServiceA] Moon Dial 第02巻.zip"], 60)
+    ok(os.path.exists(d7 + "/Moon Dial/Moon Dial 第01巻.zip"), "the first package is in <dest>/Moon Dial/")
+    # a new volume appears on the page
+    add_file("4705", "Moon Dial 第04巻.zip", b"moon-4705" * 200)
+    set_page("list7", page_html("Moon Dial 第1-4巻 [Raw]", ["4701", "4702", "4703", "4704", "4705"]))
+    wt = w.invoke("check_watch_now", id=wt["id"])
+    ok(wt["addedLinks"] == 1 and wt["skippedLinks"] == 0 and wt["lastError"] is None, f"only the new volume is queued: {wt}")
+    wait_done(w, ["Moon Dial 第04巻.zip"], 60)
+    names = sorted(i["name"] for i in items(w) if "Moon Dial" in i["name"])
+    ok(names == ["Moon Dial 第01巻.zip", "Moon Dial 第04巻.zip", "[ServiceA] Moon Dial 第02巻.zip"],
+       f"the unticked and the duplicate links were never queued, nothing twice: {names}")
+    pk = [p for p in packages(w) if p["name"] == "Moon Dial"]
+    ok(len(pk) == 2 and all(p["hasPassword"] for p in pk), f"two packages 'Moon Dial', both with the password: {[(p['name'], p['hasPassword']) for p in pk]}")
+    ok(os.path.exists(d7 + "/Moon Dial/Moon Dial 第04巻.zip"), "the later volume is in the same package-name folder")
+    dirs = sorted(os.listdir(d7))
+    ok(dirs == ["Moon Dial"], f"one folder, no 'Moon Dial (1)': {dirs}")
+    ok(sorted(os.listdir(d7 + "/Moon Dial")) == ["Moon Dial 第01巻.zip", "Moon Dial 第04巻.zip", "[ServiceA] Moon Dial 第02巻.zip"], "exactly the three downloaded files are there")
+    n_items = len(items(w))
+    wt = w.invoke("check_watch_now", id=wt["id"])
+    ok(wt["addedLinks"] == 1 and len(items(w)) == n_items, "a further check finds nothing new")
+    ok(len([i for i in items(w) if "Moon Dial" in i["name"]]) == 3, "still three items after the next check")
+    # intervals up to 366 days
+    for bad in (14, 527041):
+        try:
+            w.invoke("update_watch", id=wt["id"], destDir=d7, intervalMinutes=bad, enabled=True, packageName="Moon Dial", packageSubfolder=True, password="e2e-pw")
+            ok(False, f"interval {bad} must be refused")
+        except RuntimeError as e:
+            ok("interval" in str(e), f"interval {bad} refused: {e}")
+    up = w.invoke("update_watch", id=wt["id"], destDir=d7, intervalMinutes=527040, enabled=True, packageName=None, packageSubfolder=False, password=None)
+    ok(up["intervalMinutes"] == 527040 and up["packageName"] is None and up["password"] is None and up["packageSubfolder"] is False, f"366 days accepted, package settings cleared: {up['intervalMinutes']}")
+
     print("page-side IPC errors:", a.errs())
 
 def run_remote_mode():

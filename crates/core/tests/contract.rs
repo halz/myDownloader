@@ -326,6 +326,9 @@ async fn new_dtos_match_types_ts() {
         known_links: 0,
         added_links: 0,
         skipped_links: 0,
+        package_name: None,
+        package_subfolder: true,
+        password: None,
     };
     assert_eq!(
         keys(&serde_json::to_value(w).unwrap()),
@@ -341,7 +344,10 @@ async fn new_dtos_match_types_ts() {
             "lastError",
             "knownLinks",
             "addedLinks",
-            "skippedLinks"
+            "skippedLinks",
+            "packageName",
+            "packageSubfolder",
+            "password"
         ])
     );
     assert_eq!(

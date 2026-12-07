@@ -302,7 +302,7 @@ impl Ctx {
                             package_name: a.package_name,
                             package_subfolder: a.package_subfolder,
                             password: a.password,
-                            seen_links: None,
+                            seen_links: a.seen_links,
                         },
                         caller != Caller::Local,
                     )
