@@ -507,11 +507,14 @@ export interface Commands {
       packageSubfolder: boolean;
       password: string | null;
       /**
-       * The links of this page the user has already dealt with (in the add
-       * dialog: every link not added now). With this, `downloadExisting` is
-       * ignored: these are recorded as seen and never downloaded by the
-       * watch; any other link on the page when the watch reads it is new and
-       * downloaded. null: `downloadExisting` decides, as before.
+       * The links of this page the user has already dealt with: in the add
+       * dialog, every link of the page it showed, whether added now or left
+       * unticked (the added ones are queued already; listing them keeps the
+       * watch's first check from queuing them a second time). With this,
+       * `downloadExisting` is ignored: these are recorded as seen and never
+       * downloaded by the watch; any other link on the page when the watch
+       * reads it is new and downloaded. null: `downloadExisting` decides, as
+       * before.
        */
       seenLinks: string[] | null;
     };
