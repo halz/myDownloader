@@ -1,7 +1,7 @@
 {
   "name": "mydownloader-extension",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.3.1",
   "type": "module",
   "description": "myDownloader browser extension (Chrome and Firefox, Manifest V3)",
   "scripts": {
