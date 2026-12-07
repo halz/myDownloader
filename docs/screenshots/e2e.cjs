@@ -348,9 +348,10 @@ const ok = (c, m) => { if (!c) throw new Error('FAIL: ' + m); console.log('ok  '
   ok((await page3.getByRole('dialog').count()) === 1 && (await cards.count()) === 3, 'add_watch on an unreadable page shows the error, keeps the dialog open and adds nothing');
   ok((await page3.evaluate(() => window.__mock.watches().length)) === 3, 'the backend created no watch');
   await wdlg.locator('#w-url').fill('https://scans.example.test/list/mixed');
+  await wdlg.locator('#w-int-unit').selectOption('min');
   await wdlg.locator('#w-int').fill('10');
-  await wdlg.getByText('15 分以上の整数').waitFor();
-  ok((await wdlg.getByText('最短 15 分').count()) === 1, 'the 15 minute minimum is explained');
+  await wdlg.getByText('15 分以上にしてください').waitFor();
+  ok((await wdlg.getByText('15 分〜366 日').count()) === 1, 'the 15 minute to 366 day range is explained');
   await wdlg.getByRole('button', { name: '追加', exact: true }).click();
   ok((await page3.getByRole('dialog').count()) === 1, 'interval below the minimum does not submit');
   await wdlg.locator('#w-int').fill('30');
@@ -364,8 +365,9 @@ const ok = (c, m) => { if (!c) throw new Error('FAIL: ' + m); console.log('ok  '
   // edit
   await cards.nth(3).getByRole('button', { name: '編集' }).click();
   ok((await wdlg.locator('#w-url').getAttribute('readonly')) !== null, 'URL is read-only when editing');
+  ok((await wdlg.locator('#w-int-unit').inputValue()) === 'min', 'editing a 30 minute watch opens with the unit 分');
   await wdlg.locator('#w-int').fill('5');
-  await wdlg.getByText('15 分以上の整数').waitFor();
+  await wdlg.getByText('15 分以上にしてください').waitFor();
   await wdlg.locator('#w-int').fill('120');
   await wdlg.getByRole('button', { name: '保存', exact: true }).click();
   await page3.getByRole('dialog').waitFor({ state: 'detached' });
@@ -431,12 +433,9 @@ const ok = (c, m) => { if (!c) throw new Error('FAIL: ' + m); console.log('ok  '
   await destInput.fill('/home/user/Downloads');
   await page3.waitForFunction(() => [...document.querySelectorAll('[role=table] .badge')].filter((b) => b.textContent.includes('既存')).length === 1);
   await addRows.first().locator('input').uncheck();
-  // watch this page: add-watch dialog prefilled, Escape closes only it
-  await pagesList.getByRole('button', { name: 'このページを監視' }).click();
-  ok((await page3.locator('#w-url').inputValue()) === 'https://scans.example.test/list/hoshifuru', 'このページを監視 opens the watch dialog prefilled with the URL');
-  ok((await page3.locator('#w-dest').inputValue()) === '/home/user/Downloads', 'and the chosen destination');
-  await page3.keyboard.press('Escape');
-  ok((await page3.getByRole('dialog').count()) === 1 && (await page3.locator('#add-text').count()) === 1, 'Escape closes only the watch dialog');
+  // page cards: a checkbox instead of the old button; an already watched page says so
+  ok((await pagesList.getByRole('button', { name: 'このページを監視' }).count()) === 0, 'the page cards have no "このページを監視" button any more');
+  ok((await pagesList.getByTestId('page-watching').count()) >= 1, 'a page that is already watched shows 監視中 instead of the checkbox');
   // add
   await page3.getByRole('button', { name: 'ダウンロードに追加' }).click();
   await page3.getByRole('dialog').waitFor({ state: 'detached' });
@@ -718,6 +717,142 @@ const ok = (c, m) => { if (!c) throw new Error('FAIL: ' + m); console.log('ok  '
   ok(true, 'and its card updated by itself');
   await page4.getByRole('button', { name: 'Settings', exact: true }).click();
   ok((await page4.getByText('Folder rules', { exact: true }).count()) === 1 && (await page4.getByText('AI rename', { exact: true }).count()) === 1, 'settings groups are localised in English');
+
+  // ======================================================== watch from the add dialog
+  {
+    const newPage = async (url) => {
+      const p = await (await browser.newContext({ viewport: { width: 1200, height: 900 } })).newPage();
+      p.on('pageerror', (e) => errs.push(e.message));
+      p.on('console', (m) => m.type() === 'error' && errs.push(m.text()));
+      await p.goto(`${BASE}${url}`);
+      return p;
+    };
+    const TWO = 'https://scans.example.test/list/twoservices';
+    const MIXED = 'https://scans.example.test/list/mixed';
+    const openAdd = async (p, text) => {
+      await p.getByRole('button', { name: 'リンクを追加' }).first().click();
+      await p.locator('#add-text').fill(text);
+      await p.locator('#add-text').press('Control+Enter');
+      await p.locator('[role=table] label').first().waitFor();
+    };
+    const calls = (p, cmd) => p.evaluate((c) => window.__mock.callLog.filter((x) => x.cmd === c).map((x) => x.args), cmd);
+    const toastOf = (p, re) => p.locator('[aria-live=polite]').getByText(re).first();
+
+    // one page ticked, its duplicate left unticked
+    const w1 = await newPage('?loggedin=1&speed=1&watchtimer=0');
+    await w1.getByTestId('target-switcher').waitFor();
+    await openAdd(w1, TWO);
+    const rows1 = w1.locator('[role=table] label');
+    ok((await rows1.count()) === 3 && (await w1.getByTestId('dup-badge').count()) === 1, 'the page has three links, one is a duplicate volume');
+    ok(!(await rows1.nth(1).locator('input').isChecked()), 'the duplicate is unticked');
+    ok((await w1.locator('#add-watch-int').count()) === 0, 'no interval field before a page is ticked');
+    await w1.getByTestId('page-watch-tick').check();
+    ok((await w1.locator('#add-watch-int').inputValue()) === '1' && (await w1.locator('#add-watch-int-unit').inputValue()) === 'day', 'ticking shows the interval field, default 1 日');
+    ok((await w1.getByTestId('watch-multi-note').count()) === 0, 'no multi-page note for one page');
+    await w1.locator('#add-watch-int').fill('14');
+    await w1.locator('#add-watch-int-unit').selectOption('min');
+    await w1.getByText('15 分以上にしてください').waitFor();
+    ok(await w1.getByRole('button', { name: 'ダウンロードに追加' }).isDisabled(), 'an invalid interval blocks submitting');
+    await w1.locator('#add-watch-int-unit').selectOption('day');
+    await w1.locator('#add-watch-int').fill('367');
+    await w1.getByText('366 日').first().waitFor();
+    ok((await w1.getByRole('alert').filter({ hasText: '366 日' }).count()) === 1, 'more than 366 days is refused inline');
+    await w1.locator('#add-watch-int').fill('1');
+    await w1.getByLabel('パッケージ名', { exact: true }).fill('夜明けの測量士 (全巻)');
+    await w1.getByLabel('解凍パスワード', { exact: true }).fill('pw-sunrise');
+    await w1.getByRole('button', { name: 'ダウンロードに追加' }).click();
+    await w1.getByRole('dialog').waitFor({ state: 'detached' });
+    await toastOf(w1, '2 件を追加し、1 ページを監視に追加しました（間隔: 1 日）').waitFor();
+    ok(true, 'one summary toast: links added, page watched, interval');
+    const pkgCalls = await calls(w1, 'add_package');
+    const wCalls = await calls(w1, 'add_watch');
+    ok(pkgCalls.length === 1 && pkgCalls[0].links.length === 2, 'the two ticked links were added first, as before');
+    const wa = wCalls[0];
+    ok(wCalls.length === 1 && wa.url === TWO && wa.packageName === '夜明けの測量士 (全巻)' && wa.password === 'pw-sunrise' && wa.destDir === pkgCalls[0].destDir && wa.packageSubfolder === true && wa.downloadExisting === false && wa.intervalMinutes === 1440, 'add_watch got the dialog\'s package name, folder, password, subfolder and interval: ' + JSON.stringify({ n: wa.packageName, d: wa.destDir, p: wa.password, i: wa.intervalMinutes }));
+    ok(wa.seenLinks.length === 3 && decodeURIComponent(wa.seenLinks.join(',')).includes('[スキャンB] 夜明けの測量士 第01巻.zip'), 'seenLinks is every link of the page, added or unticked: ' + decodeURIComponent(wa.seenLinks.join(',')));
+    const wid = await w1.evaluate(() => window.__mock.watches().at(-1).id);
+    ok((await w1.evaluate(() => window.__mock.packages().filter((p) => p.name === '夜明けの測量士 (全巻)').length)) === 1, 'the watch did not queue the links that were just added');
+    await w1.evaluate((id) => window.__mock.watchFound(id), wid);
+    const after = await w1.evaluate(() => window.__mock.packages().filter((p) => p.name === '夜明けの測量士 (全巻)').map((p) => ({ dest: p.destDir, names: p.items.map((i) => i.name), pw: p.hasPassword })));
+    ok(after.length === 2 && after[0].names.length === 1 && after[0].names[0].includes('04'), 'a new volume goes to a package with the same name');
+    ok(after[0].dest === after[1].dest && after[0].dest.endsWith('/夜明けの測量士 (全巻)'), 'in the same package-name folder: ' + after[0].dest);
+    ok(after[0].pw === true, 'with the watch\'s password');
+    ok(!(await w1.evaluate(() => window.__mock.packages().some((p) => p.items.some((i) => i.name.includes('スキャンB'))))), 'the unticked duplicate was never queued');
+    // 監視中 for an already watched page
+    await openAdd(w1, TWO);
+    ok((await w1.getByTestId('page-watching').count()) === 1 && (await w1.getByTestId('page-watch-tick').count()) === 0, 'an already watched page shows 監視中, no checkbox');
+    await w1.keyboard.press('Escape');
+    // watch card: package name and folder, edit the package name
+    await w1.getByRole('button', { name: '監視', exact: true }).click();
+    const card1 = w1.getByTestId('watch-card').last();
+    ok((await card1.getByTestId('watch-pkg').textContent()) === '夜明けの測量士 (全巻)', 'the watch card shows the package name');
+    ok((await card1.getByTestId('watch-folder').textContent()).includes('/home/user/Downloads') && (await card1.textContent()).includes('1 日ごと'), 'the card shows the folder and "1 日ごと"');
+    await card1.getByRole('button', { name: '編集' }).click();
+    ok((await w1.locator('#w-int-unit').inputValue()) === 'day' && (await w1.locator('#w-int').inputValue()) === '1', 'editing opens with the largest even unit (1 日)');
+    ok((await w1.locator('#w-pkg').inputValue()) === '夜明けの測量士 (全巻)' && (await w1.locator('#w-pw').inputValue()) === 'pw-sunrise', 'package name and password are shown in the edit dialog');
+    await w1.locator('#w-pkg').fill('夜明けの測量士 完全版');
+    await w1.locator('#w-int').fill('30');
+    await w1.getByRole('dialog').getByRole('button', { name: '保存', exact: true }).click();
+    await w1.getByRole('dialog').waitFor({ state: 'detached' });
+    await card1.getByText('30 日ごと').waitFor();
+    ok(true, 'a 30 day interval is shown as "30 日ごと"');
+    ok((await card1.getByTestId('watch-pkg').textContent()) === '夜明けの測量士 完全版', 'editing the package name updates the card');
+    const up = (await calls(w1, 'update_watch')).at(-1);
+    ok(up.packageName === '夜明けの測量士 完全版' && up.intervalMinutes === 43200 && up.password === 'pw-sunrise', 'update_watch got the new fields');
+    // a watch without a name says it uses the page title
+    ok((await w1.getByTestId('watch-card').first().getByTestId('watch-pkg').textContent()) === 'ページのタイトル', 'a watch without a package name says ページのタイトル');
+    await w1.close();
+
+    // two pages ticked: each page's title names its packages
+    const w2 = await newPage('?loggedin=1&speed=1&watchtimer=0');
+    await w2.getByTestId('target-switcher').waitFor();
+    await openAdd(w2, TWO + '\n' + MIXED);
+    await w2.getByTestId('page-watch-tick').nth(0).check();
+    await w2.getByTestId('page-watch-tick').nth(1).check();
+    await w2.getByTestId('watch-multi-note').waitFor();
+    ok(true, 'two ticked pages: a note says each page\'s title names its packages');
+    await w2.locator('#add-watch-int').fill('30');
+    await w2.getByLabel('パッケージ名', { exact: true }).fill('ここは使われない名前');
+    await w2.getByRole('button', { name: 'ダウンロードに追加' }).click();
+    await w2.getByRole('dialog').waitFor({ state: 'detached' });
+    await toastOf(w2, /2 ページを監視に追加しました/).waitFor();
+    ok((await toastOf(w2, /間隔: 30 日/).count()) === 1, 'summary toast for two pages with the interval 30 日');
+    const w2c = await calls(w2, 'add_watch');
+    ok(w2c.length === 2 && w2c.every((a) => a.packageName === null && a.intervalMinutes === 43200), 'both watches get packageName null and 43200 minutes');
+    await w2.getByRole('button', { name: '監視', exact: true }).click();
+    ok((await w2.getByTestId('watch-card').filter({ hasText: '30 日ごと' }).count()) === 2, 'both new cards show "30 日ごと"');
+    await w2.close();
+
+    // pages only: no link selected
+    const w3 = await newPage('?loggedin=1&speed=1&watchtimer=0');
+    await w3.getByTestId('target-switcher').waitFor();
+    await openAdd(w3, MIXED);
+    await w3.getByLabel('すべて選択').uncheck();
+    await w3.getByTestId('page-watch-tick').check();
+    const only = w3.getByRole('button', { name: '監視に追加', exact: true }).last();
+    await only.waitFor();
+    ok(await only.isEnabled(), 'with no link selected and a page ticked the main button reads 監視に追加');
+    await only.click();
+    await w3.getByRole('dialog').waitFor({ state: 'detached' });
+    await toastOf(w3, '1 ページを監視に追加しました（間隔: 1 日）').waitFor();
+    ok((await calls(w3, 'add_package')).length === 0, 'no package was added');
+    const w3c = (await calls(w3, 'add_watch'))[0];
+    ok(w3c.seenLinks.length === 3 && w3c.packageName === null, 'every link of the page is recorded as seen');
+    ok((await w3.evaluate(() => window.__mock.packages().length)) === 7, 'nothing was queued by the new watch');
+    await w3.close();
+
+    // a failing watch is shown per page without undoing the added links
+    const w4 = await newPage('?loggedin=1&speed=1&watchtimer=0');
+    await w4.getByTestId('target-switcher').waitFor();
+    await openAdd(w4, MIXED);
+    await w4.getByTestId('page-watch-tick').check();
+    await w4.evaluate(() => window.__mock.rejectNextWatch('The page could not be fetched (HTTP 503)'));
+    await w4.getByRole('button', { name: 'ダウンロードに追加' }).click();
+    await w4.getByTestId('page-watch-error').waitFor();
+    ok((await w4.getByTestId('page-watch-error').textContent()).includes('HTTP 503') && (await w4.getByRole('dialog').count()) === 1, 'a failed watch is shown on its page and the dialog stays open');
+    ok((await calls(w4, 'add_package')).length === 1, 'the added links stay added');
+    await w4.close();
+  }
 
   // ======================================================== remote control
   {

@@ -2990,7 +2990,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "mydownloader"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -3019,7 +3019,7 @@ dependencies = [
 
 [[package]]
 name = "mydownloader-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -3045,7 +3045,7 @@ dependencies = [
 
 [[package]]
 name = "mydownloader-extract"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chrono",
  "encoding_rs",
@@ -3058,7 +3058,7 @@ dependencies = [
 
 [[package]]
 name = "mydownloader-remote"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -5304,7 +5304,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-share-intent"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "serde_json",

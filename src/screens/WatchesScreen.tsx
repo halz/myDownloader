@@ -43,7 +43,7 @@ function WatchCard({ w, onRemove }: { w: WatchPage; onRemove: (w: WatchPage) => 
   };
   const toggle = async (enabled: boolean) => {
     setPendingEnabled(enabled);
-    await run(() => invoke('update_watch', { id: w.id, destDir: w.destDir, intervalMinutes: w.intervalMinutes, enabled }));
+    await run(() => invoke('update_watch', { id: w.id, destDir: w.destDir, intervalMinutes: w.intervalMinutes, enabled, packageName: w.packageName, packageSubfolder: w.packageSubfolder, password: w.password }));
     await refreshWatches();
     setPendingEnabled(null);
   };
@@ -95,6 +95,18 @@ function WatchCard({ w, onRemove }: { w: WatchPage; onRemove: (w: WatchPage) => 
         <div>
           <dt className="text-muted">{t('watch.counts')}</dt>
           <dd className="tnum m-0" data-testid="watch-counts">{t('watch.counts.value', { known: w.knownLinks, added: w.addedLinks, skipped: w.skippedLinks })}</dd>
+        </div>
+        <div className="min-w-0 col-span-2">
+          <dt className="text-muted">{t('watch.pkg.label')}</dt>
+          <dd className="selectable m-0 truncate" data-testid="watch-pkg" title={w.packageName ?? undefined}>
+            {w.packageName ?? <span className="text-muted">{t('watch.pkg.fromTitle')}</span>}
+          </dd>
+        </div>
+        <div className="min-w-0 col-span-3">
+          <dt className="text-muted">{t('watch.pkg.folder')}</dt>
+          <dd className="selectable m-0 truncate" data-testid="watch-folder">
+            {t(w.packageSubfolder ? 'watch.pkg.subfolderOn' : 'watch.pkg.subfolderOff', { dir: w.destDir })}
+          </dd>
         </div>
       </dl>
       {w.skippedLinks > 0 && (

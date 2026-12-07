@@ -84,6 +84,10 @@ async function run(theme, lang, vp, tag, which) {
     await page.screenshot({ path: path.join(out, 'downloads.png') });
     await page.locator('[role=grid]').evaluate((el) => (el.scrollTop = 0));
     await openAddPages(page);
+    await page.getByTestId('page-watch-tick').first().check();
+    await page.locator('#add-watch-int').waitFor();
+    await page.locator('#add-watch-int').scrollIntoViewIfNeeded();
+    await page.waitForTimeout(200);
     await page.screenshot({ path: path.join(out, 'add-links.png') });
     await page.keyboard.press('Escape');
     await page.getByRole('button', { name: /^監視$|^Watches$/ }).click();
@@ -142,10 +146,10 @@ async function run(theme, lang, vp, tag, which) {
   await page.waitForTimeout(700);
   await shot('add-pages-existing');
   await page.locator('input[id$="-dir"]').fill('/home/user/Downloads');
-  await page.getByRole('button', { name: /このページを監視|Watch this page/ }).first().click();
+  await page.getByTestId('page-watch-tick').first().check();
+  await page.locator('#add-watch-int').scrollIntoViewIfNeeded();
   await page.waitForTimeout(250);
-  await shot('watch-dialog-prefilled');
-  await page.keyboard.press('Escape');
+  await shot('add-pages-watch-tick');
   await page.keyboard.press('Escape');
   // downloads: rename dialog with mixed statuses
   await page.locator('[role=grid]').evaluate((el) => (el.scrollTop = el.scrollHeight));

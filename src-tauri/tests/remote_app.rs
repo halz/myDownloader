@@ -585,7 +585,7 @@ async fn the_remote_settings_are_validated_stored_and_off_by_default() {
         info,
         json!({"version": env!("CARGO_PKG_VERSION"), "platform": "desktop", "canDownload": true})
     );
-    assert_eq!(env!("CARGO_PKG_VERSION"), "0.3.0");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "0.3.1");
 }
 
 #[tokio::test]
@@ -1319,4 +1319,98 @@ async fn kept_rows_that_do_not_parse_are_deleted_and_the_error_can_be_dismissed(
         .await
         .unwrap_err();
     assert_eq!(e, MSG_NOT_ALLOWED);
+}
+
+// ------------------------------------------------ watches with package settings
+
+#[tokio::test]
+async fn watch_arguments_go_through_the_dispatcher_as_the_contract_says() {
+    use common::web::*;
+    let a = app(true).await;
+    let pages = start_pages().await;
+    a.env
+        .mock
+        .state
+        .add_file("9801", "Salt Road 第01巻.zip", payload(3000, 1));
+    a.env
+        .mock
+        .state
+        .add_file("9802", "Salt Road 第02巻.zip", payload(3000, 2));
+    let html = |ids: &[&str]| {
+        let mut s = String::from("<html><head><title>Salt Road</title></head><body>");
+        for id in ids {
+            s.push_str(&format!(
+                "<a href=\"https://rapidgator.net/file/{id}/f.zip.html\">x</a>"
+            ));
+        }
+        s + "</body></html>"
+    };
+    pages.set("w", PageSpec::html(&html(&["9801", "9802"])));
+    let w = a
+        .cmd(
+            "add_watch",
+            json!({"url": pages.url("w"), "destDir": a.env.dest_str(), "intervalMinutes": 129600,
+                   "downloadExisting": false, "packageName": " Salt Road ", "packageSubfolder": true,
+                   "password": "pw", "seenLinks": ["https://rapidgator.net/file/9802"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(w["packageName"], json!("Salt Road"));
+    assert_eq!(w["packageSubfolder"], json!(true));
+    assert_eq!(w["password"], json!("pw"));
+    assert_eq!(w["intervalMinutes"], json!(129600));
+    assert_eq!(
+        (w["addedLinks"].clone(), w["knownLinks"].clone()),
+        (json!(1), json!(2))
+    );
+    let items = a.env.items();
+    assert_eq!(items.len(), 1, "the link given as seen is not queued");
+    assert_eq!(items[0].file_id, "9801");
+    // Absent package fields on an update leave them; null clears.
+    let u = a
+        .cmd("update_watch", json!({"id": w["id"], "destDir": a.env.dest_str(), "intervalMinutes": 30, "enabled": true}))
+        .await
+        .unwrap();
+    assert_eq!(
+        (u["packageName"].clone(), u["password"].clone()),
+        (json!("Salt Road"), json!("pw"))
+    );
+    let u = a
+        .cmd(
+            "update_watch",
+            json!({"id": w["id"], "destDir": a.env.dest_str(), "intervalMinutes": 30, "enabled": true,
+                   "packageName": null, "packageSubfolder": false, "password": null}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            u["packageName"].clone(),
+            u["packageSubfolder"].clone(),
+            u["password"].clone()
+        ),
+        (Value::Null, json!(false), Value::Null)
+    );
+    // Intervals outside 15 ..= 527040.
+    for bad in [14, 527041] {
+        let e = a
+            .cmd("update_watch", json!({"id": w["id"], "destDir": a.env.dest_str(), "intervalMinutes": bad, "enabled": true}))
+            .await
+            .unwrap_err();
+        assert!(e.contains("interval"), "{e}");
+    }
+    // From a remote controller the same arguments are accepted and the watch is restricted.
+    let remote = a
+        .ctx
+        .dispatch(
+            Caller::Remote(Role::Full),
+            "add_watch",
+            json!({"url": pages.url("w"), "destDir": a.env.dest_str(), "intervalMinutes": 15,
+                   "downloadExisting": false, "packageName": null, "packageSubfolder": true, "password": null, "seenLinks": null}),
+        )
+        .await;
+    assert!(
+        remote.unwrap_err().contains("already being watched"),
+        "the page is watched already"
+    );
 }

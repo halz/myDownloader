@@ -1,12 +1,19 @@
 import type { TFn } from './i18n';
 import { splitInterval } from './watch';
 
-/** "30 分ごと" / "1 時間ごと" / "1 時間 30 分ごと" */
+/** "1 日 6 時間" / "30 分": the length of an interval, without "every". */
+export function formatIntervalSpan(minutes: number, t: TFn): string {
+  const { d, h, m } = splitInterval(minutes);
+  const parts: string[] = [];
+  if (d > 0) parts.push(t('watch.interval.d', { n: d }));
+  if (h > 0) parts.push(t('watch.interval.h', { n: h }));
+  if (m > 0 || parts.length === 0) parts.push(t('watch.interval.m', { n: m }));
+  return parts.join(' ');
+}
+
+/** "3 日ごと" / "1 日 6 時間ごと" / "2 時間ごと" / "30 分ごと" */
 export function formatInterval(minutes: number, t: TFn): string {
-  const { h, m } = splitInterval(minutes);
-  if (h === 0) return t('watch.interval.min', { m });
-  if (m === 0) return t('watch.interval.hour', { h });
-  return t('watch.interval.hm', { h, m });
+  return t('watch.interval.every', { span: formatIntervalSpan(minutes, t) });
 }
 
 /** The text after a skipped count, '' when nothing was held back. */

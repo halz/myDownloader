@@ -607,7 +607,7 @@ def run_remote_mode():
 
     for w_, n in ((hw, "host"), (cw, "controller")):
         info = w_.invoke("get_app_info")
-        ok(info == {"version": "0.3.0", "platform": "desktop", "canDownload": True}, f"{n}: get_app_info {info}")
+        ok(info == {"version": "0.3.1", "platform": "desktop", "canDownload": True}, f"{n}: get_app_info {info}")
         cfg = w_.invoke("get_remote_config")
         ok(cfg["enabled"] is False and cfg["listenPort"] == 47822 and cfg["extensionPort"] == 47821
            and not cfg["extensionEnabled"] and len(cfg["deviceId"]) == 26, f"{n}: remote control is off by default, device id {cfg['deviceId']}")

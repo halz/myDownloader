@@ -233,6 +233,32 @@ pub struct WatchPage {
     /// Links currently held back because the same book already exists. They
     /// are judged again at every check and queued once that is no longer true.
     pub skipped_links: u32,
+    /// Name of the packages this watch makes (and of their folder with
+    /// `packageSubfolder`); `None`: from the page title.
+    pub package_name: Option<String>,
+    pub package_subfolder: bool,
+    /// Archive password given to the packages this watch makes.
+    pub password: Option<String>,
+}
+
+/// What a watch is given besides the page, folder and interval.
+#[derive(Debug, Clone, Default)]
+pub struct WatchOptions {
+    pub package_name: Option<String>,
+    /// `None`: the global `packageSubfolder` setting at this moment.
+    pub package_subfolder: Option<bool>,
+    pub password: Option<String>,
+    /// Links of the page already dealt with: recorded as seen, never
+    /// downloaded by the watch; `download_existing` is then ignored.
+    pub seen_links: Option<Vec<String>>,
+}
+
+/// A change to a watch's package settings. `None`: leave as it is.
+#[derive(Debug, Clone, Default)]
+pub struct WatchPackageUpdate {
+    pub package_name: Option<Option<String>>,
+    pub package_subfolder: Option<bool>,
+    pub password: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

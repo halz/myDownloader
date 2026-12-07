@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { Dialog, Icon, Spinner } from './common';
+import { Dialog, Field, Icon, Spinner } from './common';
 import { SendButton, SimpleAddFields, useSimpleAdd } from './SimpleAdd';
 import type { Target } from '../lib/ipc';
 import { useRemote } from '../lib/remote';
 import { PackageFields, type PackageForm } from './PackageFields';
 import { invoke } from '../lib/ipc';
-import { refreshSettings } from '../lib/actions';
+import { refreshSettings, refreshWatches } from '../lib/actions';
+import { IntervalField, useInterval } from './IntervalField';
+import { formatIntervalSpan } from '../lib/watchFormat';
 import { formatBytes } from '../lib/format';
 import { useT } from '../lib/i18n';
 import { applyExisting, duplicateOfName, existingQuery, hostOf, mergeRows, pageUrlsIn, rowId, shouldReadPages, suggestPackageName, type CheckSource, type Row } from '../lib/linkRows';
@@ -22,7 +24,7 @@ function FullAddDialog({ picker }: { picker: ReactNode }) {
   const consume = useUi((s) => s.consumeIncoming);
   const close = useUi((s) => s.closeAddLinks);
   const toast = useUi((s) => s.toast);
-  const openWatchDialog = useUi((s) => s.openWatchDialog);
+  const watches = useApp((s) => s.watches);
   const skipExisting = settings?.skipExisting ?? false;
   const skipDuplicates = settings?.skipDuplicateVolumes ?? false;
 
@@ -35,6 +37,15 @@ function FullAddDialog({ picker }: { picker: ReactNode }) {
   /** Page URLs found in clipboard text that have not been read (only a check the user runs reads them). */
   const [unread, setUnread] = useState<string[]>([]);
   const [adding, setAdding] = useState(false);
+  /** Pages ticked "監視に追加", the watch interval, per-page failures, and what a failed submit already did. */
+  const [watchTicks, setWatchTicks] = useState<Set<string>>(new Set());
+  const interval = useInterval(1440);
+  const [watchErrors, setWatchErrors] = useState<Record<string, string>>({});
+  const [addedUrls, setAddedUrls] = useState<Set<string> | null>(null);
+  useEffect(() => {
+    if (watches === null) void refreshWatches();
+  }, [watches]);
+  const watchedUrls = useMemo(() => new Set((watches ?? []).map((w) => w.url)), [watches]);
   const [nameEdited, setNameEdited] = useState(false);
   const [form, setForm] = useState<PackageForm>({
     destDir: settings?.defaultDestDir ?? '',
@@ -153,33 +164,86 @@ function FullAddDialog({ picker }: { picker: ReactNode }) {
     setRows((rs) => rs.map((r) => (r.link.status === 'offline' ? r : { ...r, checked: !allChecked, touched: true })));
 
   const pending = text.trim().length > 0;
-  const canAdd = stats.selected > 0 && checking === 0 && !adding && form.destDir.trim() !== '' && form.name.trim() !== '';
+  const tickedPages = pages.filter((p) => !p.error && watchTicks.has(p.url) && !watchedUrls.has(p.url));
+  const watchOnly = stats.selected === 0 && tickedPages.length > 0;
+  const intervalOk = tickedPages.length === 0 || interval.minutes !== null;
+  const canAdd =
+    checking === 0 &&
+    !adding &&
+    form.destDir.trim() !== '' &&
+    intervalOk &&
+    ((stats.selected > 0 && form.name.trim() !== '') || watchOnly || (addedUrls !== null && tickedPages.length > 0));
 
   const add = async () => {
     setAdding(true);
     setError(null);
+    const toastFn = toast;
+    let n = 0;
+    let done = addedUrls;
     try {
-      const links: NewLink[] = checkedRows.map(({ link: l }) => ({
-        url: l.url,
-        fileId: l.fileId,
-        name: l.name,
-        size: l.size,
-        relativeDir: l.relativeDir,
-        sourceUrl: l.sourceUrl,
-      }));
-      await invoke('add_package', {
-        name: form.name.trim(),
-        destDir: form.destDir.trim(),
-        password: form.password.trim() || null,
-        links,
-        autoStart: form.autoStart,
-        packageSubfolder: form.subfolder,
-      });
-      toast('success', t('add.added', { n: links.length }));
-      void refreshSettings();
-      close();
+      if (done === null) {
+        const links: NewLink[] = checkedRows.map(({ link: l }) => ({
+          url: l.url,
+          fileId: l.fileId,
+          name: l.name,
+          size: l.size,
+          relativeDir: l.relativeDir,
+          sourceUrl: l.sourceUrl,
+        }));
+        if (links.length > 0) {
+          await invoke('add_package', {
+            name: form.name.trim(),
+            destDir: form.destDir.trim(),
+            password: form.password.trim() || null,
+            links,
+            autoStart: form.autoStart,
+            packageSubfolder: form.subfolder,
+          });
+        }
+        n = links.length;
+        done = new Set(links.map((l) => l.url));
+        setAddedUrls(done);
+        void refreshSettings();
+      }
     } catch (e) {
       setError(String(e));
+      setAdding(false);
+      return;
+    }
+    // then the watches: every link of the page the dialog showed counts as dealt with (added now or left unticked)
+    const minutes = interval.minutes;
+    const errors: Record<string, string> = {};
+    let created = 0;
+    if (minutes !== null) {
+      for (const p of tickedPages) {
+        const seen = rows.filter((r) => r.link.sourceUrl === p.url).map((r) => r.link.url);
+        try {
+          await invoke('add_watch', {
+            url: p.url,
+            destDir: form.destDir.trim(),
+            intervalMinutes: minutes,
+            downloadExisting: false,
+            // two or more pages: each page's title names its packages
+            packageName: tickedPages.length === 1 ? form.name.trim() || null : null,
+            packageSubfolder: form.subfolder,
+            password: form.password.trim() || null,
+            seenLinks: seen,
+          });
+          created++;
+        } catch (e) {
+          errors[p.url] = String(e);
+        }
+      }
+    }
+    void refreshWatches();
+    setWatchErrors(errors);
+    const span = minutes !== null ? formatIntervalSpan(minutes, t) : '';
+    if (created > 0) toastFn('success', t(n > 0 ? 'add.watch.summary' : 'add.watch.onlySummary', { n, p: created, span }));
+    else if (n > 0) toastFn('success', t('add.added', { n }));
+    if (Object.keys(errors).length === 0) {
+      close();
+    } else {
+      if (created > 0 || n > 0) setWatchTicks((ts) => new Set([...ts].filter((u) => u in errors)));
       setAdding(false);
     }
   };
@@ -220,8 +284,8 @@ function FullAddDialog({ picker }: { picker: ReactNode }) {
             </button>
           ) : (
             <button type="submit" className="btn btn-primary" disabled={!canAdd}>
-              {adding ? <Spinner /> : <Icon name="plus" size={14} />}
-              {t('add.submit')}
+              {adding ? <Spinner /> : <Icon name={watchOnly ? 'eye' : 'plus'} size={14} />}
+              {t(watchOnly ? 'add.watchOnly' : 'add.submit')}
             </button>
           )}
         </>
@@ -289,7 +353,7 @@ function FullAddDialog({ picker }: { picker: ReactNode }) {
           {pages.map((p) => (
             <li
               key={p.url}
-              className={`flex items-center gap-2 rounded-md border px-3 py-1.5 ${p.error ? 'border-err/40 bg-err-bg' : 'border-line bg-surface2'}`}
+              className={`flex flex-wrap items-center gap-2 rounded-md border px-3 py-1.5 ${p.error ? 'border-err/40 bg-err-bg' : 'border-line bg-surface2'}`}
             >
               <Icon name={p.error ? 'alert' : 'file'} size={14} className={p.error ? 'text-err' : 'text-muted'} />
               <div className="min-w-0 flex-1">
@@ -300,19 +364,44 @@ function FullAddDialog({ picker }: { picker: ReactNode }) {
                   {p.error ? t('add.page.error', { error: p.error }) : `${t('add.page.links', { n: p.linkCount })} · ${hostOf(p.url)}`}
                 </div>
               </div>
-              {!p.error && (
-                <button
-                  type="button"
-                  className="btn btn-sm shrink-0"
-                  onClick={() => openWatchDialog({ prefill: { url: p.url, destDir: form.destDir.trim() || settings?.defaultDestDir || '' } })}
-                >
-                  <Icon name="eye" size={13} />
-                  {t('add.watchPage')}
-                </button>
+              {!p.error &&
+                (watchedUrls.has(p.url) ? (
+                  <span className="badge shrink-0 bg-ok-bg text-ok" title={t('add.watching.tip')} data-testid="page-watching">
+                    <Icon name="eye" size={11} />
+                    {t('add.watching')}
+                  </span>
+                ) : (
+                  <label className="flex shrink-0 items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={watchTicks.has(p.url)}
+                      onChange={(e) =>
+                        setWatchTicks((ts) => {
+                          const n = new Set(ts);
+                          if (e.target.checked) n.add(p.url);
+                          else n.delete(p.url);
+                          return n;
+                        })
+                      }
+                      data-testid="page-watch-tick"
+                    />
+                    {t('add.watchTick')}
+                  </label>
+                ))}
+              {watchErrors[p.url] && (
+                <div role="alert" data-testid="page-watch-error" className="selectable basis-full text-[12px] text-err">
+                  {t('add.watch.failed', { error: watchErrors[p.url]! })}
+                </div>
               )}
             </li>
           ))}
         </ul>
+      )}
+      {tickedPages.length > 0 && (
+        <div className="mt-1 text-[12px] text-muted" data-testid="watch-notes">
+          <div>{t('add.watch.note')}</div>
+          {tickedPages.length >= 2 && <div data-testid="watch-multi-note">{t('add.watch.multiNote')}</div>}
+        </div>
       )}
 
       {rows.length > 0 && (
@@ -400,7 +489,13 @@ function FullAddDialog({ picker }: { picker: ReactNode }) {
 
       {rows.length > 0 && (
         <div className="mt-4 border-t border-line pt-3">
-          <PackageFields value={form} onChange={setForm} onNameEdited={() => setNameEdited(true)} recent={settings?.recentDestDirs ?? []} />
+          <PackageFields value={form} onChange={setForm} onNameEdited={() => setNameEdited(true)} recent={settings?.recentDestDirs ?? []}>
+            {tickedPages.length > 0 && (
+              <Field label={t('add.watch.interval')} htmlFor="add-watch-int">
+                <IntervalField s={interval} id="add-watch-int" />
+              </Field>
+            )}
+          </PackageFields>
         </div>
       )}
     </Dialog>

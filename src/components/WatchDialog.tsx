@@ -6,9 +6,10 @@ import { useT } from '../lib/i18n';
 import { useApp } from '../lib/store';
 import { useUi } from '../lib/ui';
 import type { WatchPage } from '../lib/types';
-import { INTERVAL_PRESETS, MIN_INTERVAL, isHttpUrl, parseInterval } from '../lib/watch';
+import { MIN_INTERVAL, isHttpUrl } from '../lib/watch';
+import { IntervalField, useInterval } from './IntervalField';
 import { isAbsolutePath } from '../lib/rules';
-import { formatInterval, watchCreatedMessage } from '../lib/watchFormat';
+import { watchCreatedMessage } from '../lib/watchFormat';
 
 /** Add (with optional prefill) or edit a page watch. */
 export function WatchDialog() {
@@ -21,7 +22,10 @@ export function WatchDialog() {
 
   const [url, setUrl] = useState(existing?.url ?? prefill?.url ?? '');
   const [destDir, setDestDir] = useState(existing?.destDir ?? prefill?.destDir ?? settings?.defaultDestDir ?? '');
-  const [interval, setIntervalRaw] = useState(String(existing?.intervalMinutes ?? 60));
+  const interval = useInterval(existing?.intervalMinutes ?? 60);
+  const [packageName, setPackageName] = useState(existing?.packageName ?? '');
+  const [subfolder, setSubfolder] = useState(existing?.packageSubfolder ?? settings?.packageSubfolder ?? true);
+  const [password, setPassword] = useState(existing?.password ?? '');
   const [downloadExisting, setDownloadExisting] = useState(true);
   const [enabled, setEnabled] = useState(existing?.enabled ?? true);
   const [busy, setBusy] = useState(false);
@@ -29,7 +33,7 @@ export function WatchDialog() {
   const [touched, setTouched] = useState(false);
 
   const urlOk = isHttpUrl(url);
-  const intervalN = parseInterval(interval);
+  const intervalN = interval.minutes;
   const destOk = destDir.trim() !== '' && isAbsolutePath(destDir);
   const valid = (editId != null || urlOk) && intervalN !== null && destOk;
 
@@ -40,8 +44,9 @@ export function WatchDialog() {
     setError(null);
     try {
       let created: WatchPage | null = null;
-      if (editId != null) await invoke('update_watch', { id: editId, destDir: destDir.trim(), intervalMinutes: intervalN, enabled });
-      else created = await invoke('add_watch', { url: url.trim(), destDir: destDir.trim(), intervalMinutes: intervalN, downloadExisting });
+      const pkg = { packageName: packageName.trim() || null, packageSubfolder: subfolder, password: password.trim() || null };
+      if (editId != null) await invoke('update_watch', { id: editId, destDir: destDir.trim(), intervalMinutes: intervalN, enabled, ...pkg });
+      else created = await invoke('add_watch', { url: url.trim(), destDir: destDir.trim(), intervalMinutes: intervalN, downloadExisting, ...pkg, seenLinks: null });
       toast('success', created ? watchCreatedMessage(created, t) : t('watch.saved'));
       void refreshWatches();
       close();
@@ -95,26 +100,21 @@ export function WatchDialog() {
         {touched && !destOk && err(t('watch.err.dest'))}
       </Field>
       <Field label={t('watch.field.interval')} htmlFor="w-int" hint={t('watch.field.intervalHint', { min: MIN_INTERVAL })}>
-        <div className="flex flex-wrap items-center gap-2">
-          <input
-            id="w-int"
-            inputMode="numeric"
-            className="input tnum w-24"
-            value={interval}
-            onChange={(e) => setIntervalRaw(e.target.value)}
-            aria-invalid={intervalN === null}
-          />
-          <span className="text-muted">{t('watch.unit.min')}</span>
-          <span className="flex flex-wrap gap-1">
-            {INTERVAL_PRESETS.filter((m) => [15, 60, 360, 1440].includes(m)).map((m) => (
-              <button key={m} type="button" className="btn btn-sm" onClick={() => setIntervalRaw(String(m))}>
-                {formatInterval(m, t)}
-              </button>
-            ))}
-          </span>
-        </div>
-        {(touched || interval !== '') && intervalN === null && err(t('watch.err.interval', { min: MIN_INTERVAL }))}
+        <IntervalField s={interval} id="w-int" showError={touched || interval.raw !== ''} />
       </Field>
+      <Field label={t('watch.field.pkgName')} htmlFor="w-pkg" hint={t('watch.field.pkgNameHint')}>
+        <input id="w-pkg" className="input selectable w-full" value={packageName} onChange={(e) => setPackageName(e.target.value)} placeholder={t('watch.pkg.fromTitle')} spellCheck={false} autoComplete="off" />
+      </Field>
+      <Field label={t('watch.field.password')} htmlFor="w-pw" hint={t('watch.field.passwordHint')}>
+        <input id="w-pw" className="input selectable w-full" value={password} onChange={(e) => setPassword(e.target.value)} spellCheck={false} autoComplete="off" />
+      </Field>
+      <div className="mb-3 grid grid-cols-[128px_minmax(0,1fr)] gap-x-3">
+        <span />
+        <label className="flex items-center gap-2">
+          <input id="w-subfolder" type="checkbox" checked={subfolder} onChange={(e) => setSubfolder(e.target.checked)} />
+          {t('watch.field.subfolder')}
+        </label>
+      </div>
       {editId == null ? (
         <div className="grid grid-cols-[128px_minmax(0,1fr)] gap-x-3">
           <span />

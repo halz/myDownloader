@@ -1,4 +1,4 @@
-import { useId } from 'react';
+import { useId, type ReactNode } from 'react';
 import { DirField, Field } from './common';
 import { useT } from '../lib/i18n';
 import { previewPackageDir } from '../lib/packageDest';
@@ -17,11 +17,14 @@ export function PackageFields({
   onChange,
   onNameEdited,
   recent,
+  children,
 }: {
   value: PackageForm;
   onChange: (v: PackageForm) => void;
   onNameEdited: () => void;
   recent: string[];
+  /** Extra rows at the end of the settings area (the add dialog's watch interval). */
+  children?: ReactNode;
 }) {
   const t = useT();
   const id = useId();
@@ -71,6 +74,7 @@ export function PackageFields({
           </div>
         </div>
       </div>
+      {children}
     </div>
   );
 }

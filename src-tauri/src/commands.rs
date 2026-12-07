@@ -14,7 +14,7 @@ use crate::extension::ExtBackend;
 use crate::remote_app::{RemoteApp, RemoteConfig};
 use mydownloader_core::{
     AiProvider, BookInfo, Core, NewLink, RemoteFile, RenameOptions, RevealTarget, Settings,
-    SortColumn, SortDirection, TitleKey,
+    SortColumn, SortDirection, TitleKey, WatchOptions, WatchPackageUpdate,
 };
 use mydownloader_remote::{policy, Caller, Dispatcher, Notifier, Role};
 use serde::de::DeserializeOwned;
@@ -184,6 +184,15 @@ struct AppInfo {
     can_download: bool,
 }
 
+/// A field that may be absent (`None`), null (`Some(None)`) or given.
+fn present<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
+}
+
 /// Arguments: a missing or null object is an empty one. A failure says only
 /// which command, never what was sent.
 fn de<T: DeserializeOwned>(cmd: &str, args: Value) -> R<T> {
@@ -270,6 +279,15 @@ impl Ctx {
                     dest_dir: String,
                     interval_minutes: u32,
                     download_existing: bool,
+                    #[serde(default)]
+                    package_name: Option<String>,
+                    /// Absent: the global setting.
+                    #[serde(default)]
+                    package_subfolder: Option<bool>,
+                    #[serde(default)]
+                    password: Option<String>,
+                    #[serde(default)]
+                    seen_links: Option<Vec<String>>,
                 }
                 let a: A = de(cmd, args)?;
                 // From a remote controller the page is read, now and on every
@@ -280,6 +298,12 @@ impl Ctx {
                         &a.dest_dir,
                         a.interval_minutes,
                         a.download_existing,
+                        WatchOptions {
+                            package_name: a.package_name,
+                            package_subfolder: a.package_subfolder,
+                            password: a.password,
+                            seen_links: None,
+                        },
                         caller != Caller::Local,
                     )
                     .await?)
@@ -292,6 +316,13 @@ impl Ctx {
                     dest_dir: String,
                     interval_minutes: u32,
                     enabled: bool,
+                    // Absent: as it is. null: cleared.
+                    #[serde(default, deserialize_with = "present")]
+                    package_name: Option<Option<String>>,
+                    #[serde(default)]
+                    package_subfolder: Option<bool>,
+                    #[serde(default, deserialize_with = "present")]
+                    password: Option<Option<String>>,
                 }
                 let a: A = de(cmd, args)?;
                 ok(core
@@ -300,6 +331,11 @@ impl Ctx {
                         &a.dest_dir,
                         a.interval_minutes,
                         a.enabled,
+                        WatchPackageUpdate {
+                            package_name: a.package_name,
+                            package_subfolder: a.package_subfolder,
+                            password: a.password,
+                        },
                         caller != Caller::Local,
                     )
                     .await?)

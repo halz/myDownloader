@@ -99,6 +99,11 @@ pub struct WatchRow {
     /// Made or changed by a remote controller or the browser extension:
     /// its pages are read at public addresses only, on every check.
     pub restricted: bool,
+    /// Name of the packages (and their folder) this watch makes; `None`:
+    /// from the page title.
+    pub package_name: Option<String>,
+    pub package_subfolder: bool,
+    pub password: Option<String>,
 }
 
 /// A watch link held back because the same book exists.
@@ -154,7 +159,7 @@ fn item_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ItemRow> {
     })
 }
 
-const WATCH_COLS: &str = "id, url, title, interval_minutes, dest_dir, enabled, last_checked_at, last_added_at, last_error, etag, last_modified, next_check_at, added_links, restricted";
+const WATCH_COLS: &str = "id, url, title, interval_minutes, dest_dir, enabled, last_checked_at, last_added_at, last_error, etag, last_modified, next_check_at, added_links, restricted, package_name, package_subfolder, password";
 
 fn watch_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WatchRow> {
     Ok(WatchRow {
@@ -172,6 +177,9 @@ fn watch_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WatchRow> {
         next_check_at: r.get(11)?,
         added_links: r.get::<_, i64>(12)?.max(0) as u32,
         restricted: r.get::<_, i64>(13)? != 0,
+        package_name: r.get(14)?,
+        package_subfolder: r.get::<_, i64>(15)? != 0,
+        password: r.get(16)?,
     })
 }
 
@@ -384,6 +392,31 @@ impl Db {
                 "ALTER TABLE watches ADD COLUMN restricted INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
+        }
+        // Per-watch package settings (0.3.1). Watches that exist keep what
+        // they did: the package folder follows the global setting as it is
+        // now, no fixed name, no password.
+        let has_pkg: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('watches') WHERE name='package_subfolder'")?
+            .exists([])?;
+        if !has_pkg {
+            conn.execute("ALTER TABLE watches ADD COLUMN package_name TEXT", [])?;
+            conn.execute("ALTER TABLE watches ADD COLUMN password TEXT", [])?;
+            conn.execute(
+                "ALTER TABLE watches ADD COLUMN package_subfolder INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+            let stored: Option<bool> = conn
+                .query_row("SELECT value FROM kv WHERE key='settings'", [], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?
+                .and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok())
+                .and_then(|v| v.get("packageSubfolder").and_then(|b| b.as_bool()));
+            let folder = stored.unwrap_or_else(|| {
+                crate::types::Settings::with_defaults(String::new()).package_subfolder
+            });
+            conn.execute("UPDATE watches SET package_subfolder=?1", [folder as i64])?;
         }
         conn.execute("DELETE FROM watch_links WHERE status='existing'", [])?;
         Ok(Db {
@@ -968,13 +1001,44 @@ impl Db {
         dest_dir: &str,
         next_check_at: i64,
         restricted: bool,
+        package_name: Option<&str>,
+        package_subfolder: bool,
+        password: Option<&str>,
     ) -> Result<i64> {
         self.with(|c| {
             c.execute(
-                "INSERT INTO watches(url,title,interval_minutes,dest_dir,next_check_at,restricted) VALUES(?1,?2,?3,?4,?5,?6)",
-                params![url, title, interval, dest_dir, next_check_at, restricted as i64],
+                "INSERT INTO watches(url,title,interval_minutes,dest_dir,next_check_at,restricted,package_name,package_subfolder,password) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    url,
+                    title,
+                    interval,
+                    dest_dir,
+                    next_check_at,
+                    restricted as i64,
+                    package_name,
+                    package_subfolder as i64,
+                    password
+                ],
             )?;
             Ok(c.last_insert_rowid())
+        })
+    }
+
+    /// The packages this watch makes: their name (`None`: from the page
+    /// title), folder flag and archive password.
+    pub fn set_watch_package(
+        &self,
+        id: i64,
+        package_name: Option<&str>,
+        package_subfolder: bool,
+        password: Option<&str>,
+    ) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE watches SET package_name=?2, package_subfolder=?3, password=?4 WHERE id=?1",
+                params![id, package_name, package_subfolder as i64, password],
+            )
+            .map(|_| ())
         })
     }
 

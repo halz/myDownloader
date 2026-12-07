@@ -25,9 +25,16 @@ pub const MAX_LINKS_PER_PAGE: usize = 2000;
 /// Links per `check_link` request.
 const BATCH: usize = 25;
 
+/// Longest check interval: 366 days.
+pub const MAX_INTERVAL_MINUTES: u32 = 527_040;
+/// Links of a page that `add_watch` takes as already dealt with.
+pub const MAX_SEEN_LINKS: usize = 5000;
+
 fn next_time(now: i64, interval_minutes: u32) -> i64 {
-    let span = interval_minutes.max(MIN_INTERVAL_MINUTES) as i64 * 60;
-    now + span + fastrand::i64(0..=span / 10)
+    // (i64 throughout: even 527040 minutes are only 3.2e7 seconds)
+    let span = interval_minutes.clamp(MIN_INTERVAL_MINUTES, MAX_INTERVAL_MINUTES) as i64 * 60;
+    now.saturating_add(span)
+        .saturating_add(fastrand::i64(0..=span / 10))
 }
 
 fn check_interval(minutes: u32) -> R<()> {
@@ -36,7 +43,21 @@ fn check_interval(minutes: u32) -> R<()> {
             "The check interval must be at least {MIN_INTERVAL_MINUTES} minutes"
         ));
     }
+    if minutes > MAX_INTERVAL_MINUTES {
+        return Err(format!(
+            "The check interval must be at most {MAX_INTERVAL_MINUTES} minutes (366 days)"
+        ));
+    }
     Ok(())
+}
+
+/// A name for the packages of a watch: trimmed, empty is none.
+fn clean_package_name(name: Option<String>) -> Option<String> {
+    name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty())
+}
+
+fn clean_password(p: Option<String>) -> Option<String> {
+    p.filter(|p| !p.is_empty())
 }
 
 fn parse_page_url(url: &str) -> R<String> {
@@ -112,6 +133,9 @@ impl Core {
                 .db
                 .watch_count_status(w.id, "skipped")
                 .unwrap_or(0),
+            package_name: w.package_name.clone(),
+            package_subfolder: w.package_subfolder,
+            password: w.password.clone(),
         }
     }
 
@@ -136,8 +160,15 @@ impl Core {
         interval_minutes: u32,
         download_existing: bool,
     ) -> R<WatchPage> {
-        self.add_watch_for(url, dest_dir, interval_minutes, download_existing, false)
-            .await
+        self.add_watch_for(
+            url,
+            dest_dir,
+            interval_minutes,
+            download_existing,
+            WatchOptions::default(),
+            false,
+        )
+        .await
     }
 
     /// `restricted`: for a remote controller. The watch is marked, and its
@@ -148,6 +179,7 @@ impl Core {
         dest_dir: &str,
         interval_minutes: u32,
         download_existing: bool,
+        opts: WatchOptions,
         restricted: bool,
     ) -> R<WatchPage> {
         let url = parse_page_url(url)?;
@@ -157,6 +189,11 @@ impl Core {
         if self.inner.db.list_watches()?.iter().any(|w| w.url == url) {
             return Err("This page is already being watched".into());
         }
+        let package_name = clean_package_name(opts.package_name.clone());
+        let password = clean_password(opts.password.clone());
+        let package_subfolder = opts
+            .package_subfolder
+            .unwrap_or_else(|| self.inner.engine.settings().package_subfolder);
         let page = match fetch_page_as(&self.inner.pages, &url, None, restricted).await {
             Ok(PageOutcome::Page(p)) => p,
             Ok(PageOutcome::NotModified) => return Err("The page could not be read".into()),
@@ -170,14 +207,36 @@ impl Core {
             &dest,
             next_time(now, interval_minutes),
             restricted,
+            package_name.as_deref(),
+            package_subfolder,
+            password.as_deref(),
         )?;
+        // What the user dealt with in the add dialog is seen, whatever it
+        // is: never queued, never held, never judged again.
+        if let Some(seen) = &opts.seen_links {
+            let mut keys: Vec<(String, &str)> = vec![];
+            for u in seen.iter().take(MAX_SEEN_LINKS) {
+                for l in crate::links::extract_links(u) {
+                    if let ParsedLink::File { id, .. } = l {
+                        keys.push((format!("f:{id}"), "seen"));
+                    }
+                }
+            }
+            self.inner.db.upsert_watch_links(id, &keys, now)?;
+        }
         let row = self
             .inner
             .db
             .get_watch(id)?
             .ok_or("The watch could not be saved")?;
         match self
-            .watch_process(&row, Some(&page), !download_existing, false)
+            .watch_process(
+                &row,
+                Some(&page),
+                // (with the links the user dealt with, the rest is new)
+                opts.seen_links.is_none() && !download_existing,
+                false,
+            )
             .await
         {
             Ok(done) => {
@@ -217,8 +276,15 @@ impl Core {
         interval_minutes: u32,
         enabled: bool,
     ) -> R<WatchPage> {
-        self.update_watch_for(id, dest_dir, interval_minutes, enabled, false)
-            .await
+        self.update_watch_for(
+            id,
+            dest_dir,
+            interval_minutes,
+            enabled,
+            WatchPackageUpdate::default(),
+            false,
+        )
+        .await
     }
 
     /// `restricted`: for a remote controller; the watch is marked from now on
@@ -229,6 +295,7 @@ impl Core {
         dest_dir: &str,
         interval_minutes: u32,
         enabled: bool,
+        upd: WatchPackageUpdate,
         restricted: bool,
     ) -> R<WatchPage> {
         check_interval(interval_minutes)?;
@@ -253,6 +320,22 @@ impl Core {
         self.inner
             .db
             .update_watch_settings(id, &dest, interval_minutes, enabled, next)?;
+        if upd.package_name.is_some() || upd.package_subfolder.is_some() || upd.password.is_some() {
+            let name = match upd.package_name {
+                Some(n) => clean_package_name(n),
+                None => w.package_name.clone(),
+            };
+            let password = match upd.password {
+                Some(p) => clean_password(p),
+                None => w.password.clone(),
+            };
+            self.inner.db.set_watch_package(
+                id,
+                name.as_deref(),
+                upd.package_subfolder.unwrap_or(w.package_subfolder),
+                password.as_deref(),
+            )?;
+        }
         if restricted {
             self.inner.db.set_watch_restricted(id)?;
         }
@@ -831,7 +914,11 @@ impl Core {
                     Some(p) => (p.title.clone(), p.clean_title.clone()),
                     None => (w.title.clone(), crate::titlekey::clean_title(&w.title)),
                 };
-                let name = if settings.package_name_from_page_title && !clean.is_empty() {
+                // The watch's own name when it has one: every check's package
+                // then has it, and with the folder on lands in the same folder.
+                let name = if let Some(n) = &w.package_name {
+                    n.clone()
+                } else if settings.package_name_from_page_title && !clean.is_empty() {
                     clean
                 } else if !title.is_empty() {
                     title
@@ -842,10 +929,10 @@ impl Core {
                     .add_package(
                         name,
                         w.dest_dir.clone(),
-                        None,
+                        w.password.clone(),
                         links,
                         true,
-                        settings.package_subfolder,
+                        w.package_subfolder,
                     )
                     .await?;
                 progress.package = Some(pid);
@@ -923,6 +1010,20 @@ pub(crate) fn new_link(l: &CheckedLink, source: &str) -> NewLink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_intervals_do_not_overflow() {
+        for m in [15u32, 60, 527_040, 600_000, u32::MAX] {
+            for _ in 0..50 {
+                let t = next_time(1_800_000_000, m);
+                let span = m.clamp(MIN_INTERVAL_MINUTES, MAX_INTERVAL_MINUTES) as i64 * 60;
+                assert!(t >= 1_800_000_000 + span && t <= 1_800_000_000 + span + span / 10);
+            }
+        }
+        assert_eq!(next_time(i64::MAX, 15), i64::MAX);
+        assert!(check_interval(527_040).is_ok() && check_interval(527_041).is_err());
+        assert!(check_interval(15).is_ok() && check_interval(14).is_err());
+    }
 
     #[test]
     fn a_stand_in_holds_only_while_its_setting_is_on() {

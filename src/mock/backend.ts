@@ -712,6 +712,9 @@ function seedWatches() {
       title: def?.title ?? '',
       intervalMinutes: interval,
       destDir: dest,
+      packageName: null,
+      packageSubfolder: true,
+      password: null,
       enabled: true,
       lastCheckedAt: null,
       lastAddedAt: null,
@@ -793,9 +796,9 @@ function runWatchCheck(w: WatchPage, announce = true): number {
     w.skippedLinks = heldNow.size;
     if (take.length) {
       addPackage(
-        def.cleanTitle || def.title,
+        w.packageName ?? (def.cleanTitle || def.title),
         w.destDir,
-        null,
+        w.password,
         take.map((l) => ({
           url: `https://rapidgator.net/file/${l.id}/${encodeURIComponent(l.name)}.html`,
           fileId: l.id,
@@ -805,7 +808,7 @@ function runWatchCheck(w: WatchPage, announce = true): number {
           sourceUrl: w.url,
         })),
         true,
-        settings.packageSubfolder,
+        w.packageSubfolder,
       );
       queued = take.length;
       w.addedLinks += queued;
@@ -848,7 +851,8 @@ function watchTick() {
 }
 
 function checkInterval(m: number) {
-  if (!Number.isInteger(m) || m < 15) throw L('確認間隔は 15 分以上にしてください', 'The check interval must be at least 15 minutes');
+  if (!Number.isInteger(m) || m < 15 || m > 527040)
+    throw L('確認間隔は 15 分から 366 日 (527040 分) の間にしてください', 'The check interval must be between 15 minutes and 366 days (527040 minutes)');
 }
 
 // ----------------------------------------------------------- batch rename
@@ -1551,8 +1555,13 @@ const impl: Impl = {
   find_existing: ({ destDir, keys }) => keys.map((k) => existsIn(destDir, k)),
 
   list_watches: () => clone(watches),
-  add_watch: async ({ url, destDir, intervalMinutes, downloadExisting }) => {
+  add_watch: async ({ url, destDir, intervalMinutes, downloadExisting, packageName, packageSubfolder, password, seenLinks }) => {
     requireLogin();
+    if (rejectWatch) {
+      const m = rejectWatch;
+      rejectWatch = null;
+      throw m;
+    }
     checkInterval(intervalMinutes);
     if (!/^https?:\/\//i.test(url)) throw L('http(s) の URL を指定してください', 'Enter an http(s) URL');
     if (!isAbsolutePath(destDir)) throw L('保存先は絶対パスで指定してください', 'The destination must be an absolute path');
@@ -1568,6 +1577,9 @@ const impl: Impl = {
       title: def?.title ?? '',
       intervalMinutes,
       destDir,
+      packageName: packageName?.trim() || null,
+      packageSubfolder,
+      password: password?.trim() || null,
       enabled: true,
       lastCheckedAt: now(),
       lastAddedAt: null,
@@ -1578,18 +1590,23 @@ const impl: Impl = {
     };
     watches.push(w);
     // links already on the page: remembered, or queued now when asked
-    watchSeen.set(w.id, new Set(downloadExisting ? [] : def.links.map((l) => l.id)));
+    const linkUrl = (l: { id: string; name: string }) => `https://rapidgator.net/file/${l.id}/${encodeURIComponent(l.name)}.html`;
+    if (seenLinks) {
+      // the links the dialog showed are dealt with and never downloaded by the watch;
+      // any other link on the page is new and queued by the first check
+      watchSeen.set(w.id, new Set(def.links.filter((l) => seenLinks.includes(linkUrl(l))).map((l) => l.id)));
+    } else watchSeen.set(w.id, new Set(downloadExisting ? [] : def.links.map((l) => l.id)));
     pushRecent(destDir);
-    if (downloadExisting) runWatchCheck(w, false);
+    if (seenLinks || downloadExisting) runWatchCheck(w, false);
     emit('watches:changed', null);
     return clone(w);
   },
-  update_watch: ({ id, destDir, intervalMinutes, enabled }) => {
+  update_watch: ({ id, destDir, intervalMinutes, enabled, packageName, packageSubfolder, password }) => {
     const w = watches.find((x) => x.id === id);
     if (!w) throw L('監視が見つかりません', 'Watch not found');
     checkInterval(intervalMinutes);
     if (!isAbsolutePath(destDir)) throw L('保存先は絶対パスで指定してください', 'The destination must be an absolute path');
-    Object.assign(w, { destDir, intervalMinutes, enabled });
+    Object.assign(w, { destDir, intervalMinutes, enabled, packageName: packageName?.trim() || null, packageSubfolder, password: password?.trim() || null });
     emit('watches:changed', null);
     return clone(w);
   },
@@ -1801,6 +1818,7 @@ const calls: Record<string, number> = {};
 /** The arguments of every command call, oldest first (for tests). */
 const callLog: { cmd: string; args: unknown }[] = [];
 let rejectSave: string | null = null;
+let rejectWatch: string | null = null;
 
 export async function mockInvoke<K extends keyof Commands>(cmd: K, args: Commands[K]['args']): Promise<Commands[K]['result']> {
   await sleep(40);
@@ -1839,6 +1857,8 @@ declare global {
       calls: Record<string, number>;
       /** The arguments of each command call, oldest first. */
       callLog: { cmd: string; args: unknown }[];
+      /** The next `add_watch` rejects with this text (nothing is created). */
+      rejectNextWatch: (message: string) => void;
       /** The next `set_settings` rejects with this text (nothing is saved). */
       rejectNextSave: (message: string) => void;
       /** A new volume appears on a watched page without the watch checking it yet. */
@@ -1886,6 +1906,9 @@ if (typeof window !== 'undefined') {
     callLog,
     rejectNextSave: (m) => {
       rejectSave = m;
+    },
+    rejectNextWatch: (m) => {
+      rejectWatch = m;
     },
     pageGrow: (id, n = 1) => void appearNewVolume(id, n),
     invoke: (cmd, args = {}) => mockInvoke(cmd as keyof Commands, args as never),
