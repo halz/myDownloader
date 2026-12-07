@@ -507,10 +507,13 @@ export interface Commands {
       packageSubfolder: boolean;
       password: string | null;
       /**
-       * The links of this page the user has already dealt with: in the add
-       * dialog, every link of the page it showed, whether added now or left
-       * unticked (the added ones are queued already; listing them keeps the
-       * watch's first check from queuing them a second time). With this,
+       * The links the user has already dealt with: in the add dialog, every
+       * link it showed, whatever page or paste it was listed under, whether
+       * added now or left unticked (a link of this page may be shown under
+       * another source; the added ones are queued already, and listing them
+       * keeps the watch's first check from queuing them a second time).
+       * Links are matched by Rapidgator file id, so links that are not on
+       * this page are harmless. At most 5000; more is refused. With this,
        * `downloadExisting` is ignored: these are recorded as seen and never
        * downloaded by the watch; any other link on the page when the watch
        * reads it is new and downloaded. null: `downloadExisting` decides, as
