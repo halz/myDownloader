@@ -18,6 +18,7 @@ export function PackageFields({
   onNameEdited,
   recent,
   children,
+  disabled = false,
 }: {
   value: PackageForm;
   onChange: (v: PackageForm) => void;
@@ -25,11 +26,14 @@ export function PackageFields({
   recent: string[];
   /** Extra rows at the end of the settings area (the add dialog's watch interval). */
   children?: ReactNode;
+  /** Read-only (the add dialog after the links were added). */
+  disabled?: boolean;
 }) {
   const t = useT();
   const id = useId();
   return (
     <div>
+      <fieldset disabled={disabled} className="m-0 min-w-0 border-0 p-0">
       <Field label={t('dest.label')} htmlFor={`${id}-dir`}>
         <DirField id={`${id}-dir`} value={value.destDir} onChange={(destDir) => onChange({ ...value, destDir })} recent={recent} />
       </Field>
@@ -74,6 +78,7 @@ export function PackageFields({
           </div>
         </div>
       </div>
+      </fieldset>
       {children}
     </div>
   );

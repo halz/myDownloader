@@ -582,6 +582,25 @@ const PAGES: Record<string, PageDef> = {
     error: null,
     links: mkLinks('two', ['[スキャンA] 夜明けの測量士 第01巻.zip', '[スキャンB] 夜明けの測量士 第01巻.zip', '[スキャンA] 夜明けの測量士 第02巻.zip']),
   },
+  // two pages that list the same file (same id) under different names of their own
+  [`${SCAN_HOST}sharea`]: {
+    title: '星の航海図 前編 | 蔵書スキャン',
+    cleanTitle: '星の航海図',
+    error: null,
+    links: [
+      { id: 'shr1x20001', name: '星の航海図 第1巻.zip', size: 301 * MB },
+      { id: 'shr2x20002', name: '星の航海図 第2巻.zip', size: 297 * MB },
+    ],
+  },
+  [`${SCAN_HOST}shareb`]: {
+    title: '星の航海図 後編 | 蔵書スキャン',
+    cleanTitle: '星の航海図',
+    error: null,
+    links: [
+      { id: 'shr2x20002', name: '星の航海図 第2巻.zip', size: 297 * MB },
+      { id: 'shr3x20003', name: '星の航海図 第3巻.zip', size: 305 * MB },
+    ],
+  },
   [`${SCAN_HOST}tsukikage`]: {
     title: '月影の旅人 [zip] | 蔵書スキャン',
     cleanTitle: '月影の旅人',
@@ -1590,11 +1609,12 @@ const impl: Impl = {
     };
     watches.push(w);
     // links already on the page: remembered, or queued now when asked
-    const linkUrl = (l: { id: string; name: string }) => `https://rapidgator.net/file/${l.id}/${encodeURIComponent(l.name)}.html`;
     if (seenLinks) {
       // the links the dialog showed are dealt with and never downloaded by the watch;
       // any other link on the page is new and queued by the first check
-      watchSeen.set(w.id, new Set(def.links.filter((l) => seenLinks.includes(linkUrl(l))).map((l) => l.id)));
+      // links are keyed by file id: a URL of any source (pasted, another page) marks the same file as seen
+      const seenIds = new Set(seenLinks.map((u) => /\/file\/([A-Za-z0-9_-]+)/.exec(u)?.[1]).filter((x): x is string => !!x));
+      watchSeen.set(w.id, new Set(def.links.filter((l) => seenIds.has(l.id)).map((l) => l.id)));
     } else watchSeen.set(w.id, new Set(downloadExisting ? [] : def.links.map((l) => l.id)));
     pushRecent(destDir);
     if (seenLinks || downloadExisting) runWatchCheck(w, false);
@@ -1857,6 +1877,8 @@ declare global {
       calls: Record<string, number>;
       /** The arguments of each command call, oldest first. */
       callLog: { cmd: string; args: unknown }[];
+      /** The links of a mock link-list page (for tests that paste one of them). */
+      pageLinks: (url: string) => { id: string; name: string; url: string }[];
       /** The next `add_watch` rejects with this text (nothing is created). */
       rejectNextWatch: (message: string) => void;
       /** The next `set_settings` rejects with this text (nothing is saved). */
@@ -1907,6 +1929,7 @@ if (typeof window !== 'undefined') {
     rejectNextSave: (m) => {
       rejectSave = m;
     },
+    pageLinks: (url) => (PAGES[url]?.links ?? []).map((l) => ({ ...l, url: `https://rapidgator.net/file/${l.id}/${encodeURIComponent(l.name)}.html` })),
     rejectNextWatch: (m) => {
       rejectWatch = m;
     },

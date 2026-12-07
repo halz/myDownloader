@@ -42,6 +42,10 @@ function FullAddDialog({ picker }: { picker: ReactNode }) {
   const interval = useInterval(1440);
   const [watchErrors, setWatchErrors] = useState<Record<string, string>>({});
   const [addedUrls, setAddedUrls] = useState<Set<string> | null>(null);
+  /** Once the links were added, the table and the package fields are locked: a retry only retries the watches. */
+  const locked = addedUrls !== null;
+  /** Whether two or more pages were ticked when the links were added: a retry of one page keeps the same naming rule. */
+  const [multiPages, setMultiPages] = useState<boolean | null>(null);
   useEffect(() => {
     if (watches === null) void refreshWatches();
   }, [watches]);
@@ -211,12 +215,15 @@ function FullAddDialog({ picker }: { picker: ReactNode }) {
       return;
     }
     // then the watches: every link of the page the dialog showed counts as dealt with (added now or left unticked)
+    const multi = multiPages ?? tickedPages.length >= 2;
+    setMultiPages(multi);
     const minutes = interval.minutes;
     const errors: Record<string, string> = {};
     let created = 0;
     if (minutes !== null) {
       for (const p of tickedPages) {
-        const seen = rows.filter((r) => r.link.sourceUrl === p.url).map((r) => r.link.url);
+        // every link the dialog showed, whatever source it is listed under: the watch keys links by file id
+        const seen = rows.map((r) => r.link.url);
         try {
           await invoke('add_watch', {
             url: p.url,
@@ -224,7 +231,7 @@ function FullAddDialog({ picker }: { picker: ReactNode }) {
             intervalMinutes: minutes,
             downloadExisting: false,
             // two or more pages: each page's title names its packages
-            packageName: tickedPages.length === 1 ? form.name.trim() || null : null,
+            packageName: !multi ? form.name.trim() || null : null,
             packageSubfolder: form.subfolder,
             password: form.password.trim() || null,
             seenLinks: seen,
@@ -284,8 +291,8 @@ function FullAddDialog({ picker }: { picker: ReactNode }) {
             </button>
           ) : (
             <button type="submit" className="btn btn-primary" disabled={!canAdd}>
-              {adding ? <Spinner /> : <Icon name={watchOnly ? 'eye' : 'plus'} size={14} />}
-              {t(watchOnly ? 'add.watchOnly' : 'add.submit')}
+              {adding ? <Spinner /> : <Icon name={watchOnly || locked ? 'eye' : 'plus'} size={14} />}
+              {t(watchOnly || locked ? 'add.watchOnly' : 'add.submit')}
             </button>
           )}
         </>
@@ -301,6 +308,7 @@ function FullAddDialog({ picker }: { picker: ReactNode }) {
         className="input selectable w-full font-mono text-[12px]"
         rows={rows.length ? 2 : 5}
         value={text}
+        disabled={locked}
         onChange={(e) => setText(e.target.value)}
         onKeyDown={onTextKey}
         placeholder={t('add.placeholder')}
@@ -400,14 +408,14 @@ function FullAddDialog({ picker }: { picker: ReactNode }) {
       {tickedPages.length > 0 && (
         <div className="mt-1 text-[12px] text-muted" data-testid="watch-notes">
           <div>{t('add.watch.note')}</div>
-          {tickedPages.length >= 2 && <div data-testid="watch-multi-note">{t('add.watch.multiNote')}</div>}
+          {(multiPages ?? tickedPages.length >= 2) && <div data-testid="watch-multi-note">{t('add.watch.multiNote')}</div>}
         </div>
       )}
 
       {rows.length > 0 && (
         <div className="mt-3 overflow-hidden rounded-md border border-line">
           <div className={`grid ${COLS} items-center gap-x-2 border-b border-line bg-surface2 px-2 py-1 text-[12px] text-muted`}>
-            <input type="checkbox" checked={allChecked} onChange={toggleAll} aria-label={t('add.selectAll')} />
+            <input type="checkbox" checked={allChecked} disabled={locked} onChange={toggleAll} aria-label={t('add.selectAll')} />
             <span>{t('col.fileName')}</span>
             <span>{t('col.source')}</span>
             <span className="text-right">{t('col.size')}</span>
@@ -427,7 +435,7 @@ function FullAddDialog({ picker }: { picker: ReactNode }) {
                   <input
                     type="checkbox"
                     checked={r.checked}
-                    disabled={off}
+                    disabled={off || locked}
                     onChange={(e) => setRows((rs) => rs.map((x) => (x === r ? { ...x, checked: e.target.checked, touched: true } : x)))}
                     aria-label={r.link.name ?? r.link.url}
                   />
@@ -489,7 +497,12 @@ function FullAddDialog({ picker }: { picker: ReactNode }) {
 
       {rows.length > 0 && (
         <div className="mt-4 border-t border-line pt-3">
-          <PackageFields value={form} onChange={setForm} onNameEdited={() => setNameEdited(true)} recent={settings?.recentDestDirs ?? []}>
+          {locked && (
+            <div role="note" data-testid="links-locked-note" className="mb-2 rounded-md bg-warn-bg px-3 py-1.5 text-[12px] text-warn">
+              {t('add.watch.locked')}
+            </div>
+          )}
+          <PackageFields disabled={locked} value={form} onChange={setForm} onNameEdited={() => setNameEdited(true)} recent={settings?.recentDestDirs ?? []}>
             {tickedPages.length > 0 && (
               <Field label={t('add.watch.interval')} htmlFor="add-watch-int">
                 <IntervalField s={interval} id="add-watch-int" />

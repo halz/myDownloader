@@ -30,11 +30,32 @@ pub const MAX_INTERVAL_MINUTES: u32 = 527_040;
 /// Links of a page that `add_watch` takes as already dealt with.
 pub const MAX_SEEN_LINKS: usize = 5000;
 
+/// The most a check is moved at random: a tenth of the interval, at most 30
+/// minutes (a 366-day watch is not a month late).
+const MAX_JITTER_SECS: i64 = 30 * 60;
+
 fn next_time(now: i64, interval_minutes: u32) -> i64 {
     // (i64 throughout: even 527040 minutes are only 3.2e7 seconds)
     let span = interval_minutes.clamp(MIN_INTERVAL_MINUTES, MAX_INTERVAL_MINUTES) as i64 * 60;
     now.saturating_add(span)
-        .saturating_add(fastrand::i64(0..=span / 10))
+        .saturating_add(fastrand::i64(0..=(span / 10).min(MAX_JITTER_SECS)))
+}
+
+/// When the check after this one is due. A check that runs about when it was
+/// scheduled goes on from the scheduled time, so the schedule keeps its
+/// pace (no jitter is added again: it would add up over the years); an early
+/// one (a manual check) leaves the schedule as it is; after a gap (the app was
+/// off) the time is measured from now, with the small random shift.
+fn next_after_check(now: i64, interval_minutes: u32, scheduled: i64) -> i64 {
+    let span = interval_minutes.clamp(MIN_INTERVAL_MINUTES, MAX_INTERVAL_MINUTES) as i64 * 60;
+    let slack = (span / 2).min(6 * 3600);
+    if scheduled > now {
+        scheduled
+    } else if scheduled > 0 && now - scheduled <= slack {
+        scheduled.saturating_add(span)
+    } else {
+        next_time(now, interval_minutes)
+    }
 }
 
 fn check_interval(minutes: u32) -> R<()> {
@@ -57,7 +78,7 @@ fn clean_package_name(name: Option<String>) -> Option<String> {
 }
 
 fn clean_password(p: Option<String>) -> Option<String> {
-    p.filter(|p| !p.is_empty())
+    p.map(|p| p.trim().to_string()).filter(|p| !p.is_empty())
 }
 
 fn parse_page_url(url: &str) -> R<String> {
@@ -184,6 +205,16 @@ impl Core {
     ) -> R<WatchPage> {
         let url = parse_page_url(url)?;
         check_interval(interval_minutes)?;
+        // Cutting the list would make the watch download the rest later.
+        if opts
+            .seen_links
+            .as_ref()
+            .is_some_and(|s| s.len() > MAX_SEEN_LINKS)
+        {
+            return Err(format!(
+                "Too many links to mark as seen (more than {MAX_SEEN_LINKS})"
+            ));
+        }
         let dest = crate::core::norm_dest(dest_dir)?;
         let _g = self.inner.watch_lock.lock().await;
         if self.inner.db.list_watches()?.iter().any(|w| w.url == url) {
@@ -200,7 +231,18 @@ impl Core {
             Err(e) => return Err(format!("The page could not be read: {e}")),
         };
         let now = now_secs();
-        let id = self.inner.db.insert_watch(
+        // What the user dealt with in the add dialog is seen, whatever it
+        // is: never queued, never held, never judged again. The watch and its
+        // seen links are written together.
+        let mut seen: Vec<(String, &str)> = vec![];
+        for u in opts.seen_links.iter().flatten() {
+            for l in crate::links::extract_links(u) {
+                if let ParsedLink::File { id, .. } = l {
+                    seen.push((format!("f:{id}"), "seen"));
+                }
+            }
+        }
+        let id = self.inner.db.insert_watch_with_seen(
             &url,
             &page.title,
             interval_minutes,
@@ -210,20 +252,9 @@ impl Core {
             package_name.as_deref(),
             package_subfolder,
             password.as_deref(),
+            &seen,
+            now,
         )?;
-        // What the user dealt with in the add dialog is seen, whatever it
-        // is: never queued, never held, never judged again.
-        if let Some(seen) = &opts.seen_links {
-            let mut keys: Vec<(String, &str)> = vec![];
-            for u in seen.iter().take(MAX_SEEN_LINKS) {
-                for l in crate::links::extract_links(u) {
-                    if let ParsedLink::File { id, .. } = l {
-                        keys.push((format!("f:{id}"), "seen"));
-                    }
-                }
-            }
-            self.inner.db.upsert_watch_links(id, &keys, now)?;
-        }
         let row = self
             .inner
             .db
@@ -403,7 +434,7 @@ impl Core {
         }
         let db = &self.inner.db;
         let now = now_secs();
-        let next = next_time(now, w.interval_minutes);
+        let next = next_after_check(now, w.interval_minutes, w.next_check_at);
         let validators = Validators {
             etag: w.etag.clone(),
             last_modified: w.last_modified.clone(),
@@ -1012,12 +1043,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_366_day_schedule_keeps_its_pace_and_does_not_drift() {
+        let span = 527_040i64 * 60;
+        let t0 = next_time(1_800_000_000, 527_040);
+        assert!(t0 >= 1_800_000_000 + span && t0 <= 1_800_000_000 + span + MAX_JITTER_SECS);
+        // Eight checks, each run some minutes after its time.
+        let mut t = t0;
+        for k in 1..=8i64 {
+            let late = fastrand::i64(0..=600);
+            t = next_after_check(t + late, 527_040, t);
+            assert_eq!(t, t0 + k * span, "check {k}");
+        }
+        // A manual check long before its time leaves the schedule alone.
+        assert_eq!(next_after_check(t - 86_400 * 30, 527_040, t), t);
+        // After a long gap: from now, with at most the capped shift.
+        let now = t + 86_400 * 100;
+        let n = next_after_check(now, 527_040, t);
+        assert!(n >= now + span && n <= now + span + MAX_JITTER_SECS);
+        // A watch never scheduled (0) is measured from now.
+        let n = next_after_check(1_000, 15, 0);
+        assert!((1_900..=1_990).contains(&n));
+        // Short intervals: jitter stays a tenth.
+        for _ in 0..50 {
+            let n = next_time(0, 60);
+            assert!((3600..=3600 + 360).contains(&n));
+        }
+    }
+
+    #[test]
     fn long_intervals_do_not_overflow() {
         for m in [15u32, 60, 527_040, 600_000, u32::MAX] {
             for _ in 0..50 {
                 let t = next_time(1_800_000_000, m);
                 let span = m.clamp(MIN_INTERVAL_MINUTES, MAX_INTERVAL_MINUTES) as i64 * 60;
-                assert!(t >= 1_800_000_000 + span && t <= 1_800_000_000 + span + span / 10);
+                assert!(
+                    t >= 1_800_000_000 + span
+                        && t <= 1_800_000_000 + span + (span / 10).min(MAX_JITTER_SECS)
+                );
             }
         }
         assert_eq!(next_time(i64::MAX, 15), i64::MAX);

@@ -396,27 +396,39 @@ impl Db {
         // Per-watch package settings (0.3.1). Watches that exist keep what
         // they did: the package folder follows the global setting as it is
         // now, no fixed name, no password.
-        let has_pkg: bool = conn
-            .prepare("SELECT 1 FROM pragma_table_info('watches') WHERE name='package_subfolder'")?
-            .exists([])?;
-        if !has_pkg {
-            conn.execute("ALTER TABLE watches ADD COLUMN package_name TEXT", [])?;
-            conn.execute("ALTER TABLE watches ADD COLUMN password TEXT", [])?;
-            conn.execute(
-                "ALTER TABLE watches ADD COLUMN package_subfolder INTEGER NOT NULL DEFAULT 0",
-                [],
-            )?;
-            let stored: Option<bool> = conn
-                .query_row("SELECT value FROM kv WHERE key='settings'", [], |r| {
-                    r.get::<_, String>(0)
-                })
-                .optional()?
-                .and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok())
-                .and_then(|v| v.get("packageSubfolder").and_then(|b| b.as_bool()));
-            let folder = stored.unwrap_or_else(|| {
-                crate::types::Settings::with_defaults(String::new()).package_subfolder
-            });
-            conn.execute("UPDATE watches SET package_subfolder=?1", [folder as i64])?;
+        // Each column only if it is missing, and all in one transaction with
+        // the backfill: an interrupted start leaves nothing half done.
+        let col = |name: &str| -> rusqlite::Result<bool> {
+            conn.prepare("SELECT 1 FROM pragma_table_info('watches') WHERE name=?1")?
+                .exists([name])
+        };
+        if !col("package_subfolder")? || !col("package_name")? || !col("password")? {
+            let had_folder = col("package_subfolder")?;
+            let tx = conn.unchecked_transaction()?;
+            if !col("package_name")? {
+                tx.execute("ALTER TABLE watches ADD COLUMN package_name TEXT", [])?;
+            }
+            if !col("password")? {
+                tx.execute("ALTER TABLE watches ADD COLUMN password TEXT", [])?;
+            }
+            if !had_folder {
+                tx.execute(
+                    "ALTER TABLE watches ADD COLUMN package_subfolder INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )?;
+                let stored: Option<bool> = tx
+                    .query_row("SELECT value FROM kv WHERE key='settings'", [], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .optional()?
+                    .and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok())
+                    .and_then(|v| v.get("packageSubfolder").and_then(|b| b.as_bool()));
+                let folder = stored.unwrap_or_else(|| {
+                    crate::types::Settings::with_defaults(String::new()).package_subfolder
+                });
+                tx.execute("UPDATE watches SET package_subfolder=?1", [folder as i64])?;
+            }
+            tx.commit()?;
         }
         conn.execute("DELETE FROM watch_links WHERE status='existing'", [])?;
         Ok(Db {
@@ -993,8 +1005,10 @@ impl Db {
 
     // -------------------------------------------------------- watches
 
+    /// A new watch and the links already dealt with, in one transaction: a
+    /// failed write leaves no watch that would queue the whole page.
     #[allow(clippy::too_many_arguments)]
-    pub fn insert_watch(
+    pub fn insert_watch_with_seen(
         &self,
         url: &str,
         title: &str,
@@ -1005,9 +1019,12 @@ impl Db {
         package_name: Option<&str>,
         package_subfolder: bool,
         password: Option<&str>,
+        seen: &[(String, &str)],
+        now: i64,
     ) -> Result<i64> {
         self.with(|c| {
-            c.execute(
+            let tx = c.transaction()?;
+            tx.execute(
                 "INSERT INTO watches(url,title,interval_minutes,dest_dir,next_check_at,restricted,package_name,package_subfolder,password) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                 params![
                     url,
@@ -1021,7 +1038,18 @@ impl Db {
                     password
                 ],
             )?;
-            Ok(c.last_insert_rowid())
+            let id = tx.last_insert_rowid();
+            {
+                let mut st = tx.prepare(
+                    "INSERT INTO watch_links(watch_id,key,status,checked_at) VALUES(?1,?2,?3,?4)
+                     ON CONFLICT(watch_id,key) DO UPDATE SET status=?3, checked_at=?4",
+                )?;
+                for (k, status) in seen {
+                    st.execute(params![id, k, status, now])?;
+                }
+            }
+            tx.commit()?;
+            Ok(id)
         })
     }
 

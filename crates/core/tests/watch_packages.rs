@@ -76,7 +76,7 @@ async fn a_watch_makes_its_packages_with_its_own_name_folder_and_password() {
             &env.dest_str(),
             15,
             true,
-            opts(Some("  Salt Road  "), Some(true), Some("secret-pw")),
+            opts(Some("  Salt Road  "), Some(true), Some("  secret-pw\t")),
             false,
         )
         .await
@@ -312,7 +312,7 @@ async fn package_settings_of_a_watch_can_be_changed_and_cleared() {
             true,
             WatchPackageUpdate {
                 package_name: Some(Some("C".into())),
-                password: Some(Some("pw2".into())),
+                password: Some(Some("  pw2 ".into())),
                 ..Default::default()
             },
             false,
@@ -509,16 +509,31 @@ async fn a_seen_link_that_is_a_duplicate_or_existing_is_not_held_or_judged_again
 }
 
 #[tokio::test]
-async fn only_the_first_five_thousand_seen_links_count() {
+async fn five_thousand_seen_links_are_fine_more_are_refused_not_cut() {
     let (env, pages) = env_with_pages().await;
     add_file(&env, "9701", "Salt Road 第01巻.zip");
     pages.set("w", PageSpec::html(&page("Salt Road", &["9701"])));
+    let seen = |n: usize| -> Option<Vec<String>> {
+        Some(
+            (0..n)
+                .map(|n| url(&format!("{:08}", 10_000_000 + n)))
+                .collect(),
+        )
+    };
+    // One too many: refused, nothing read, nothing made.
     let mut o = opts(Some("Salt Road"), Some(true), None);
-    o.seen_links = Some(
-        (0..5001)
-            .map(|n| url(&format!("{:08}", 10_000_000 + n)))
-            .collect(),
-    );
+    o.seen_links = seen(5001);
+    let e = env
+        .core
+        .add_watch_for(&pages.url("w"), &env.dest_str(), 15, true, o, false)
+        .await
+        .unwrap_err();
+    assert!(e.contains("5000"), "{e}");
+    assert_eq!(pages.hits("w"), 0);
+    assert!(env.core.list_watches().unwrap().is_empty());
+    // Exactly 5000: all of them are recorded.
+    let mut o = opts(Some("Salt Road"), Some(true), None);
+    o.seen_links = seen(5000);
     let w = env
         .core
         .add_watch_for(&pages.url("w"), &env.dest_str(), 15, true, o, false)
@@ -527,6 +542,32 @@ async fn only_the_first_five_thousand_seen_links_count() {
     // 5000 recorded + the one link of the page that was queued.
     assert_eq!(w.known_links, 5001);
     assert_eq!(w.added_links, 1);
+}
+
+#[tokio::test]
+async fn a_failed_write_of_the_seen_links_leaves_no_watch_behind() {
+    let (env, pages) = env_with_pages().await;
+    add_file(&env, "9711", "Salt Road 第01巻.zip");
+    add_file(&env, "9712", "Salt Road 第02巻.zip");
+    pages.set("w", PageSpec::html(&page("Salt Road", &["9711", "9712"])));
+    // Make every write of a seen link fail.
+    {
+        let c = rusqlite::Connection::open(env.data_dir().join("mydownloader.sqlite3")).unwrap();
+        c.execute_batch(
+            "CREATE TRIGGER no_seen BEFORE INSERT ON watch_links BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .unwrap();
+    }
+    let mut o = opts(Some("Salt Road"), Some(true), None);
+    o.seen_links = Some(vec![url("9711")]);
+    let r = env
+        .core
+        .add_watch_for(&pages.url("w"), &env.dest_str(), 15, true, o, false)
+        .await;
+    assert!(r.is_err());
+    // No watch that would queue the whole page at its next check.
+    assert!(env.core.list_watches().unwrap().is_empty());
+    assert!(env.items().is_empty());
 }
 
 // ---------------------------------------------------------------- intervals
@@ -575,4 +616,96 @@ async fn intervals_go_up_to_366_days_and_no_further() {
         .await
         .unwrap();
     assert_eq!(w.interval_minutes, 129_600);
+}
+
+#[tokio::test]
+async fn a_migration_that_was_interrupted_half_way_is_finished_on_the_next_start() {
+    // 0.3.1 died after adding `package_name` only (and, in another case,
+    // after `package_name` and `password`).
+    for extra in ["ALTER TABLE watches ADD COLUMN package_name TEXT;", "ALTER TABLE watches ADD COLUMN package_name TEXT; ALTER TABLE watches ADD COLUMN password TEXT;"] {
+        let mock = start_mock().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        {
+            let c = rusqlite::Connection::open(dir.path().join("data/mydownloader.sqlite3")).unwrap();
+            c.execute_batch(&format!(
+                "CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE watches(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL, title TEXT NOT NULL DEFAULT '',
+                    interval_minutes INTEGER NOT NULL, dest_dir TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+                    last_checked_at INTEGER, last_added_at INTEGER, last_error TEXT, etag TEXT, last_modified TEXT,
+                    next_check_at INTEGER NOT NULL DEFAULT 0, added_links INTEGER NOT NULL DEFAULT 0,
+                    restricted INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO watches(url,title,interval_minutes,dest_dir,next_check_at) VALUES('http://127.0.0.1:1/p','Old',60,'/dl',99999999999);
+                 INSERT INTO kv(key,value) VALUES('settings','{{\"packageSubfolder\":false}}');
+                 {extra}"
+            ))
+            .unwrap();
+        }
+        let store = Arc::new(MemoryCredentialStore::new());
+        let core = Core::open(config(&mock.api, dir.path(), store, &Opts::default()))
+            .await
+            .expect("the database opens");
+        let w = &core.list_watches().unwrap()[0];
+        assert!(!w.package_subfolder, "the global setting at migration time");
+        assert_eq!((w.package_name.clone(), w.password.clone()), (None, None));
+    }
+}
+
+#[tokio::test]
+async fn a_migration_that_fails_changes_nothing() {
+    let mock = start_mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    let path = dir.path().join("data/mydownloader.sqlite3");
+    let cols = |p: &std::path::Path| -> Vec<String> {
+        let c = rusqlite::Connection::open(p).unwrap();
+        let mut st = c
+            .prepare("SELECT name FROM pragma_table_info('watches')")
+            .unwrap();
+        st.query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch(
+            "CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE watches(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL, title TEXT NOT NULL DEFAULT '',
+                interval_minutes INTEGER NOT NULL, dest_dir TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+                last_checked_at INTEGER, last_added_at INTEGER, last_error TEXT, etag TEXT, last_modified TEXT,
+                next_check_at INTEGER NOT NULL DEFAULT 0, added_links INTEGER NOT NULL DEFAULT 0,
+                restricted INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO watches(url,title,interval_minutes,dest_dir) VALUES('http://127.0.0.1:1/p','Old',60,'/dl');
+             CREATE TRIGGER stop BEFORE UPDATE ON watches BEGIN SELECT RAISE(ABORT, 'stop'); END;",
+        )
+        .unwrap();
+    }
+    let open = || async {
+        Core::open(config(
+            &mock.api,
+            dir.path(),
+            Arc::new(MemoryCredentialStore::new()),
+            &Opts::default(),
+        ))
+        .await
+    };
+    // The backfill fails: the start fails, and the table is as it was.
+    assert!(open().await.is_err());
+    let after = cols(&path);
+    assert!(
+        !after
+            .iter()
+            .any(|c| c == "package_name" || c == "password" || c == "package_subfolder"),
+        "half a migration was left behind: {after:?}"
+    );
+    // With the cause gone the next start does it all.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TRIGGER stop;")
+        .unwrap();
+    let core = open().await.unwrap();
+    assert!(core.list_watches().unwrap()[0].package_subfolder);
 }

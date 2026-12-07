@@ -841,6 +841,81 @@ const ok = (c, m) => { if (!c) throw new Error('FAIL: ' + m); console.log('ok  '
     ok((await w3.evaluate(() => window.__mock.packages().length)) === 7, 'nothing was queued by the new watch');
     await w3.close();
 
+    // seenLinks covers every link of the dialog whatever source it is shown under (paste, another page); keyed by file id
+    {
+      const SA = 'https://scans.example.test/list/sharea';
+      const SB = 'https://scans.example.test/list/shareb';
+      const NAME2 = '星の航海図 第2巻.zip';
+      const names = (p) => p.evaluate(() => window.__mock.packages().flatMap((x) => x.items.map((i) => i.name)));
+      const grow = async (p, url) => {
+        const wid = await p.evaluate((u) => window.__mock.watches().find((w) => w.url === u).id, url);
+        await p.evaluate((id) => window.__mock.watchFound(id), wid);
+      };
+      // paste + page: pasted link A02 of twoservices is listed as 'pasted', the watched page lists it too
+      for (const ticked of [false, true]) {
+        const p = await newPage('?loggedin=1&speed=1&watchtimer=0');
+        await p.getByTestId('target-switcher').waitFor();
+        const a02 = (await p.evaluate((u) => window.__mock.pageLinks(u), TWO)).find((l) => l.name.includes('[スキャンA]') && l.name.includes('第02巻'));
+        await openAdd(p, a02.url + '\n' + TWO);
+        const row = p.locator('[role=table] label', { hasText: '第02巻' });
+        ok((await row.count()) === 1, 'the shared link is listed once');
+        if (!ticked) await row.locator('input').uncheck();
+        await p.getByTestId('page-watch-tick').check();
+        await p.getByRole('button', { name: 'ダウンロードに追加' }).click();
+        await p.getByRole('dialog').waitFor({ state: 'detached' });
+        const w = (await calls(p, 'add_watch'))[0];
+        ok(w.seenLinks.some((u) => u.includes('/file/' + a02.id + '/')), `paste + page, link ${ticked ? 'added' : 'unticked'}: seenLinks has the pasted link`);
+        await grow(p, TWO);
+        const n02 = (await names(p)).filter((n) => n.includes('[スキャンA]') && n.includes('第02巻')).length;
+        ok(n02 === (ticked ? 1 : 0), `paste + page, link ${ticked ? 'added' : 'unticked'}: queued ${n02} time(s) in all`);
+        ok((await names(p)).some((n) => n.includes('04 Raw')), 'a new volume added later is still queued');
+        await p.close();
+      }
+      // two pages sharing a link (same file id): only the second page is watched
+      for (const ticked of [false, true]) {
+        const p = await newPage('?loggedin=1&speed=1&watchtimer=0');
+        await p.getByTestId('target-switcher').waitFor();
+        await openAdd(p, SA + '\n' + SB);
+        const row = p.locator('[role=table] label', { hasText: '第2巻' });
+        ok((await row.count()) === 1, 'the file shared by two pages is listed once');
+        if (!ticked) await row.locator('input').uncheck();
+        await p.getByTestId('page-watch-tick').nth(1).check();
+        await p.getByRole('button', { name: 'ダウンロードに追加' }).click();
+        await p.getByRole('dialog').waitFor({ state: 'detached' });
+        const w = (await calls(p, 'add_watch'))[0];
+        ok(w.url === SB && w.seenLinks.length === 3, 'two pages sharing a link, ' + (ticked ? 'all ticked' : 'unticked') + ': seenLinks has all three links of the dialog');
+        await grow(p, SB);
+        const n2 = (await names(p)).filter((n) => n === NAME2).length;
+        ok(n2 === (ticked ? 1 : 0), `two pages sharing a link, ${ticked ? 'all ticked' : 'unticked'}: the shared file was queued ${n2} time(s) in all`);
+        ok((await names(p)).some((n) => n.includes('星の航海図 03 Raw')), 'a new volume added later is still queued');
+        await p.close();
+      }
+    }
+
+    // retry after a partial failure: the links are locked and the naming rule stays
+    {
+      const p = await newPage('?loggedin=1&speed=1&watchtimer=0');
+      await p.getByTestId('target-switcher').waitFor();
+      await openAdd(p, TWO + '\n' + MIXED);
+      await p.getByTestId('page-watch-tick').nth(0).check();
+      await p.getByTestId('page-watch-tick').nth(1).check();
+      await p.evaluate(() => window.__mock.rejectNextWatch('The page could not be fetched (HTTP 503)'));
+      await p.getByRole('button', { name: 'ダウンロードに追加' }).click();
+      await p.getByTestId('page-watch-error').waitFor();
+      ok((await calls(p, 'add_package')).length === 1 && (await calls(p, 'add_watch')).length === 2, 'the links were added and one of two watches failed');
+      ok(await p.getByTestId('links-locked-note').isVisible(), 'after the add step the dialog says the links are locked');
+      ok(await p.locator('[role=table] label input').first().isDisabled() && await p.getByLabel('パッケージ名', { exact: true }).isDisabled() && await p.locator('input[id$="-dir"]').isDisabled(), 'the link table and the package fields are read-only');
+      const rowsN = await p.locator('[role=table] label').count();
+      await p.getByRole('button', { name: '監視に追加', exact: true }).last().click();
+      await p.getByRole('dialog').waitFor({ state: 'detached' });
+      const all = await calls(p, 'add_watch');
+      const retry = all[2];
+      ok(all.length === 3 && retry.url === all[0].url && retry.packageName === null, 'the retry of one page keeps packageName null, as the first attempt did');
+      ok(retry.seenLinks.length === rowsN, 'and sends every link of the dialog');
+      ok((await calls(p, 'add_package')).length === 1, 'the retry did not add the links again');
+      await p.close();
+    }
+
     // a failing watch is shown per page without undoing the added links
     const w4 = await newPage('?loggedin=1&speed=1&watchtimer=0');
     await w4.getByTestId('target-switcher').waitFor();
